@@ -2,9 +2,9 @@
 import PackageDescription
 
 let package = Package(
-    name: "SHADY-SKIN",
+    name: "SHADY-DJ",
     platforms: [.macOS(.v13)],
-    products: [.executable(name: "SHADY-SKIN", targets: ["ShadySkin"])],
+    products: [.executable(name: "SHADY-DJ", targets: ["ShadySkin"])],
     targets: [
         .target(name: "ShadyCore"),
         .executableTarget(name: "ShadySkin", dependencies: ["ShadyCore"]),

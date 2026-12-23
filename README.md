@@ -1,91 +1,70 @@
-# SHADY SKIN · 0.1.0
+# SHADY DJ · 0.2.0-alpha
 
-面向 macOS / Serato DJ Pro 4.x 的免费开源主题编辑器。默认简体中文，支持 English 切换。
+为 macOS 上的 Serato DJ Pro 用户开发的免费、开源、本地优先 DJ 工具箱。一个 SwiftUI 主程序、两个隔离模块：**SHADY SKIN**（主题设计）和 **SHADY FLOW**（智能选曲）。默认简体中文，支持英文界面。MIT 许可证。
 
-**重要：本版是独立编辑器，并不是 Serato 原生换肤器。** 尚未找到经过验证的 Serato 4.x 第三方原生壁纸接口。应用内预览为 SHADY SKIN 原创视觉布局，不连接 Serato 音频或控制器，不是 Serato 的程序界面。本项目与 Serato 无官方关系。
+[English](README_EN.md) · [原主题模块说明](docs/SHADY-SKIN-README.md) · [兼容性与测试](docs/INTEGRATION.md)
 
-[English README](README_EN.md) · [技术路线与检查清单](docs/ROADMAP.md)
+## 安装（Apple Silicon / Intel Mac）
 
-## 首版功能
-
-- 六个背景区域独立设置：整体、左 Deck、波形、右 Deck、Crates、音乐列表。
-- 左右整张唱片图片独立设置，包含外圈和中心圆标。
-- 每张图片独立调整透明度、缩放以及水平、垂直位置；清除单个区域。
-- 强调色和唱片旋转模拟预览。
-- 主题保存、导入、导出（单个 `.shadyskin` 文件，包含图片，不依赖原始图片路径）。
-- 一键恢复 SHADY SKIN 默认主题；执行前自动备份当前主题，支持历史版本恢复。
-- Serato DJ Pro 只读安装检测、版本确认和候选资源名称诊断，供后续验证。
-- 无第三方库，无联网功能，无 Serato 程序修改、注入或签名变更。
-
-## 在 Mac 上运行
-
-需要 macOS 13+、Xcode 15+（Swift 5.9+）。下载并安装 Xcode 或对应工具链，然后打开终端，进入解压后的项目文件夹：
+目标 macOS 13+、Xcode 15+（Swift 5.9+）、Python 3.10–3.12（推荐 python.org 的 Python 3.12，含 Tk），以及 FFmpeg。安装 Xcode Command Line Tools 后，在 Mac 终端执行：
 
 ```bash
-cd ~/Downloads/SHADY-SKIN
-swift run SHADY-SKIN
+git clone -b integration/shady-dj https://github.com/wwwa6szcom-tech/seratodjsink.git
+cd seratodjsink
+# 若已安装 Homebrew：
+brew install ffmpeg
+# 必要时用 PYTHON=/path/to/python3.12 指定带 Tk 的解释器
+bash scripts/install.sh
 ```
 
-也可用 Xcode 打开 `Package.swift`，选择 SHADY-SKIN scheme，然后点击运行。
+脚本在本机创建独立 Python venv、安装 NumPy、编译 SwiftUI 程序并打开 `dist/SHADY DJ.app`，可手动拖到 Applications。运行环境位于 `~/Library/Application Support/SHADY DJ/FlowRuntime`。应用不是经过 Apple 公证的正式发行版，**不需要关闭 Gatekeeper 或 SIP**。不使用 sudo，也不修改 Serato。
 
-打包为 macOS App：
+只构建主题编辑器及 Flow 入口：`bash scripts/build-app.sh`；DMG：`bash scripts/build-dmg.sh`。这些构建物包含 Flow 源码，但须安装本地 Python 运行环境才能运行 Flow。CI zip 也不包含 Python/FFmpeg 依赖。开发者可直接运行 `swift run SHADY-DJ`。
+
+## SHADY SKIN：主题编辑与安全还原
+
+保留原 SwiftUI 编辑器、六个独立背景、完整左右唱片图片、透明度/缩放/偏移、模拟旋转、主题导入导出、自动备份、默认主题一键还原与历史版本恢复，原数据目录 `~/Library/Application Support/SHADY SKIN/` 不变。
+
+**仍为独立原创主题预览，不是 Serato 原生皮肤注入工具。** 原生主题应用没有验证的接口，未实现。主题恢复只作用于本工具。Serato 安装检测只读。
+
+## SHADY FLOW：智能曲库与演出
+
+在主程序侧栏点击“智能选曲 / 演出”，打开独立 Flow 窗口：
+1. 点击“扫描音乐文件夹”或“导入 Serato”，选择本地/外置盘音乐目录或 Serato 曲库。
+2. 从标签、Serato 可读字段、文件夹分类；支持 Hip-Hop、Trap、Drill、Boom Bap、G-Funk、R&B、Jersey Club、Afrobeats、Reggaeton、House 等。无法可靠判断时显示“待确认”。
+3. 优先使用已有 BPM/调性，否则对音频样本进行节拍和调性估算；可手动修正本地缓存。标准 Camelot 同调、关系大小调、相邻调匹配。
+4. 选择参考歌，同时可选择平稳、升速或跨风格策略、BPM 容差、半拍/双拍、跳过已播。推荐显示歌名、艺人、BPM、调性、风格和匹配分数；分数为规则排序，不代表成功概率。
+5. 勾选“置顶浮窗”随时查看前四个候选。点击复制歌名或艺人+歌名，直接粘贴到 Serato 搜索框；双击主推荐列表复制歌名。切歌后手动确认，或尝试历史监听。
+6. 演出模式阻止大型扫描，背景扫描支持取消。曲库缓存保存在 `~/Library/Application Support/SHADY DJ/Flow/library.json`，不写原音乐标签或 Serato 数据库。
+
+### 可选离线 AI 曲风模型
+
+默认分类基于元数据，不下载模型。可选使用 Audio Spectrogram Transformer (AudioSet，BSD-3-Clause) 预测无分类歌曲的广义风格，细分 DJ 曲风不保证准确。安装依赖和模型（首次需要下载）：
 
 ```bash
-./scripts/build-app.sh
-open "dist/SHADY SKIN.app"
+bash scripts/install.sh --ai
+RUNTIME="$HOME/Library/Application Support/SHADY DJ/FlowRuntime"
+"$RUNTIME/bin/huggingface-cli" download MIT/ast-finetuned-audioset-10-10-0.4593 --local-dir "$HOME/Music/shady-ast-model" --include '*.json' 'model.safetensors'
 ```
 
-打包 DMG（可选）：
+在 Flow 点击“选择 AI 模型”，选择下载目录，重新分析待确认歌曲。模型必须包含 safetensors 权重和配置，推理仅加载本地文件，禁用远程代码。模型和权重没有随项目分发。M1 8GB 建议演出前完成分析，AI 推理可能耗时；不在演出中加载模型。
+
+## 兼容性 / 已知限制
+
+- Serato 4.x 曲库适配以 `~/Library/Application Support/Serato/Library/master.sqlite` 为目标，动态检查 asset 字段；旧版 crate/Database V2 只做尽力读取。数据库仅用 SQLite read-only URI + query_only。外置盘、私有 schema 变化、音乐串流、受 DRM 保护文件不保证兼容。
+- 自动播放参考是**实验性历史记录轮询**，2.5 秒检查一次；不是 Serato Deck 实时播放、推子或主输出状态。历史更新可能滞后，甚至不更新；手动选择始终可用。首次连接不把旧记录当成新播放。
+- 未在真实 Mac / Serato 4.x / DJ 控制器上验证。浮窗在全屏 Space 及点击时焦点行为需实测；不保证不抢焦点。BPM 半倍频和调性估算可能出错；现场以你的耳朵与 Serato 为准。
+- 中英文主要 UI 可切换，诊断/数据来源及少数提示可能混合显示。
+- 本项目无 Serato 官方关联，不附带任何 Serato 软件或专有素材。请使用拥有授权的音乐及主题素材。
+
+## 测试
 
 ```bash
-./scripts/build-dmg.sh
-```
-
-脚本在你的 Mac 上编译本机架构的应用，并仅对 SHADY SKIN 生成的 App 执行 ad-hoc 签名。生成物尚未经过 Apple 公证；不要关闭 macOS 安全保护。建议直接在本地从源码构建。macOS 13 兼容性是目标，尚需真机测试。
-
-## 使用方法
-
-1. 左侧选择主题编辑器，点击需要修改的背景区域或唱片卡片。
-2. 在右侧选择图片，调节透明度、缩放和位置，检查预览。
-3. 修改主题名称、强调色，点击保存；需要分享时点击导出。
-4. 点击导入可读取朋友分享的 `.shadyskin` 文件（先备份当前主题）。
-5. 点击备份与还原 → 一键还原默认主题。确认后，当前主题（包括有效的未保存草稿）先写入历史备份，再原子替换当前主题文件。
-6. 在历史备份中选择日期和短 ID，点击恢复；恢复前同样备份当前主题。
-7. 进入 Serato 检测，自动查找常见安装位置，或者手动选择 Serato DJ Pro.app。复制诊断报告，可用于下一阶段研究。报告只包含应用版本、标识及候选资源文件名/数量，不读取音乐或歌单。
-
-图片由 macOS ImageIO 解码并统一转换为最长边不超过 1600 px 的 PNG。每个图片最多 8 MiB、累计最多 40 MiB；主题文件最多 56 MiB。导入时验证版本、参数、图片类型和尺寸。请只分享有授权的主题素材。
-
-保存目录：
-
-`~/Library/Application Support/SHADY SKIN/`
-
-- `current.shadyskin`：当前已保存主题。
-- `History/*.shadyskin`：自动备份。
-- 备份不自动删除，用户可在 Finder 管理目录。删除前请自行备份。
-- 如果当前磁盘文件损坏，软件报告错误，不会自动覆盖历史。请先手工备份整个目录，再联系维护者处理。
-- 一键还原**不是 Serato 官方主题还原**；当前版本不修改 Serato，所以不存在 Serato 原生修改需要回滚。
-
-## 测试与 GitHub
-
-```bash
+cd Flow && python3 -m unittest discover -s tests -v && cd ..
 swift test
-./scripts/build-app.sh
+bash scripts/build-app.sh
 ```
 
-本项目附带 XCTest 测试以及 macOS GitHub Actions 构建工作流。源码交付环境没有 macOS/Swift 编译器；现有源码尚未由真实 Mac 编译、运行或验证。首次发布前务必运行测试、构建、真机 UI 检查。
+Python 测试覆盖 Camelot、推荐、排除已播、扫描、标签、缓存、只读 SQLite fixture、历史事件、旧 crate、音频估算及 FFmpeg 本地音频分析。保留原 XCTest。GitHub Actions 执行 macOS 构建和测试，完成后可下载产物；真机测试通过前勿用于正式演出。
 
-在 GitHub 创建一个空的公开 `SHADY-SKIN` 仓库后，将本地项目推送：
-
-```bash
-git init -b main
-git add .
-git commit -m "Initial SHADY SKIN studio prototype"
-git remote add origin https://github.com/YOUR_USERNAME/SHADY-SKIN.git
-git push -u origin main
-```
-
-请将 YOUR_USERNAME 换成你的 GitHub 用户名。CI 首次成功后可从 Actions 获取构建产物；未经真机测试请勿标为稳定版。
-
-## 许可证
-
-MIT。Serato 名称与商标归各自权利人所有；本项目不附带 Serato 软件或任何提取的资源，也不附带未经许可的艺人照片或唱片图片。用户可自行导入有权使用的素材。
+MIT · 保留原 SHADY SKIN 版权与原提交历史。

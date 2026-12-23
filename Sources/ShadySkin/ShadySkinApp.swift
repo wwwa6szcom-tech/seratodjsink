@@ -8,7 +8,7 @@ struct ShadySkinApp: App {
     @StateObject private var model = StudioModel()
 
     var body: some Scene {
-        WindowGroup("SHADY SKIN") {
+        WindowGroup("SHADY DJ") {
             StudioView(model: model)
                 .frame(minWidth: 1000, minHeight: 700)
                 .preferredColorScheme(.dark)
@@ -25,12 +25,13 @@ struct ShadySkinApp: App {
 }
 
 private enum StudioPage: String, CaseIterable {
-    case editor, history, compatibility
+    case editor, history, compatibility, flow
     var icon: String {
         switch self {
         case .editor: return "slider.horizontal.3"
         case .history: return "clock.arrow.circlepath"
         case .compatibility: return "checkmark.shield"
+        case .flow: return "waveform.path"
         }
     }
 }
@@ -38,6 +39,7 @@ private enum StudioPage: String, CaseIterable {
 @MainActor
 struct StudioView: View {
     @ObservedObject var model: StudioModel
+    @StateObject private var flowLauncher = FlowLauncher()
     @AppStorage("englishLanguage") private var english = false
     @State private var selected: Region = .workspace
     @State private var page: StudioPage = .editor
@@ -56,6 +58,7 @@ struct StudioView: View {
                 case .editor: editor
                 case .history: history
                 case .compatibility: compatibility
+                case .flow: FlowModuleView(launcher: flowLauncher, english: english)
                 }
                 Divider()
                 statusBar
@@ -108,6 +111,7 @@ struct StudioView: View {
         case .editor: return t("主题编辑器", "Theme editor")
         case .history: return t("备份与还原", "Restore & backups")
         case .compatibility: return t("Serato 检测", "Serato check")
+        case .flow: return t("智能选曲 / 演出", "Smart mixing / live")
         }
     }
 
@@ -119,8 +123,8 @@ struct StudioView: View {
                     Image(systemName: "opticaldisc").font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
                 }.frame(width: 40, height: 40)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("SHADY SKIN").font(.system(size: 15, weight: .black, design: .monospaced))
-                    Text("THEME STUDIO").font(.system(size: 9, design: .monospaced)).tracking(1.1).foregroundStyle(.secondary)
+                    Text("SHADY DJ").font(.system(size: 15, weight: .black, design: .monospaced))
+                    Text("SKIN + FLOW").font(.system(size: 9, design: .monospaced)).tracking(1.1).foregroundStyle(.secondary)
                 }
             }
             Divider()
@@ -144,7 +148,7 @@ struct StudioView: View {
                     Text("English").tag(true)
                 }.labelsHidden()
                 Divider()
-                Text("v0.1.0  •  MIT").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                Text("v0.2.0-alpha  •  MIT").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
             }
         }
         .padding(17)
@@ -157,14 +161,16 @@ struct StudioView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(pageName(page)).font(.title2.bold())
-                Text(t("Serato DJ Pro 4.x 专题设计", "For Serato DJ Pro 4.x visuals")).font(.caption).foregroundStyle(.secondary)
+                Text(page == .flow ? t("音乐分析与推荐", "Music analysis and suggestions") : t("Serato DJ Pro 4.x 专题设计", "For Serato DJ Pro 4.x visuals")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            if page != .flow {
             Button(t("导入", "Import")) { model.importTheme() }
             Button(t("导出", "Export")) { model.exportTheme() }
             Button { model.save() } label: { Label(t("保存主题", "Save theme"), systemImage: "square.and.arrow.down") }
                 .buttonStyle(.borderedProminent).tint(red)
                 .disabled(!model.isDirty)
+            }
         }.padding(.horizontal, 22).padding(.vertical, 15)
     }
 

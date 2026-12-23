@@ -1,31 +1,41 @@
-# SHADY SKIN 0.1.0
+# SHADY DJ · 0.2.0-alpha
 
-An MIT-licensed, Chinese-first macOS visual theme studio targeting Serato DJ Pro 4.x users. English UI is available from the sidebar.
+A free MIT-licensed macOS toolkit, with a native SwiftUI hub and two independent modules: SHADY SKIN (theme design, backup/restore) and SHADY FLOW (local library and next-track suggestions). [Chinese README](README.md) · [Original theme documentation](docs/SHADY-SKIN-README_EN.md).
 
-**This is a standalone editor, not a native Serato skin modifier.** No supported third-party native wallpaper API has been verified. The preview is original, illustrative and disconnected from Serato.
+## Install
+
+Target: macOS 13+, Xcode 15+, Python 3.10–3.12 with Tk (python.org recommended), FFmpeg. Clone the integration branch. Install FFmpeg via Homebrew if needed.
+
+```bash
+git clone -b integration/shady-dj https://github.com/wwwa6szcom-tech/seratodjsink.git
+cd seratodjsink
+brew install ffmpeg
+bash scripts/install.sh
+```
+
+The script builds the app, creates an isolated runtime in Application Support, and opens it. Move the app to Applications if desired. Use `PYTHON=/path/to/python3.12` to select a Tk-enabled interpreter. A build-only ZIP or DMG does not include Python or FFmpeg: run the installer on your Mac. No sudo, no security-setting changes, no Serato modifications. Builds are ad-hoc signed, not notarized.
 
 ## Features
 
-- Workspace, left/right deck, signal, crates and track-library backgrounds.
-- Independent full-record images for each deck, with opacity, zoom and positioning.
-- Accent color, optional animated record preview, portable self-contained `.shadyskin` JSON themes.
-- Save/import/export; restore studio defaults and previous snapshots. Automatic local backups precede replacements.
-- Read-only Serato installation metadata and candidate resource-name diagnostics.
-- No dependencies, network requests, hardware/audio changes, injection or modifications to Serato.
+- Original six-region theme backgrounds and separate full left/right record images; export, import, history and reset with backup before restore. Existing SHADY SKIN data directory retained.
+- Open Smart mixing / live in the native hub. Scan folders or import a Serato database, classify genre from tags/library/folder metadata, obtain tagged BPM/key or audio estimates, and correct local cache values.
+- Rank suggestions by tempo, Camelot relationships, style and intensity; adjust BPM tolerance, smooth/build/crossover, half/double BPM and skip played.
+- Pin an independent overlay showing top candidates, copy the title or artist + title to clipboard, paste into Serato. Double-click recommendations to copy title; confirm transitions manually.
+- Optional local AudioSet AST genre model: see Chinese README for setup commands. No music upload; model weights are not included. Classification and scores are estimates, not confidence guarantees.
+- English/Chinese main interfaces; some diagnostics and source labels remain bilingual or Chinese.
 
-## Build on a Mac
+## Important limitations
 
-Target: macOS 13+, Xcode 15+ / Swift 5.9+.
+Theme preview is **not** a native Serato skin; application patching is not implemented. Serato 4.x SQLite import is a best-effort read-only adapter; history polling is experimental and may lag or fail, not real-time deck or mixer state. Streaming/DRM tracks and every external-drive schema are not guaranteed. Overlay focus/fullscreen behavior and actual Apple Silicon/macOS/Serato hardware operation still require testing. Manual reference selection works without live integration.
+
+## Tests
 
 ```bash
-swift run SHADY-SKIN
+cd Flow
+python3 -m unittest discover -s tests -v
+cd ..
 swift test
-./scripts/build-app.sh
-open "dist/SHADY SKIN.app"
+bash scripts/build-app.sh
 ```
 
-Optional: `./scripts/build-dmg.sh`. Local build scripts sign only the newly built SHADY SKIN app ad hoc; they do not notarize it or change system security. The source has not yet been compiled or run on a Mac. See the Chinese README for full setup, data limits, restore behavior and GitHub publishing steps.
-
-Local state: `~/Library/Application Support/SHADY SKIN/`. History files are never removed automatically. Back up that folder before manually deleting files. Imports contain embedded normalized PNG data; no remote asset references or archive extraction.
-
-License: MIT. Not affiliated with Serato. No Serato software, artwork or proprietary UI resources included.
+See [integration notes](docs/INTEGRATION.md). Existing SHADY SKIN source, original license and history retained. Independent project, not affiliated with Serato.

@@ -4,3 +4,7 @@ dist/
 .DS_Store
 *.xcuserstate
 xcuserdata/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
