@@ -6,14 +6,30 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 MODE="${1:-base}"
 [[ "$MODE" == base || "$MODE" == full ]] || { echo "Use base or full" >&2; exit 2; }
-PYTHON="${PYTHON:-python3}"
+# Select the verified framework explicitly. Contributors can override PYTHON
+# with an absolute Python 3.12 executable; never search PATH for a fallback.
+PYTHON="${PYTHON:-/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12}"
+[[ "$PYTHON" == /* && -x "$PYTHON" ]] || { echo "Set PYTHON to an absolute Python 3.12 executable with Tk support." >&2; exit 1; }
 WORK="$ROOT/.packaging"
+# --clear below is limited to the build output, never a symlink or user venv.
+[[ ! -L "$WORK" && ! -L "$WORK/venv" ]] || { echo "Refusing symlinked packaging directory" >&2; exit 1; }
 mkdir -p "$WORK"
-export MACOSX_DEPLOYMENT_TARGET=13.0
-"$PYTHON" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'
-"$PYTHON" -m venv "$WORK/venv"
+unset PYTHONHOME PYTHONPATH __PYVENV_LAUNCHER__ VIRTUAL_ENV TCL_LIBRARY TK_LIBRARY MACOSX_DEPLOYMENT_TARGET
+"$PYTHON" -I -c 'import platform,sys,tkinter; print("Build interpreter:",sys.executable,sys.version,platform.machine(),"Tcl",tkinter.Tcl().eval("info patchlevel"),"Tk",tkinter.TkVersion); assert sys.version_info[:2]==(3,12)'
+# Run the two stages independently to expose the real bootstrap error rather
+# than venv hiding the ensurepip subprocess's stderr. No network for ensurepip.
+"$PYTHON" -I -m venv --clear --without-pip "$WORK/venv"
 PY="$WORK/venv/bin/python"
-"$PY" -m pip install --upgrade pip
+"$PY" -I -c 'import sys, pathlib, ensurepip; print("venv:",sys.executable,"base:",sys.base_prefix,"bundled pip:",ensurepip.version()); assert sys.prefix!=sys.base_prefix and pathlib.Path(sys.prefix).resolve()==pathlib.Path(sys.argv[1]).resolve()' "$WORK/venv"
+if ! "$PY" -I -m ensurepip --upgrade --default-pip --verbose; then
+  echo "venv created; bundled ensurepip failed above (no fallback used)." >&2
+  "$PY" -I -c 'import sys,sysconfig,ensurepip; print("base:",sys.base_prefix,"prefix:",sys.prefix,"platform:",sysconfig.get_platform(),"bundled pip:",ensurepip.version())' || true
+  exit 1
+fi
+"$PY" -I -m pip --version
+# Deployment target affects native extensions; don't inject it into bootstrap.
+export MACOSX_DEPLOYMENT_TARGET=13.0
+"$PY" -I -m pip install --upgrade pip
 "$PY" -m pip install -r Flow/requirements.txt 'pyinstaller>=6.13,<7'
 EXTRA=()
 if [[ "$MODE" == full ]]; then

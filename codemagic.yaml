@@ -21,15 +21,31 @@ workflows:
           esac
           swift --version
           swift test
-      - name: Select Python with Tk and build the offline AI installer
+      - name: Install verified Python.org framework and build the offline AI installer
         script: |
           set -euo pipefail
-          PY="$(command -v python3.12 || true)"
-          if [[ -z "$PY" ]] || ! "$PY" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'; then
-            brew install python@3.12 python-tk@3.12
-            PY="$(brew --prefix python@3.12)/bin/python3.12"
+          # Python 3.12.10 is the final official 3.12 universal2 installer.
+          # Homebrew 3.12/Tk 9.1 failed to initialize the CI venv; do not fall back.
+          # SHA-256 also pinned by PyPA cibuildwheel's macOS build-platforms.toml.
+          # https://www.python.org/downloads/release/python-31210/
+          PKG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$PKG_DIR"' EXIT
+          PKG="$PKG_DIR/python-3.12.10-macos11.pkg"
+          /usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 30 --max-time 300 -o "$PKG" \
+            'https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg'
+          printf '%s  %s\n' '8373e58da4ea146b3eb1c1f9834f19a319440b6b679b06050b1f9ee3237aa8e4' "$PKG" | /usr/bin/shasum -a 256 -c -
+          if ! SIGNATURE="$(LC_ALL=C /usr/sbin/pkgutil --check-signature "$PKG" 2>&1)"; then
+            printf '%s\n' "$SIGNATURE" >&2
+            echo "Python.org installer signature verification failed" >&2
+            exit 1
           fi
-          "$PY" -c 'import sys, tkinter; print(sys.version); print(tkinter.Tcl().eval("info patchlevel"))'
+          printf '%s\n' "$SIGNATURE"
+          printf '%s\n' "$SIGNATURE" | /usr/bin/grep -F 'Developer ID Installer: Python Software Foundation (BMM5U3QVKW)'
+          sudo -n /usr/sbin/installer -pkg "$PKG" -target /
+          PY='/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12'
+          test -x "$PY"
+          unset PYTHONHOME PYTHONPATH __PYVENV_LAUNCHER__ VIRTUAL_ENV TCL_LIBRARY TK_LIBRARY
+          "$PY" -I -c 'import platform,sys,tkinter; tcl=tkinter.Tcl().eval("info patchlevel"); print(sys.executable,sys.version,platform.machine(),"Tcl",tcl,"Tk",tkinter.TkVersion); assert sys.version_info[:3]==(3,12,10) and platform.machine()=="arm64" and tcl.startswith("8.6.") and tkinter.TkVersion==8.6'
           export PYTHON="$PY"
           # Downloads the AST model and builds standalone LGPL FFmpeg.
           # Also signs, verifies, and smoke-tests the frozen helper offline.
