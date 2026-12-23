@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 import AppKit
 import ShadyCore
 
@@ -28,8 +29,9 @@ struct ArtworkLayer: View {
                     .resizable()
                     .scaledToFill()
                     .frame(width: geo.size.width, height: geo.size.height)
-                    .scaleEffect(artwork.zoom)
-                    .offset(x: geo.size.width * artwork.x / 2, y: geo.size.height * artwork.y / 2)
+                    .scaleEffect(CGFloat(artwork.zoom))
+                    .offset(x: geo.size.width * CGFloat(artwork.x) / 2,
+                            y: geo.size.height * CGFloat(artwork.y) / 2)
                     .opacity(artwork.opacity)
             }
         }
@@ -108,26 +110,8 @@ struct StudioPreview: View {
                 Spacer(minLength: 0)
                 Text("— BPM").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
             }
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !theme.rotateVinyl)) { context in
-                let angle = theme.rotateVinyl ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8 * 360 : 0
-                ZStack {
-                    Circle().fill(.black)
-                    ForEach(0..<12) { index in
-                        Circle().stroke(.white.opacity(0.10), lineWidth: 0.7).padding(CGFloat(index) * 3 + 4)
-                    }
-                    Circle().fill(color.opacity(0.9)).padding(34)
-                    Circle().fill(.white.opacity(0.8)).frame(width: 6, height: 6)
-                    if let artwork = theme[vinyl] {
-                        ArtworkLayer(artwork: artwork).clipShape(Circle())
-                    }
-                }
-                .rotationEffect(.degrees(angle))
-                .overlay(alignment: .top) {
-                    Capsule().fill(color).frame(width: 3, height: 12).padding(.top, 3)
-                }
-                .overlay(Circle().strokeBorder(color.opacity(0.85), lineWidth: 1.5))
-            }
-            .frame(width: 108, height: 108)
+            RecordPreview(artwork: theme[vinyl], accent: color, rotating: theme.rotateVinyl)
+                .frame(width: 108, height: 108)
             HStack(spacing: 4) {
                 ForEach(0..<4) { index in
                     RoundedRectangle(cornerRadius: 2)
@@ -147,21 +131,10 @@ struct StudioPreview: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(t("波形预览", "WAVEFORM PREVIEW")).font(.system(size: 9, weight: .heavy, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.8))
-            ForEach(0..<2) { channel in
-                Canvas { ctx, size in
-                    let bars = Swift.max(15, Int(size.width / 4))
-                    for i in 0..<bars {
-                        let x = Double(i) * size.width / Double(bars)
-                        let height = (0.12 + 0.82 * abs(sin(Double(i) * 0.49 + Double(channel)) * cos(Double(i) * 1.6))) * size.height
-                        let rect = CGRect(x: x, y: (size.height-height)/2, width: 2, height: height)
-                        ctx.fill(Path(roundedRect: rect, cornerRadius: 0.8), with: .color(i % 5 == 0 ? .white.opacity(0.75) : color))
-                    }
-                    var p = Path()
-                    p.move(to: CGPoint(x: size.width * 0.55, y: 0))
-                    p.addLine(to: CGPoint(x: size.width * 0.55, y: size.height))
-                    ctx.stroke(p, with: .color(.white), lineWidth: 1)
-                }.frame(height: 34)
-            }
+            WaveformPreviewRow(channel: 0, accent: color)
+                .frame(height: 34)
+            WaveformPreviewRow(channel: 1, accent: color)
+                .frame(height: 34)
             Text(t("示例信号 · 非实时音频", "SAMPLE SIGNAL · NO AUDIO")).font(.system(size: 8)).foregroundStyle(.secondary)
         }
         .padding(11).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -202,5 +175,91 @@ struct StudioPreview: View {
             Spacer(minLength: 0)
         }.padding(10).frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { surface(.library) }
+    }
+}
+
+
+/// Keep each record's animated face in its own small concrete view. The
+/// parent deck does not have to infer the TimelineView's nested types.
+@MainActor
+private struct RecordPreview: View {
+    let artwork: Artwork?
+    let accent: Color
+    let rotating: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !rotating)) { context in
+            recordFace
+                .rotationEffect(.degrees(rotation(at: context.date)))
+                .overlay(alignment: .top) {
+                    Capsule().fill(accent).frame(width: 3, height: 12).padding(.top, 3)
+                }
+                .overlay(Circle().strokeBorder(accent.opacity(0.85), lineWidth: 1.5))
+        }
+    }
+
+    private func rotation(at date: Date) -> Double {
+        guard rotating else { return 0 }
+        let elapsed = date.timeIntervalSinceReferenceDate
+        let cycle = elapsed.truncatingRemainder(dividingBy: 1.8)
+        return (cycle / 1.8) * 360
+    }
+
+    private var recordFace: some View {
+        ZStack {
+            Circle().fill(Color.black)
+            ForEach(0..<12) { index in
+                Circle()
+                    .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+                    .padding(CGFloat(index) * 3 + 4)
+            }
+            Circle().fill(accent.opacity(0.9)).padding(34)
+            Circle().fill(Color.white.opacity(0.8)).frame(width: 6, height: 6)
+            if let artwork {
+                ArtworkLayer(artwork: artwork).clipShape(Circle())
+            }
+        }
+    }
+}
+
+/// Two simulation-only channels use independent Canvas rows. Drawing and
+/// numeric calculations have explicit concrete types, outside the parent's
+/// SwiftUI result-builder and outside the Canvas renderer closure.
+@MainActor
+private struct WaveformPreviewRow: View {
+    let channel: Int
+    let accent: Color
+
+    var body: some View {
+        Canvas { context, size in
+            draw(in: context, size: size)
+        }
+    }
+
+    private func draw(in context: GraphicsContext, size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let barCount: Int = Swift.max(15, Int(size.width / 4))
+        let spacing: CGFloat = size.width / CGFloat(barCount)
+
+        for index in 0..<barCount {
+            let phase: Double = Double(index)
+            let channelOffset: Double = Double(channel)
+            let beat: Double = sin(phase * 0.49 + channelOffset)
+            let texture: Double = cos(phase * 1.6)
+            let magnitude: Double = 0.12 + 0.82 * abs(beat * texture)
+            let height: CGFloat = CGFloat(magnitude) * size.height
+            let x: CGFloat = CGFloat(index) * spacing
+            let y: CGFloat = (size.height - height) * 0.5
+            let rect = CGRect(x: x, y: y, width: 2, height: height)
+            let path = Path(roundedRect: rect, cornerRadius: 0.8)
+            let fillColor: Color = index % 5 == 0 ? Color.white.opacity(0.75) : accent
+            context.fill(path, with: .color(fillColor))
+        }
+
+        let playheadX: CGFloat = size.width * 0.55
+        var playhead = Path()
+        playhead.move(to: CGPoint(x: playheadX, y: 0))
+        playhead.addLine(to: CGPoint(x: playheadX, y: size.height))
+        context.stroke(playhead, with: .color(Color.white), lineWidth: 1)
     }
 }
