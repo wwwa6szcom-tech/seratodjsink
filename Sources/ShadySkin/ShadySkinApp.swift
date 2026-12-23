@@ -25,9 +25,10 @@ struct ShadySkinApp: App {
 }
 
 private enum StudioPage: String, CaseIterable {
-    case editor, history, compatibility, flow
+    case home, editor, flow, compatibility, history
     var icon: String {
         switch self {
+        case .home: return "rectangle.grid.2x2"
         case .editor: return "slider.horizontal.3"
         case .history: return "clock.arrow.circlepath"
         case .compatibility: return "checkmark.shield"
@@ -42,11 +43,12 @@ struct StudioView: View {
     @StateObject private var flowLauncher = FlowLauncher()
     @AppStorage("englishLanguage") private var english = false
     @State private var selected: Region = .workspace
-    @State private var page: StudioPage = .editor
+    @State private var page: StudioPage = .home
 
-    private let panel = Color(red: 0.115, green: 0.116, blue: 0.14)
-    private let canvas = Color(red: 0.076, green: 0.079, blue: 0.10)
-    private let red = Color(red: 0.89, green: 0.19, blue: 0.25)
+    private let panel = Color(red: 0.085, green: 0.086, blue: 0.102)
+    private let canvas = Color(red: 0.046, green: 0.047, blue: 0.058)
+    private let red = Color(red: 0.96, green: 0.24, blue: 0.30)
+    private let subtleLine = Color.white.opacity(0.10)
 
     var body: some View {
         HStack(spacing: 0) {
@@ -55,6 +57,7 @@ struct StudioView: View {
                 toolbar
                 Divider()
                 switch page {
+                case .home: home
                 case .editor: editor
                 case .history: history
                 case .compatibility: compatibility
@@ -108,70 +111,235 @@ struct StudioView: View {
 
     private func pageName(_ p: StudioPage) -> String {
         switch p {
-        case .editor: return t("主题编辑器", "Theme editor")
-        case .history: return t("备份与还原", "Restore & backups")
-        case .compatibility: return t("Serato 检测", "Serato check")
-        case .flow: return t("智能选曲 / 演出", "Smart mixing / live")
+        case .home: return t("工作台", "Workspace")
+        case .editor: return t("SKIN · 主题工作室", "SKIN · Theme studio")
+        case .history: return t("备份与还原", "Backup & restore")
+        case .compatibility: return t("Serato 安装检测", "Serato installation")
+        case .flow: return t("FLOW · 智能选曲", "FLOW · Smart mixing")
         }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10).fill(red)
-                    Image(systemName: "opticaldisc").font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
-                }.frame(width: 40, height: 40)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("DJ NB").font(.system(size: 19, weight: .black, design: .monospaced))
-                    Text(t("一款牛逼惨的助手", "SKIN + FLOW")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    RoundedRectangle(cornerRadius: 11).fill(red)
+                    Image(systemName: "waveform").font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
+                }.frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("DJ NB").font(.system(size: 23, weight: .black, design: .monospaced))
+                    Text("SKIN / FLOW").font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .tracking(2).foregroundStyle(.secondary)
                 }
-            }
+            }.padding(.bottom, 9)
             Divider()
-            ForEach(StudioPage.allCases, id: \.self) { p in
-                Button { page = p } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: p.icon).frame(width: 18)
-                        Text(pageName(p)).font(.system(size: 12, weight: .medium))
-                        Spacer(minLength: 0)
-                    }
-                    .padding(10)
-                    .foregroundStyle(page == p ? Color.white : Color.secondary)
-                    .background(page == p ? red.opacity(0.24) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain)
+            Text(t("演出工作台", "PERFORMANCE"))
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .foregroundStyle(.secondary).padding(.horizontal, 8)
+            ForEach([StudioPage.home, .editor, .flow], id: \.self) { p in navItem(p) }
+            Divider().padding(.vertical, 3)
+            Text(t("系统与安全", "SYSTEM & SAFETY"))
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .foregroundStyle(.secondary).padding(.horizontal, 8)
+            ForEach([StudioPage.compatibility, .history], id: \.self) { p in navItem(p) }
+            Spacer(minLength: 10)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "shield.lefthalf.filled").foregroundStyle(.secondary)
+                    Text(t("原生换肤未验证", "Native skin unverified"))
+                        .font(.caption.weight(.semibold))
+                }.foregroundStyle(.orange)
+                Text(t("检测只读 · 不写入 Serato", "Read-only check · no Serato writes"))
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            VStack(alignment: .leading, spacing: 9) {
-                Text(t("语言", "Language")).font(.caption).foregroundStyle(.secondary)
-                Picker(t("语言", "Language"), selection: $english) {
-                    Text("简体中文").tag(false)
-                    Text("English").tag(true)
-                }.labelsHidden()
-                Divider()
-                Text("v0.2.0-alpha  •  MIT").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(canvas, in: RoundedRectangle(cornerRadius: 7))
+            Text(t("语言", "Language")).font(.caption).foregroundStyle(.secondary)
+            Picker(t("语言", "Language"), selection: $english) {
+                Text("简体中文").tag(false)
+                Text("English").tag(true)
+            }.labelsHidden()
+            Text("v0.2.0-alpha  /  MIT").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
         }
-        .padding(17)
-        .frame(width: 200)
+        .padding(15)
+        .frame(width: 202)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(panel)
+        .overlay(alignment: .trailing) { Rectangle().fill(subtleLine).frame(width: 1) }
+    }
+
+    private func navItem(_ p: StudioPage) -> some View {
+        Button { page = p } label: {
+            HStack(spacing: 10) {
+                Rectangle().fill(page == p ? red : Color.clear).frame(width: 3)
+                Image(systemName: p.icon).font(.system(size: 15)).frame(width: 18)
+                Text(pageName(p)).font(.system(size: 12, weight: page == p ? .bold : .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 12).padding(.trailing, 7)
+            .contentShape(Rectangle())
+            .foregroundStyle(page == p ? Color.white : Color.secondary)
+            .background(page == p ? red.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        }.buttonStyle(.plain)
     }
 
     private var toolbar: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(pageName(page)).font(.title2.bold())
-                Text(page == .flow ? t("音乐分析与推荐", "Music analysis and suggestions") : t("Serato DJ Pro 4.x 专题设计", "For Serato DJ Pro 4.x visuals")).font(.caption).foregroundStyle(.secondary)
+                Text(pageName(page)).font(.system(size: 21, weight: .bold))
+                Text(pageSubtitle).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             Spacer()
-            if page != .flow {
-            Button(t("导入", "Import")) { model.importTheme() }
-            Button(t("导出", "Export")) { model.exportTheme() }
-            Button { model.save() } label: { Label(t("保存主题", "Save theme"), systemImage: "square.and.arrow.down") }
-                .buttonStyle(.borderedProminent).tint(red)
-                .disabled(!model.isDirty)
+            if page == .editor {
+                Button(t("导入", "Import")) { model.importTheme() }.buttonStyle(.bordered)
+                Button(t("导出", "Export")) { model.exportTheme() }.buttonStyle(.bordered)
+                Button { model.save() } label: {
+                    Label(t("保存到工作室", "Save to studio"), systemImage: "square.and.arrow.down")
+                }.buttonStyle(.borderedProminent).tint(red)
+                 .disabled(!model.isDirty)
+            } else {
+                statusPill(t("本地工具", "LOCAL"), icon: "internaldrive", color: .secondary)
             }
-        }.padding(.horizontal, 22).padding(.vertical, 15)
+        }
+        .padding(.horizontal, 24).padding(.vertical, 15)
+        .background(panel)
+    }
+
+    private var pageSubtitle: String {
+        switch page {
+        case .home: return t("主题设计、智能选曲与本地安全管理", "Themes, next-track suggestions and local safety")
+        case .editor: return t("独立视觉预览 · 不修改 Serato", "Independent visual preview · Serato unchanged")
+        case .flow: return t("本地曲库分析与衔接推荐", "Local library analysis and transition suggestions")
+        case .compatibility: return t("Serato DJ Pro 4.x · 只读兼容性诊断", "Serato DJ Pro 4.x · read-only inspection")
+        case .history: return t("管理工作室主题历史与还原", "Manage studio theme backups")
+        }
+    }
+
+    private func statusPill(_ title: String, icon: String, color: Color) -> some View {
+        Label(title, systemImage: icon)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    private var home: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("DJ NB / CONTROL ROOM")
+                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .tracking(2).foregroundStyle(red)
+                    Text(t("你的 DJ 工作台", "Your DJ workspace"))
+                        .font(.system(size: 32, weight: .black))
+                    Text(t("安排主题、准备曲库，找到下一首歌。", "Design themes, prepare your library and find the next track."))
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    LinearGradient(colors: [red.opacity(0.14), panel, panel], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(subtleLine))
+
+                HStack(alignment: .top, spacing: 13) {
+                    moduleCard(
+                        code: "01 / SKIN",
+                        title: t("主题工作室", "Theme studio"),
+                        icon: "opticaldisc",
+                        description: t("分别设置左右唱盘、Deck、波形、列表和工作区图片。导入、编辑并保存本地主题。",
+                                       "Customize artwork for two records, decks, waveform, library and workspace. Import, edit and save local themes."),
+                        state: t("仅预览 · 原生未验证", "Preview · native unverified"),
+                        stateIcon: "eye", stateColor: .orange,
+                        action: t("打开主题工作室", "Open theme studio"), target: .editor
+                    )
+                    moduleCard(
+                        code: "02 / FLOW",
+                        title: t("智能选曲", "Smart mixing"),
+                        icon: "waveform.path",
+                        description: t("扫描曲库，启用音频与离线 AI 分析，进入演出推荐窗口或紧凑浮窗。历史监听为实验功能。",
+                                       "Scan your library, enable audio and offline AI analysis, and enter the mixing window or compact live popover. History monitoring is experimental."),
+                        state: flowLauncher.running ? t("选曲窗口运行中", "Mixing window running") : t("准备启动", "Ready to launch"),
+                        stateIcon: flowLauncher.running ? "circle.fill" : "arrow.up.right.square",
+                        stateColor: flowLauncher.running ? .green : .secondary,
+                        action: t("进入智能选曲", "Open smart mixing"), target: .flow
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(t("设备与安全", "Device & safety")).font(.headline)
+                    HStack(spacing: 14) {
+                        safetyTile(
+                            icon: "checkmark.shield",
+                            title: t("Serato 安装检测", "Serato installation"),
+                            detail: model.inspection.map { "Serato DJ Pro " + $0.version } ?? t("尚未检测安装", "Installation not checked"),
+                            action: t("检查", "Inspect")
+                        ) { page = .compatibility }
+                        safetyTile(
+                            icon: "archivebox",
+                            title: t("本地主题备份", "Local theme backups"),
+                            detail: "\(model.backups.count)" + t(" 个历史版本", " saved versions"),
+                            action: t("管理", "Manage")
+                        ) { page = .history }
+                    }
+                    Text(t("重要：主题工作室不会修改 Serato。仅替换独立预览并不表示原生换肤成功。恢复功能仅还原工作室主题。",
+                           "Important: the theme studio does not modify Serato. A preview is not native skinning. Restore applies only to studio themes."))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(17)
+                .background(panel, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(subtleLine))
+            }.padding(24).frame(maxWidth: 1100, alignment: .leading)
+             .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    private func moduleCard(code: String, title: String, icon: String, description: String,
+                            state: String, stateIcon: String, stateColor: Color, action: String,
+                            target: StudioPage) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text(code).font(.system(size: 11, weight: .bold, design: .monospaced)).tracking(2).foregroundStyle(red)
+                Spacer()
+                Image(systemName: icon).font(.system(size: 26, weight: .semibold)).foregroundStyle(red)
+            }
+            Text(title).font(.title2.bold())
+            Text(description).font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 52, alignment: .topLeading)
+            statusPill(state, icon: stateIcon, color: stateColor)
+            Button { page = target } label: {
+                HStack {
+                    Text(action).fontWeight(.semibold)
+                    Spacer()
+                    Image(systemName: "arrow.right")
+                }.frame(maxWidth: .infinity).padding(5)
+            }.buttonStyle(.borderedProminent).tint(red)
+        }
+        .padding(18).frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(subtleLine))
+    }
+
+    private func safetyTile(icon: String, title: String, detail: String, action: String,
+                            perform: @escaping () -> Void) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(red)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 5)
+            Button(action, action: perform).buttonStyle(.bordered)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(canvas, in: RoundedRectangle(cornerRadius: 7))
     }
 
     private var editor: some View {
@@ -179,16 +347,26 @@ struct StudioView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     HStack {
-                        Text(t("外观预览", "Visual preview")).font(.headline)
+                        Text(t("01 / 视觉模拟", "01 / VISUAL SIMULATION"))
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced)).tracking(1)
                         Spacer()
-                        Label(t("非原生", "Not native"), systemImage: "eye").font(.caption).foregroundStyle(.secondary)
+                        statusPill(t("独立预览", "PREVIEW ONLY"), icon: "eye", color: .orange)
                     }
                     StudioPreview(theme: model.theme, english: english)
-                    Text(t("背景区域", "Background regions")).font(.headline)
+                    HStack {
+                        Image(systemName: "info.circle").foregroundStyle(.orange)
+                        Text(t("此处展示独立模拟，不是 Serato 实际界面。保存不会应用原生换肤。",
+                               "This is an independent simulation, not the Serato interface. Saving does not apply a native skin."))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }.font(.caption).foregroundStyle(.secondary)
+                        .padding(11).background(panel, in: RoundedRectangle(cornerRadius: 7))
+                    Text(t("02 / 背景区域", "02 / BACKGROUND REGIONS"))
+                       .font(.system(size: 11, weight: .heavy, design: .monospaced)).tracking(1)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 8)], spacing: 8) {
                         ForEach(Region.allCases.filter { !$0.isVinyl }) { region in regionTile(region) }
                     }
-                    Text(t("完整唱片图", "Full record artwork")).font(.headline)
+                    Text(t("03 / 双唱盘图片", "03 / DUAL RECORD ARTWORK")).font(.system(size: 11, weight: .heavy, design: .monospaced)).tracking(1)
                     HStack(spacing: 8) { regionTile(.leftVinyl); regionTile(.rightVinyl) }
                     Toggle(t("旋转预览（模拟）", "Animate records (simulation)"), isOn: $model.theme.rotateVinyl)
                         .toggleStyle(.switch).tint(red)
@@ -198,7 +376,7 @@ struct StudioView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text(t("主题属性", "Theme properties")).font(.headline)
+                    Text(t("主题属性", "Theme properties")).font(.system(size: 16, weight: .bold))
                     Text(t("主题名称", "Theme name")).font(.caption).foregroundStyle(.secondary)
                     TextField(t("输入名称", "Theme name"), text: $model.theme.name)
                     HStack {
@@ -210,7 +388,8 @@ struct StudioView: View {
                         ), supportsOpacity: false).labelsHidden()
                     }
                     Divider()
-                    Label(regionName(selected), systemImage: regionIcon(selected)).font(.headline)
+                    Text(t("当前编辑区域", "SELECTED REGION")).font(.system(size: 10, weight: .heavy, design: .monospaced)).tracking(1).foregroundStyle(.secondary)
+                    Label(regionName(selected), systemImage: regionIcon(selected)).font(.headline).foregroundStyle(red)
                     if selected.isVinyl {
                         Text(t("上传整张唱片图，包含中心圆标。", "Upload a full record, including the center label."))
                             .font(.caption).foregroundStyle(.secondary)
@@ -298,7 +477,8 @@ struct StudioView: View {
     private var history: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text(t("恢复前自动备份", "Backup before restore")).font(.title3.bold())
+                Label(t("工作室主题还原", "Studio theme restore"), systemImage: "archivebox").font(.title3.bold())
+                statusPill(t("只还原本地主题 · 不还原 Serato", "Studio only · not Serato"), icon: "shield.lefthalf.filled", color: .orange)
                 Text(t("保存、导入、还原及恢复历史版本时，旧主题会先备份。历史记录保存在本地，仅包含本软件的数据。",
                        "Previous themes are backed up before saving, importing or restoring. History is local and contains only studio data."))
                     .foregroundStyle(.secondary)
@@ -335,10 +515,10 @@ struct StudioView: View {
     private var compatibility: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Label(t("原生换肤：未支持", "Native skinning: unavailable"), systemImage: "exclamationmark.triangle.fill")
+                Label(t("原生换肤：尚未验证", "Native skinning: not verified"), systemImage: "exclamationmark.triangle.fill")
                     .font(.title3.bold()).foregroundStyle(.orange)
-                Text(t("本版本是独立的主题编辑器。它不替换 Serato 的壁纸、唱盘或界面资源；安装检测只读取应用信息与候选资源名称。",
-                       "This release is a standalone editor. It does not replace wallpaper, records or UI in Serato; inspection reads app metadata and candidate resource names only."))
+                Text(t("本版本不替换 Serato 的壁纸、唱盘或界面资源；安装检测只读取应用信息与候选资源名称。检测成功不等于原生换肤可用。",
+                       "This build does not replace wallpaper, records or UI in Serato. Inspection reads app metadata and candidate resource names only. Successful inspection does not establish native skin support."))
                     .foregroundStyle(.secondary)
                 HStack {
                     Button(t("检测 Serato 安装", "Detect Serato")) { model.detect() }.buttonStyle(.borderedProminent).tint(red)
@@ -365,9 +545,9 @@ struct StudioView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            Image(systemName: model.isError ? "exclamationmark.circle.fill" : "checkmark.shield")
-                .foregroundStyle(model.isError ? Color.orange : Color.green)
-            Text(model.status.isEmpty ? t("仅本地编辑 · 不修改 Serato", "Local editing only · Serato unchanged") : model.status)
+            Image(systemName: model.isError ? "exclamationmark.circle.fill" : "internaldrive")
+                .foregroundStyle(model.isError ? Color.orange : Color.secondary)
+            Text(model.status.isEmpty ? t("本地工作室 · 未修改 Serato", "Local workspace · Serato unchanged") : model.status)
                 .lineLimit(2)
             Spacer()
             Text(model.isDirty ? t("未保存", "Unsaved") : t("已保存", "Saved"))

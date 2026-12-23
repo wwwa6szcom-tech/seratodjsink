@@ -48,10 +48,23 @@ struct StudioPreview: View {
     var body: some View {
         VStack(spacing: 10) {
             HStack {
-                Text("SHADY / STUDIO").font(.system(size: 12, weight: .heavy, design: .monospaced)).tracking(2)
+                HStack(spacing: 7) {
+                    Image(systemName: "waveform").foregroundStyle(color)
+                    Text("DJ NB / SKIN").font(.system(size: 11, weight: .heavy, design: .monospaced)).tracking(2)
+                }
                 Spacer()
-                Text(t("独立外观预览", "VISUAL PREVIEW")).font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                Text(t("仅模拟 · 非 Serato", "SIMULATION · NOT SERATO"))
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundStyle(.orange)
             }
+            .padding(9).background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: 8) {
+                Text("DECK 01")
+                Spacer()
+                Text(t("独立外观预览", "VISUAL PREVIEW"))
+                Spacer()
+                Text("DECK 02")
+            }.font(.system(size: 9, weight: .heavy, design: .monospaced)).tracking(1).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 deck(.leftDeck, .leftVinyl, "A")
                 signal
@@ -90,9 +103,10 @@ struct StudioPreview: View {
         VStack(spacing: 6) {
             HStack {
                 Text(label).font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .padding(6).background(color, in: RoundedRectangle(cornerRadius: 4))
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .background(color, in: RoundedRectangle(cornerRadius: 3))
                 Spacer(minLength: 0)
-                Text("— BPM").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                Text("— BPM").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
             }
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !theme.rotateVinyl)) { context in
                 let angle = theme.rotateVinyl ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8 * 360 : 0
@@ -114,6 +128,13 @@ struct StudioPreview: View {
                 .overlay(Circle().strokeBorder(color.opacity(0.85), lineWidth: 1.5))
             }
             .frame(width: 108, height: 108)
+            HStack(spacing: 4) {
+                ForEach(0..<4) { index in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(index == 0 ? color.opacity(0.55) : .white.opacity(0.10))
+                        .frame(height: 12)
+                }
+            }.accessibilityHidden(true)
             Text(t(region == .leftDeck ? "左唱盘" : "右唱盘", region == .leftDeck ? "LEFT DECK" : "RIGHT DECK"))
                 .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.85))
         }
@@ -124,7 +145,7 @@ struct StudioPreview: View {
 
     private var signal: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(t("波形区域", "SIGNAL")).font(.system(size: 10, weight: .bold, design: .monospaced))
+            Text(t("波形预览", "WAVEFORM PREVIEW")).font(.system(size: 9, weight: .heavy, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.8))
             ForEach(0..<2) { channel in
                 Canvas { ctx, size in

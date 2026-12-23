@@ -76,46 +76,93 @@ final class FlowLauncher: ObservableObject {
 struct FlowModuleView: View {
     @ObservedObject var launcher: FlowLauncher
     let english: Bool
+    private let panel = Color(red: 0.085, green: 0.086, blue: 0.102)
+    private let red = Color(red: 0.96, green: 0.24, blue: 0.30)
+    private let line = Color.white.opacity(0.10)
     private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Label("DJ NB · FLOW", systemImage: "waveform.path")
-                    .font(.system(size: 28, weight: .black, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.93, green: 0.26, blue: 0.31))
-                Text(t("你的本地曲库与下一首灵感", "Your local library and next-track suggestions"))
-                    .font(.title2.weight(.semibold))
-                Button {
-                    launcher.launch(english: english)
-                } label: {
-                    Label(launcher.running ? t("演出窗口已打开", "Flow window is running") : t("打开智能选曲", "Open intelligent mixing"),
-                          systemImage: "arrow.up.right.square")
-                        .padding(7)
-                }.buttonStyle(.borderedProminent).tint(.red).disabled(launcher.running)
-                if let error = launcher.errorMessage {
-                    Text(error).foregroundStyle(.orange).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 13) {
+                    HStack {
+                        Text("FLOW / NEXT TRACK").font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .tracking(2).foregroundStyle(red)
+                        Spacer()
+                        Label(launcher.running ? t("选曲窗口运行中", "Mixing window running") : t("准备启动", "Ready to launch"),
+                              systemImage: launcher.running ? "circle.fill" : "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(launcher.running ? Color.green : Color.secondary)
+                    }
+                    Text(t("智能接歌控制室", "Smart mixing control room"))
+                        .font(.system(size: 29, weight: .black))
+                    Text(t("扫描或导入本地音乐，配置离线 AI 分析并选择参考曲目，查找可衔接的歌曲。",
+                           "Scan or import your music, configure offline AI analysis and choose a reference track for transition suggestions."))
+                        .foregroundStyle(.secondary)
+                    Button {
+                        launcher.launch(english: english)
+                    } label: {
+                        Label(launcher.running ? t("选曲窗口已启动", "Mixing window launched") : t("启动智能选曲", "Launch smart mixing"),
+                              systemImage: "arrow.up.right.square")
+                            .font(.headline).padding(7)
+                    }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running)
+                    if let error = launcher.errorMessage {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                            .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    }
                 }
-                Divider()
-                feature("folder", t("本地与 Serato 曲库", "Local and Serato library"), t("扫描指定音乐目录、只读导入 Serato 4.x 曲库。", "Scan music folders; read-only Serato 4.x import."))
-                feature("tag", t("曲风、BPM 与调性", "Genre, BPM and key"), t("标签分类、可选离线 AI、音频估算及 Camelot 匹配。", "Tag classification, optional offline AI, audio estimates and Camelot matching."))
-                feature("music.note.list", t("衔接推荐", "Transition suggestions"), t("平稳、升速和跨风格；支持半拍/双拍及已播排除。", "Smooth, build and crossover; half/double tempo and skip played."))
-                feature("macwindow", t("演出浮窗与复制", "Overlay and clipboard"), t("置顶推荐窗口，一键复制歌名或艺人+歌名。", "Always-on-top suggestions and one-click title / artist + title copy."))
-                Text(t("实验功能：Serato 历史记录监听可能延迟，不能保证识别正在播放的 Deck。不会修改 Serato 的曲库或程序，也不控制播放。",
-                       "Experimental: history polling may lag and cannot identify the active deck reliably. No Serato database or app changes and no playback control."))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .padding(12)
-                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-            }.frame(maxWidth: 750, alignment: .leading).padding(25)
+                .padding(22)
+                .background(LinearGradient(colors: [red.opacity(0.13), panel, panel],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(line))
+
+                Text(t("工作流程", "MIXING WORKFLOW"))
+                    .font(.system(size: 11, weight: .heavy, design: .monospaced)).tracking(2)
+                    .foregroundStyle(.secondary)
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    feature("01", "folder", t("准备本地曲库", "Prepare library"),
+                            t("扫描选定目录或只读导入 Serato 4.x 曲库。", "Scan selected folders or import the Serato 4.x library in read-only mode."))
+                    feature("02", "waveform.path", t("音频与 AI 分析", "Audio & AI analysis"),
+                            t("标签分类、可选离线 AI、音频估算和 Camelot 匹配。", "Tag classification, optional offline AI, audio analysis and Camelot matching."))
+                    feature("03", "music.note.list", t("寻找下一首", "Find the next track"),
+                            t("平稳、升速或跨风格；支持半拍、双拍和排除已播歌曲。", "Smooth, build and crossover; half/double tempo and skip played tracks."))
+                    feature("04", "macwindow", t("演出辅助窗口", "Live assistance"),
+                            t("在选曲窗口启用演出浮窗、快速复制歌名及艺人。全屏和跨空间显示需要实机确认。", "Enable the compact live popover in the mixing window and copy artist and title. Full-screen and Spaces behavior must be verified on the Mac."))
+                }
+                HStack(alignment: .top, spacing: 11) {
+                    Image(systemName: "info.circle.fill").font(.title3).foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(t("演出安全 · 实验功能", "Performance safety · experimental")).font(.headline)
+                        Text(t("Serato 历史记录监听可能有延迟，不能保证识别正在播放的 Deck。不会修改 Serato 的曲库或程序，也不控制播放。",
+                               "Serato history polling may lag and cannot identify the active deck reliably. No Serato database or app changes and no playback control."))
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }.padding(14).background(panel, in: RoundedRectangle(cornerRadius: 8))
+                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(line))
+            }.frame(maxWidth: 960, alignment: .leading).padding(24)
+             .frame(maxWidth: .infinity, alignment: .center)
         }
     }
-    private func feature(_ icon: String, _ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon).font(.title2).foregroundStyle(.red).frame(width: 34)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline)
-                Text(detail).foregroundStyle(.secondary)
+
+    private func feature(_ number: String, _ icon: String, _ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(number).font(.system(size: 12, weight: .heavy, design: .monospaced)).foregroundStyle(red)
+                Spacer()
+                Image(systemName: icon).font(.title3.weight(.semibold)).foregroundStyle(red)
             }
-        }
+            Text(title).font(.headline)
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 32, alignment: .topLeading)
+        }.padding(14).frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(panel, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(line))
     }
 }
