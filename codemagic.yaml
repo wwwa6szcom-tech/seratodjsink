@@ -6,13 +6,19 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 100
     environment:
-      xcode: latest
+      xcode: '26.1' # macOS 26.1 build image; do not silently advance the deployment OS
     scripts:
       - name: Verify Apple Silicon and test Swift core
         script: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           sw_vers
+          # Prevent a newer macOS image from introducing unavailable system symbols.
+          OS_VERSION="$(sw_vers -productVersion)"
+          case "$OS_VERSION" in
+            26.1|26.1.*) ;;
+            *) echo "Expected macOS 26.1 build host; got $OS_VERSION" >&2; exit 1 ;;
+          esac
           swift --version
           swift test
       - name: Select Python with Tk and build the offline AI installer
