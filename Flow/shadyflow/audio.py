@@ -1,11 +1,17 @@
 """Read-only metadata and bounded spectral analysis; never alters audio."""
 from __future__ import annotations
-import json, re, shutil, subprocess
+import json, re, shutil, subprocess, sys
 from pathlib import Path
 import numpy as np
 from .core import Track, UNKNOWN, camelot, classify_text, classify_many, positive_bpm, path_key, MAJOR, MINOR
 
 def executable(name):
+    if getattr(sys,"frozen",False):
+        # The PyInstaller helper is relocatable and never relies on PATH/Homebrew.
+        bundled=Path(sys._MEIPASS)/name
+        if bundled.is_file():
+            return str(bundled)
+        raise RuntimeError(f"DJ NB 安装包缺少 {name}，请重新下载完整安装包")
     found=shutil.which(name)
     if found: return found
     for base in ("/opt/homebrew/bin","/usr/local/bin","/opt/local/bin"):
@@ -129,6 +135,14 @@ def analyze(path,source="本地",hints=None,previous=None,model=None):
     except Exception as e:
         t.error=(t.error+"；" if t.error else "")+f"音频/模型分析失败：{str(e)[:180]}"
     return t
+
+def bundled_model():
+    if getattr(sys,"frozen",False):
+        # The model is an optional signed resource outside the frozen Python runtime.
+        model=Path(sys.executable).parent.parent/"Resources"/"AIModel"
+        if (model/"model.safetensors").is_file() and (model/"config.json").is_file():
+            return str(model)
+    return None
 
 class LocalGenreModel:
     """Local model folder only. No download, remote code or audio transmission."""

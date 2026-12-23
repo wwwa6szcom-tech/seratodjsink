@@ -27,20 +27,30 @@ final class FlowLauncher: ObservableObject {
     func launch(english: Bool) {
         guard !running else { return }
         errorMessage = nil
-        let entry = sourceDirectory.appendingPathComponent("main.py")
-        guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
-            errorMessage = english ? "Run: bash scripts/install.sh (Python runtime is missing)." :
-                "请先在源码目录执行 bash scripts/install.sh（尚未安装 Python 运行环境）。"
-            return
-        }
-        guard FileManager.default.isReadableFile(atPath: entry.path) else {
-            errorMessage = english ? "Flow source was not found. Rebuild the app." : "找不到 Flow 模块，请重新构建应用。"
-            return
-        }
         let child = Process()
-        child.executableURL = pythonURL
-        child.arguments = [entry.path]
-        child.currentDirectoryURL = sourceDirectory
+        // Installed DMG: launch the signed, frozen helper inside this same bundle.
+        let embedded = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow")
+        if FileManager.default.isExecutableFile(atPath: embedded.path) {
+            child.executableURL = embedded
+            child.arguments = []
+            child.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        } else {
+            // Keep the source-build workflow for contributors.
+            let entry = sourceDirectory.appendingPathComponent("main.py")
+            guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
+                errorMessage = english ? "The Flow runtime is missing. Download the complete DJ NB DMG." :
+                    "缺少 Flow 运行环境，请下载完整 DJ NB DMG 安装包。"
+                return
+            }
+            guard FileManager.default.isReadableFile(atPath: entry.path) else {
+                errorMessage = english ? "Flow source was not found. Rebuild the app." : "找不到 Flow 模块，请重新构建应用。"
+                return
+            }
+            child.executableURL = pythonURL
+            child.arguments = [entry.path]
+            child.currentDirectoryURL = sourceDirectory
+        }
         var env = ProcessInfo.processInfo.environment
         env["SHADY_FLOW_LANG"] = english ? "en" : "zh"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -51,7 +61,7 @@ final class FlowLauncher: ObservableObject {
                 guard let self else { return }
                 self.running = false
                 self.process = nil
-                if status != 0 { self.errorMessage = "Flow exited with code \(status). Run the installation script and try again." }
+                if status != 0 { self.errorMessage = "Flow exited with code \(status). Please try reinstalling the complete app." }
             }
         }
         do {

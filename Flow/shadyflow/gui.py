@@ -6,7 +6,7 @@ from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 from dataclasses import replace
 from .core import Store, GENRES, UNKNOWN, discover, recommend, path_key, camelot, positive_bpm
-from .audio import analyze, LocalGenreModel, executable
+from .audio import analyze, LocalGenreModel, executable, bundled_model
 from .serato import default_db, import_library, HistoryMonitor
 
 BG="#111114"; PANEL="#1c1c20"; FG="#f2eff1"; MUTED="#b2a9af"; ACCENT="#f1606b"; LINE="#383039"
@@ -68,7 +68,7 @@ class App:
         self.scan_buttons=[]
         for zh,en,fn,accent in [
             ("扫描音乐文件夹","Scan folder",self.scan_folder,True),("导入 Serato","Import Serato",self.scan_serato,False),
-            ("选择 AI 模型","Local AI model",self.choose_model,False),("重新分析待确认","Reanalyze unknown",self.reanalyze,False)]:
+            ("离线 AI 曲风","Offline AI genre",self.choose_model,False),("重新分析待确认","Reanalyze unknown",self.reanalyze,False)]:
             b=ttk.Button(tools,text=self.tr(zh,en),command=fn,style="Accent.TButton" if accent else "TButton");b.pack(side="left",padx=(0,7));self.scan_buttons.append(b)
         ttk.Button(tools,text=self.tr("停止扫描","Stop"),command=self.cancel.set).pack(side="left")
         ttk.Label(tools,textvariable=self.stats,style="Muted.TLabel").pack(side="right")
@@ -232,6 +232,20 @@ class App:
         t=self.tracks.get(self.selected)
         if t and sys.platform=="darwin": subprocess.Popen(["open","-R",t.path])
     def choose_model(self):
+        model=bundled_model()
+        if model:
+            if messagebox.askyesno("DJ NB · FLOW",self.tr(
+                "启用内置离线 AI 曲风模型？只分析待确认曲目，建议演出前使用。选择否则关闭。",
+                "Enable the bundled offline AI genre model? It only analyzes unknown tracks. Use it before performing. No disables it.")):
+                self.model_folder=model
+                self.set_status("内置 AI 已启用，请扫描或重新分析待确认曲目。","Bundled AI enabled; scan or reanalyze unknown tracks.")
+            else:
+                self.model_folder=None
+                self.set_status("AI 已关闭。","AI disabled.")
+            return
+        if getattr(sys,"frozen",False):
+            messagebox.showinfo("DJ NB · FLOW",self.tr("此基础安装包使用文件标签分类。离线 AI 模型需完整 AI 安装包。","This basic installer classifies by metadata. The full AI installer includes the offline model."))
+            return
         p=filedialog.askdirectory(title=self.tr("选择已下载的本地 AST 模型文件夹","Choose local AST model folder"))
         if p:self.model_folder=p;self.set_status("AI 模型已选择；下一次扫描时加载。","Local model selected; loaded on next scan.")
     def scan_folder(self):

@@ -4,7 +4,13 @@
 
 [English](README_EN.md) · [原主题模块说明](docs/SHADY-SKIN-README.md) · [兼容性与测试](docs/INTEGRATION.md)
 
-## 安装（Apple Silicon / Intel Mac）
+## DMG 安装（Apple Silicon Mac，无终端）
+
+打开 [GitHub Actions](https://github.com/wwwa6szcom-tech/seratodjsink/actions)，找到最新成功的 DJ NB macOS 构建，在 Artifacts 下载 **DJ-NB-AppleSilicon-full-DMG**，解压 ZIP 并打开其中的 `DJ-NB-arm64-full.dmg`。拖入 Applications 即可。完整 AI 版内置 Python、Tk、NumPy、FFmpeg、FFprobe 和本地 AST 模型与推理运行库；无需安装第三方运行环境。较小的 base 版内置基础分析依赖，默认元数据分类，不含 AI 模型。若构建尚未成功，安装包尚未发布。
+
+目前构建目标为 M 系列芯片、macOS 13+，仍需真机验收；ad-hoc 签名不等于 Apple 公证。先验证来源与 SHA-256，勿关闭 SIP 或 Gatekeeper。详见映像中的安装说明。主题备份和曲库缓存沿用原路径。AI 版请在 FLOW 点击「离线 AI 曲风」启用内置分类模型，建议演出前分析。
+
+## 源码安装（开发者，Apple Silicon / Intel Mac）
 
 目标 macOS 13+、Xcode 15+（Swift 5.9+）、Python 3.10–3.12（推荐 python.org 的 Python 3.12，含 Tk），以及 FFmpeg。安装 Xcode Command Line Tools 后，在 Mac 终端执行：
 
@@ -19,7 +25,7 @@ bash scripts/install.sh
 
 脚本在本机创建独立 Python venv、安装 NumPy、编译 SwiftUI 程序并打开 `dist/DJ NB.app`，可手动拖到 Applications。运行环境位于 `~/Library/Application Support/SHADY DJ/FlowRuntime`（为兼容旧版故意保留原路径）；曲库缓存和主题备份也继续使用原数据目录，无需迁移。应用文件名为 `DJ NB.app`，DMG 输出为 `DJ-NB.dmg`。应用不是经过 Apple 公证的正式发行版，**不需要关闭 Gatekeeper 或 SIP**。不使用 sudo，也不修改 Serato。
 
-只构建主题编辑器及 Flow 入口：`bash scripts/build-app.sh`；DMG：`bash scripts/build-dmg.sh`。这些构建物包含 Flow 源码，但须安装本地 Python 运行环境才能运行 Flow。CI zip 也不包含 Python/FFmpeg 依赖。开发者可直接运行 `swift run DJ-NB`。
+只构建主题编辑器及 Flow 入口：`bash scripts/build-app.sh`；DMG：`bash scripts/build-dmg.sh`。build-app.sh 仅生成源码开发版，须本地 Python 环境；build-dmg.sh 构建自包含 DMG（默认 full，参数 base 可构建较小版）。CI 安装包内置运行时，无需终端安装。开发者可直接运行 `swift run DJ-NB`。
 
 ## DJ NB · SKIN：主题编辑与安全还原
 

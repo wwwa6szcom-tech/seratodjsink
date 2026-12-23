@@ -1,35 +1,55 @@
-name: DJ NB macOS checks
+name: DJ NB macOS checks and standalone DMG
 on:
   push:
-  pull_request:
+    branches: [integration/shady-dj]
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: macos-latest
+  package:
+    name: Apple Silicon DMG (${{ matrix.variant }})
+    runs-on: macos-15
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, full]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Flow test requirements
+      - name: Select Tk-enabled Python
+        shell: bash
         run: |
-          python -m pip install -r Flow/requirements.txt
-          brew install ffmpeg
-      - name: Python core tests
-        working-directory: Flow
-        run: python -m unittest discover -s tests -v
-      - name: Swift checks
-        run: swift test
-      - name: Build app
-        run: bash scripts/build-app.sh
-      - name: Archive app
-        run: ditto -c -k --keepParent "dist/DJ NB.app" "dist/DJ-NB-macOS.zip"
-      - uses: actions/upload-artifact@v4
+          PY="$(command -v python)"
+          if ! "$PY" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'; then
+            brew install python@3.12 python-tk@3.12
+            PY="$(brew --prefix python@3.12)/bin/python3.12"
+          fi
+          "$PY" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'
+          echo "PYTHON=$PY" >> "$GITHUB_ENV"
+      - name: Swift core tests and compile
+        run: |
+          swift --version
+          swift test
+          swift build -c release
+      - name: Python tests
+        run: |
+          "$PYTHON" -m pip install -r Flow/requirements.txt
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          cd Flow
+          "$PYTHON" -m unittest discover -s tests -v
+      - name: Build self-contained DMG and test embedded runtime
+        run: bash scripts/build-standalone.sh "${{ matrix.variant }}"
+      - name: Upload installer and SHA-256
+        uses: actions/upload-artifact@v4
         with:
-          name: DJ-NB-macOS
-          path: dist/DJ-NB-macOS.zip
+          name: DJ-NB-AppleSilicon-${{ matrix.variant }}-DMG
+          path: |
+            dist/DJ-NB-arm64-${{ matrix.variant }}.dmg
+            dist/DJ-NB-arm64-${{ matrix.variant }}.dmg.sha256
           if-no-files-found: error

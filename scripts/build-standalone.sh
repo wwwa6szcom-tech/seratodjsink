@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Developer/CI only. End users drag the produced app from the DMG to Applications.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ "$(uname -s)" == Darwin ]] || { echo "Run this on macOS, not Linux." >&2; exit 1; }
+ROOT="$PWD"
+MODE="${1:-base}"
+[[ "$MODE" == base || "$MODE" == full ]] || { echo "Use base or full" >&2; exit 2; }
+PYTHON="${PYTHON:-python3}"
+WORK="$ROOT/.packaging"
+mkdir -p "$WORK"
+export MACOSX_DEPLOYMENT_TARGET=13.0
+"$PYTHON" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'
+"$PYTHON" -m venv "$WORK/venv"
+PY="$WORK/venv/bin/python"
+"$PY" -m pip install --upgrade pip
+"$PY" -m pip install -r Flow/requirements.txt 'pyinstaller>=6.13,<7'
+EXTRA=()
+if [[ "$MODE" == full ]]; then
+  "$PY" -m pip install -r Flow/requirements-ai.txt
+  "$PY" - <<'PY'
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id="MIT/ast-finetuned-audioset-10-10-0.4593",local_dir=".packaging/AIModel",
+                  allow_patterns=["config.json","preprocessor_config.json","model.safetensors","README.md","LICENSE*"])
+PY
+  rm -rf "$WORK/AIModel/.cache"
+  EXTRA=(--collect-data transformers --collect-submodules transformers.models.audio_spectrogram_transformer
+    --hidden-import transformers.models.auto --hidden-import transformers.models.audio_spectrogram_transformer.modeling_audio_spectrogram_transformer
+    --hidden-import transformers.models.audio_spectrogram_transformer.feature_extraction_audio_spectrogram_transformer
+    --recursive-copy-metadata transformers --copy-metadata torch --copy-metadata safetensors)
+else
+  EXTRA=(--exclude-module torch --exclude-module transformers)
+fi
+test -x "$WORK/tools/ffmpeg" && test -x "$WORK/tools/ffprobe" || bash scripts/build-ffmpeg.sh
+"$PY" -m PyInstaller --noconfirm --clean --onedir --windowed --name 'DJ NB Flow' \
+    --osx-bundle-identifier org.shadyskin.studio.flow --target-architecture "$(uname -m)" \
+    --distpath "$WORK/frozen" --workpath "$WORK/build" --specpath "$WORK" \
+    --paths "$ROOT/Flow" --add-binary "$WORK/tools/ffmpeg:." --add-binary "$WORK/tools/ffprobe:." \
+    "${EXTRA[@]}" "$ROOT/Flow/main.py"
+HELPER="$WORK/frozen/DJ NB Flow.app"
+test -x "$HELPER/Contents/MacOS/DJ NB Flow"
+if [[ "$MODE" == full ]]; then
+  ditto "$WORK/AIModel" "$HELPER/Contents/Resources/AIModel"
+fi
+# The source of the separate LGPL tools is distributed alongside in the DMG.
+mkdir -p "$HELPER/Contents/Resources/ThirdParty"
+cp "$WORK/tools/"{COPYING.LGPLv2.1,COPYING.LGPLv3,LICENSE.md,ffmpeg-config.h} "$HELPER/Contents/Resources/ThirdParty/"
+cp docs/THIRD-PARTY.md "$HELPER/Contents/Resources/ThirdParty/"
+# Collect package notices, where available, from the Python distributions.
+"$PY" - "$HELPER/Contents/Resources/ThirdParty" <<'PY'
+from importlib.metadata import distributions
+from pathlib import Path
+import shutil,sys
+out=Path(sys.argv[1])
+for dist in distributions():
+    folder=out/(dist.metadata.get("Name","package").replace("/","_"))
+    for item in dist.files or []:
+        name=item.name.upper()
+        if name.startswith(("LICENSE","COPYING","NOTICE")) and dist.locate_file(item).is_file():
+            folder.mkdir(exist_ok=True)
+            target=folder/("_".join(item.parts[-3:]))
+            shutil.copyfile(dist.locate_file(item),target)
+PY
+codesign --force --deep --sign - "$HELPER"
+codesign --verify --deep --strict "$HELPER"
+bash scripts/build-app.sh
+APP="$ROOT/dist/DJ NB.app"
+mkdir -p "$APP/Contents/Helpers"
+# Replace only the build output's own helper folder (never installed user data).
+if [[ -d "$APP/Contents/Helpers/DJ NB Flow.app" ]]; then
+  rm -rf "$APP/Contents/Helpers/DJ NB Flow.app"
+fi
+ditto "$HELPER" "$APP/Contents/Helpers/DJ NB Flow.app"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+# Validate the packaged binary with only the system PATH, a temporary HOME and
+# no source-build Python environment. This also detects missing native libraries.
+SMOKE_HOME="$(mktemp -d)"
+trap 'rm -rf "$SMOKE_HOME"' EXIT
+SMOKE=(--self-test)
+if [[ "$MODE" == full ]]; then SMOKE+=(--with-ai); fi
+env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
+  "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" "${SMOKE[@]}"
+STAGE="$WORK/dmg-$MODE"
+mkdir -p "$STAGE"
+ditto "$APP" "$STAGE/DJ NB.app"
+ln -sfn /Applications "$STAGE/Applications"
+cp docs/INSTALL-DMG.txt "$STAGE/安装说明.txt"
+mkdir -p "$STAGE/Third-Party-Source"
+cp "$WORK/ffmpeg/ffmpeg-7.1.6.tar.xz" "$STAGE/Third-Party-Source/"
+cp scripts/build-ffmpeg.sh docs/THIRD-PARTY.md "$STAGE/Third-Party-Source/"
+ARCH="$(uname -m)"
+DMG="$ROOT/dist/DJ-NB-$ARCH-$MODE.dmg"
+hdiutil create -ov -format UDZO -volname "DJ NB" -srcfolder "$STAGE" "$DMG"
+hdiutil verify "$DMG"
+(cd "$ROOT/dist" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+echo "Built and verified: $DMG"

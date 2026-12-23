@@ -2,7 +2,13 @@
 
 A free MIT-licensed macOS toolkit, with a native SwiftUI hub and two independent modules: SKIN (formerly SHADY SKIN: theme design, backup/restore) and FLOW (formerly SHADY FLOW: local library and next-track suggestions). [Chinese README](README.md) · [Original theme documentation](docs/SHADY-SKIN-README_EN.md).
 
-## Install
+## Install from DMG (Apple Silicon, no Terminal)
+
+Open [GitHub Actions](https://github.com/wwwa6szcom-tech/seratodjsink/actions), select the latest successful package workflow, and download its **DJ-NB-AppleSilicon-full-DMG** artifact. Unzip and mount the DMG; drag DJ NB.app to Applications. It includes the Python/Tk/NumPy runtime, FFmpeg, FFprobe and the optional offline AST inference runtime and weights. The base variant omits the optional AI dependencies; metadata classification and ordinary audio analysis still work. A build that has not succeeded does not have a downloadable artifact.
+
+These are ad-hoc signed alpha packages, not notarized. Verify the source and SHA-256. Do not disable macOS security. Native Serato integration and actual hardware operation remain experimental.
+
+## Developer source install
 
 Target: macOS 13+, Xcode 15+, Python 3.10–3.12 with Tk (python.org recommended), FFmpeg. Clone the integration branch. Install FFmpeg via Homebrew if needed.
 
@@ -13,7 +19,7 @@ brew install ffmpeg
 bash scripts/install.sh
 ```
 
-The script builds and opens `dist/DJ NB.app`; the DMG output is `DJ-NB.dmg`. The legacy SHADY SKIN and SHADY DJ Application Support paths are deliberately retained for themes, backups, library cache and the Python runtime. Move the app to Applications if desired. Use `PYTHON=/path/to/python3.12` to select a Tk-enabled interpreter. A build-only ZIP or DMG does not include Python or FFmpeg: run the installer on your Mac. No sudo, no security-setting changes, no Serato modifications. Builds are ad-hoc signed, not notarized.
+The script builds and opens `dist/DJ NB.app`; the DMG output is `DJ-NB.dmg`. The legacy SHADY SKIN and SHADY DJ Application Support paths are deliberately retained for themes, backups, library cache and the Python runtime. Move the app to Applications if desired. Use `PYTHON=/path/to/python3.12` to select a Tk-enabled interpreter. The source-only build-app.sh output requires local Python and FFmpeg. build-dmg.sh and the package workflow instead create self-contained native DMGs. No sudo, no security-setting changes, no Serato modifications. Builds are ad-hoc signed, not notarized.
 
 ## Features
 
