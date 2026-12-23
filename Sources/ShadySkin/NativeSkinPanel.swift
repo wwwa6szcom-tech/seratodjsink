@@ -61,7 +61,8 @@ private enum NativeSkinCLI {
             case .platter: arguments.append("--platter")
             default: break
             }
-            arguments.append(output.path)
+            // Resolve macOS /var -> /private/var for the strict no-symlink CLI.
+            arguments.append(output.resolvingSymlinksInPath().path)
         }
 
         let executable = Bundle.main.bundleURL

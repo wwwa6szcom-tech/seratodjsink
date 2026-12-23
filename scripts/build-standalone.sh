@@ -81,6 +81,11 @@ SMOKE=(--self-test)
 if [[ "$MODE" == full ]]; then SMOKE+=(--with-ai); fi
 env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
   "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" "${SMOKE[@]}"
+# Verify the frozen native-skin CLI is wired and fails closed in a clean HOME.
+# No prepared Serato asset layout is expected on a CI machine.
+SKIN_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
+  "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" --native-skin inspect || true)"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert isinstance(v.get("ok"),bool); assert v.get("prepared") is False; print("Prepared-skin probe: safe unsupported result")' "$SKIN_PROBE"
 STAGE="$WORK/dmg-$MODE"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/DJ NB.app"

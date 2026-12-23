@@ -1,47 +1,27 @@
-# DJ NB · 0.2.0-alpha
+# DJ NB · Next Alpha
 
-A free MIT-licensed macOS toolkit, with a native SwiftUI hub and two independent modules: SKIN (formerly SHADY SKIN: theme design, backup/restore) and FLOW (formerly SHADY FLOW: local library and next-track suggestions). [Chinese README](README.md) · [Original theme documentation](docs/SHADY-SKIN-README_EN.md).
+A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 
-## Install from DMG (Apple Silicon, no Terminal)
+[简体中文](README.md) · [Acceptances](docs/NEXT_BUILD_ACCEPTANCE.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
 
-Open [GitHub Actions](https://github.com/wwwa6szcom-tech/seratodjsink/actions), select the latest successful package workflow, and download its **DJ-NB-AppleSilicon-full-DMG** artifact. Unzip and mount the DMG; drag DJ NB.app to Applications. It includes the Python/Tk/NumPy runtime, FFmpeg, FFprobe and the optional offline AST inference runtime and weights. The base variant omits the optional AI dependencies; metadata classification and ordinary audio analysis still work. A build that has not succeeded does not have a downloadable artifact.
+## SKIN
 
-These are ad-hoc signed alpha packages, not notarized. Verify the source and SHA-256. Do not disable macOS security. Native Serato integration and actual hardware operation remain experimental.
+The prepared-layout adapter on Serato DJ Pro 4.0.0 detects external PNG image references. A hardware experiment on an already prepared layout verified that a newly generated wallpaper appears in the actual Serato window after normal restart, and the original was restored byte-for-byte; the app executable and resource packs were unchanged.
 
-## Developer source install
+This is not a fresh-install bootstrap. It only replaces explicitly selected external PNGs after quitting Serato and the layout preparation tool, with backup and restoration. It does not patch cache bytecode, change the app bundle, music, accounts, or playback. Shared platter replacement is experimental, and native independent left/right and logo replacement are unverified. The studio editor remains independent with region and record previews, imports, exports, and studio history. Restore of the prepared layout returns only assets modified by DJ NB, not factory Serato settings.
 
-Target: macOS 13+, Xcode 15+, Python 3.10–3.12 with Tk (python.org recommended), FFmpeg. Clone the integration branch. Install FFmpeg via Homebrew if needed.
+## FLOW
 
-```bash
-git clone -b integration/shady-dj https://github.com/wwwa6szcom-tech/seratodjsink.git
-cd seratodjsink
-brew install ffmpeg
-bash scripts/install.sh
-```
+Local audio feature analysis and content-based audio embedding similarity, alongside BPM, harmonic key, genre, energy and half/double tempo rules. No previous plays are required. Rule fallback is labeled. Incremental analysis, offline AST model in Full AI, expandable compact recommendation window, and copy-to-search. Real macOS fullscreen/Spaces and active-deck monitoring behavior remain to be verified. No upload of music, automatic playback, or modification of the source library.
 
-The script builds and opens `dist/DJ NB.app`; the DMG output is `DJ-NB.dmg`. The legacy SHADY SKIN and SHADY DJ Application Support paths are deliberately retained for themes, backups, library cache and the Python runtime. Move the app to Applications if desired. Use `PYTHON=/path/to/python3.12` to select a Tk-enabled interpreter. The source-only build-app.sh output requires local Python and FFmpeg. build-dmg.sh and the package workflow instead create self-contained native DMGs. No sudo, no security-setting changes, no Serato modifications. Builds are ad-hoc signed, not notarized.
+## Build / install
 
-## Features
+The Full AI Apple Silicon candidate is built on the pinned macOS 26.1 Codemagic image, with its runtime, FFmpeg, and model bundled; do not claim support for older versions until tested. Use a successful build's DMG and SHA-256, drag DJ NB into Applications, and launch. Ad hoc signing is not notarization. Do not disable system security. No release until verified; test on real hardware offstage.
 
-- Original six-region theme backgrounds and separate full left/right record images; export, import, history and reset with backup before restore. Existing SHADY SKIN data directory retained.
-- Open Smart mixing / live in the native hub. Scan folders or import a Serato database, classify genre from tags/library/folder metadata, obtain tagged BPM/key or audio estimates, and correct local cache values.
-- Rank suggestions by tempo, Camelot relationships, style and intensity; adjust BPM tolerance, smooth/build/crossover, half/double BPM and skip played.
-- Pin an independent overlay showing top candidates, copy the title or artist + title to clipboard, paste into Serato. Double-click recommendations to copy title; confirm transitions manually.
-- Optional local AudioSet AST genre model: see Chinese README for setup commands. No music upload; model weights are not included. Classification and scores are estimates, not confidence guarantees.
-- English/Chinese main interfaces; some diagnostics and source labels remain bilingual or Chinese.
-
-## Important limitations
-
-Theme preview is **not** a native Serato skin; application patching is not implemented. Serato 4.x SQLite import is a best-effort read-only adapter; history polling is experimental and may lag or fail, not real-time deck or mixer state. Streaming/DRM tracks and every external-drive schema are not guaranteed. Overlay focus/fullscreen behavior and actual Apple Silicon/macOS/Serato hardware operation still require testing. Manual reference selection works without live integration.
-
-## Tests
-
-```bash
-cd Flow
-python3 -m unittest discover -s tests -v
-cd ..
+```sh
+cd Flow && python3 -m unittest discover -s tests -v && cd ..
 swift test
-bash scripts/build-app.sh
+bash scripts/build-dmg.sh full
 ```
 
-See [integration notes](docs/INTEGRATION.md). Existing SHADY SKIN source, original license and history retained. Independent project, not affiliated with Serato.
+MIT. No Serato software, proprietary third-party theme engine or third-party images are distributed. Not affiliated with Serato.

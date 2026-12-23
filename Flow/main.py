@@ -31,7 +31,10 @@ def self_test():
             assert unpack_embedding(embedding), "Bundled AI did not produce a usable audio embedding"
 
 if __name__=="__main__":
-    if "--self-test" in sys.argv:
+    if len(sys.argv) > 1 and sys.argv[1] == "--native-skin":
+        from shadyflow.native_skin import main as skin_main
+        sys.exit(skin_main(sys.argv[2:]))
+    elif "--self-test" in sys.argv:
         self_test()
     else:
         from shadyflow.gui import main
