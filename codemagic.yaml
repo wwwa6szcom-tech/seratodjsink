@@ -1,0 +1,44 @@
+# DJ NB standalone Apple Silicon installer (manual workflow).
+# This branch intentionally does not trigger the existing GitHub Actions push build.
+workflows:
+  dj-nb-full-dmg:
+    name: DJ NB Apple Silicon - Full AI DMG
+    instance_type: mac_mini_m2
+    max_build_duration: 100
+    environment:
+      xcode: latest
+    scripts:
+      - name: Verify Apple Silicon and test Swift core
+        script: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          swift --version
+          swift test
+      - name: Select Python with Tk and build the offline AI installer
+        script: |
+          set -euo pipefail
+          PY="$(command -v python3.12 || true)"
+          if [[ -z "$PY" ]] || ! "$PY" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'; then
+            brew install python@3.12 python-tk@3.12
+            PY="$(brew --prefix python@3.12)/bin/python3.12"
+          fi
+          "$PY" -c 'import sys, tkinter; print(sys.version); print(tkinter.Tcl().eval("info patchlevel"))'
+          export PYTHON="$PY"
+          # Downloads the AST model and builds standalone LGPL FFmpeg.
+          # Also signs, verifies, and smoke-tests the frozen helper offline.
+          bash scripts/build-dmg.sh full
+      - name: Run Python tests and verify installer checksum
+        script: |
+          set -euo pipefail
+          ROOT="$PWD"
+          export PATH="$ROOT/.packaging/tools:$PATH"
+          cd Flow
+          "$ROOT/.packaging/venv/bin/python" -m unittest discover -s tests -v
+          cd "$ROOT/dist"
+          test -s DJ-NB-arm64-full.dmg
+          hdiutil verify DJ-NB-arm64-full.dmg
+          shasum -a 256 -c DJ-NB-arm64-full.dmg.sha256
+    artifacts:
+      - dist/DJ-NB-arm64-full.dmg
+      - dist/DJ-NB-arm64-full.dmg.sha256
