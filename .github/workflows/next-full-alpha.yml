@@ -1,0 +1,70 @@
+name: DJ NB next full alpha (Apple Silicon)
+on:
+  push:
+    branches: [build/dj-nb-next]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: djnb-next-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  full:
+    name: DJ NB Full AI DMG and acceptance tests
+    runs-on: macos-15
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm compatible Apple Silicon build host
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          test "$(uname -m)" = arm64
+          case "$(sw_vers -productVersion)" in
+            15|15.*) ;;
+            *) echo "Unexpected build host; refusing a newer runtime" >&2; exit 1 ;;
+          esac
+          swift --version
+      - name: Choose Tk-enabled Python on the compatible host
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(command -v python)"
+          if ! "$PY" -c 'import tkinter; print(tkinter.Tcl().eval("info patchlevel"))'; then
+            brew install python@3.12 python-tk@3.12
+            PY="$(brew --prefix python@3.12)/bin/python3.12"
+          fi
+          "$PY" -c 'import sys, tkinter; print(sys.version); print(tkinter.Tcl().eval("info patchlevel"))'
+          echo "PYTHON=$PY" >> "$GITHUB_ENV"
+      - name: Run Swift tests
+        run: swift test
+      - name: Build Full AI DMG and verify actual bundled AST and native CLI
+        run: bash scripts/build-dmg.sh full
+      - name: Run all Python tests against the bundled FFmpeg and check DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          export PATH="$ROOT/.packaging/tools:$PATH"
+          cd Flow
+          "$ROOT/.packaging/venv/bin/python" -m unittest discover -s tests -v
+          cd "$ROOT/dist"
+          hdiutil verify DJ-NB-arm64-full.dmg
+          shasum -a 256 -c DJ-NB-arm64-full.dmg.sha256
+      - name: Upload verified DMG and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: DJ-NB-Next-AppleSilicon-Full-AI
+          path: |
+            dist/DJ-NB-arm64-full.dmg
+            dist/DJ-NB-arm64-full.dmg.sha256
+          if-no-files-found: error
+          retention-days: 7
