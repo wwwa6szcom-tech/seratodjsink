@@ -2,7 +2,8 @@
 from __future__ import annotations
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
-import json, math, os, re, tempfile, unicodedata
+import base64, binascii, json, math, os, re, tempfile, unicodedata
+from array import array
 
 EXTS = {".mp3", ".wav", ".aif", ".aiff", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".alac"}
 UNKNOWN = "待确认"
@@ -80,6 +81,10 @@ class Track:
     manual_genre: bool = False
     error: str = ""
     genre_tags: list[str] = field(default_factory=list)
+    # The optional model fingerprint prevents comparing different embedding spaces.
+    audio_embedding: str = ""
+    embedding_model: str = ""
+    ai_error: str = ""
     @property
     def label(self): return f"{self.artist} – {self.title}" if self.artist else self.title
 
@@ -90,6 +95,7 @@ class Match:
     delta: float | None
     speed: str
     reason: str
+    ai_similarity: float | None = None
 
 def positive_bpm(value):
     try:
@@ -109,8 +115,42 @@ def genre_match(a,b):
     if any(a in group and b in group for group in FAMILIES): return .65, "近似风格"
     return .0, "跨风格"
 
-def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_double=True, played=()):
+def pack_embedding(values):
+    """Quantize a finite audio feature vector to signed int8, preserving direction.
+
+    One AST vector uses about 1 KB of base64 storage, not a large JSON float array.
+    Cosine comparison normalizes the direction again after quantization.
+    """
+    try: vals = [float(x) for x in values]
+    except (TypeError, ValueError, OverflowError): return ""
+    if not (2 <= len(vals) <= 2048) or not all(math.isfinite(x) for x in vals): return ""
+    scale=max(abs(x) for x in vals)
+    if scale<=1e-12: return ""
+    raw=array("b",[max(-127,min(127,round(127*(x/scale)))) for x in vals]).tobytes()
+    return base64.b64encode(raw).decode("ascii")
+
+def unpack_embedding(encoded):
+    if not isinstance(encoded,str) or not 4 <= len(encoded) <= 2732: return None
+    try: raw=base64.b64decode(encoded,validate=True)
+    except (binascii.Error, ValueError, TypeError): return None
+    if not 2 <= len(raw) <= 2048: return None
+    vector=array("b",raw); norm=math.sqrt(sum(x*x for x in vector))
+    return (vector,norm) if norm>0. else None
+
+def same_audio_model(track, identity):
+    """True only for a usable cached vector in the selected, exact model space."""
+    return bool(identity and track.embedding_model==identity and unpack_embedding(track.audio_embedding))
+
+def audio_similarity(current_vector, candidate_vector):
+    """Angular similarity in [0,1]; not a probability or a beatmatch guarantee."""
+    if not current_vector or not candidate_vector: return None
+    a,an=current_vector; b,bn=candidate_vector
+    if len(a)!=len(b): return None
+    return max(0.,min(1.,sum(x*y for x,y in zip(a,b))/(an*bn)))
+
+def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_double=True, played=(), use_ai=True):
     out=[]; played=set(played)
+    ref=unpack_embedding(current.audio_embedding) if use_ai and current.embedding_model else None
     for t in tracks:
         if t.path == current.path or t.path in played or not os.path.isfile(t.path): continue
         delta, factor=fit_bpm(current.bpm,t.bpm,allow_double)
@@ -123,12 +163,22 @@ def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_doub
         if current.energy>=0 and t.energy>=0:
             target=min(1.,current.energy + (.10 if mode=="升速" else 0.))
             energy=max(0.,1.-abs(target-t.energy))
-        score=round(100*(.43*tempo+.32*h+.20*g+.05*energy))
-        if not (delta is not None or h or g): continue
+        # Tempo gating stays hard. Audio similarity re-ranks compatible choices,
+        # including songs that have never been played; history is not a scoring feature.
+        base=.43*tempo+.32*h+.20*g+.05*energy
+        ai=None
+        if ref and t.embedding_model==current.embedding_model:
+            ai=audio_similarity(ref,unpack_embedding(t.audio_embedding))
+        score=round(100*(.60*base+.40*ai if ai is not None else base))
+        if not (delta is not None or h or g or (ai is not None and ai>0.)): continue
         speed = "半拍" if factor==.5 else "双拍" if factor==2 else "原速"
         reason = " · ".join(([f"Δ {delta:+.1f} BPM（{speed}）"] if delta is not None else ["BPM 未知"])+[hr,gr])
-        out.append(Match(t,score,delta,speed,reason))
-    return sorted(out,key=lambda m:(-m.score, abs(m.delta) if m.delta is not None else 1000,m.track.label.casefold()))[:limit]
+        if ai is not None:
+            reason+=f" · AI 音频相似度 / audio similarity {ai:.0%}"
+        else:
+            reason+=" · 规则推荐 / rule-based"
+        out.append(Match(t,score,delta,speed,reason,ai))
+    return sorted(out,key=lambda m:(-m.score, abs(m.delta) if m.delta is not None else 1000,m.track.label.casefold(),m.track.path))[:limit]
 
 def discover(root):
     root=Path(root).expanduser()
@@ -149,13 +199,30 @@ class Store:
         if not self.file.exists(): return {}
         data=json.loads(self.file.read_text(encoding="utf-8"))
         if data.get("schema")!=1: raise ValueError("缓存格式不兼容")
-        return {d["path"]: Track(**d) for d in data["tracks"]}
+        tracks={d["path"]: Track(**d) for d in data["tracks"]}
+        # Keep old schema-1 track records readable by earlier releases.
+        # An optional side table holds the new AI values; an old reader ignores it.
+        ai=data.get("audio_ai",{})
+        for p,value in (ai.items() if isinstance(ai,dict) else ()):
+            if p not in tracks or not isinstance(value,list) or len(value)!=3: continue
+            model,embedding,error=value
+            if isinstance(model,str) and isinstance(embedding,str) and isinstance(error,str):
+                if model and unpack_embedding(embedding):
+                    tracks[p].embedding_model,tracks[p].audio_embedding=model,embedding
+                tracks[p].ai_error=error
+        return tracks
     def save(self, tracks):
         self.folder.mkdir(parents=True,exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=self.folder,delete=False) as f:
             temporary=f.name
             try:
-                json.dump({"schema":1,"tracks":[asdict(t) for t in tracks.values()]},f,ensure_ascii=False,allow_nan=False)
+                records=[]; ai={}
+                for t in tracks.values():
+                    d=asdict(t)
+                    model=d.pop("embedding_model"); embedding=d.pop("audio_embedding"); error=d.pop("ai_error")
+                    if (model and embedding) or error: ai[t.path]=[model,embedding,error]
+                    records.append(d)
+                json.dump({"schema":1,"tracks":records,"audio_ai":ai},f,ensure_ascii=False,allow_nan=False)
                 f.flush(); os.fsync(f.fileno())
             except BaseException:
                 Path(temporary).unlink(missing_ok=True); raise

@@ -26,7 +26,9 @@ def self_test():
             folder=bundled_model()
             assert folder, "Bundled AI model missing"
             model=LocalGenreModel(folder)
-            model.predict(file,duration)
+            _,_,embedding=model.analyze_content(file,duration)
+            from shadyflow.core import unpack_embedding
+            assert unpack_embedding(embedding), "Bundled AI did not produce a usable audio embedding"
 
 if __name__=="__main__":
     if "--self-test" in sys.argv:

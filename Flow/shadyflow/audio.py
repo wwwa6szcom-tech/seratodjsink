@@ -1,9 +1,10 @@
 """Read-only metadata and bounded spectral analysis; never alters audio."""
 from __future__ import annotations
-import json, re, shutil, subprocess, sys
+import hashlib, json, re, shutil, subprocess, sys
+from dataclasses import replace
 from pathlib import Path
 import numpy as np
-from .core import Track, UNKNOWN, camelot, classify_text, classify_many, positive_bpm, path_key, MAJOR, MINOR
+from .core import Track, UNKNOWN, camelot, classify_text, classify_many, positive_bpm, path_key, MAJOR, MINOR, pack_embedding, unpack_embedding, same_audio_model
 
 def executable(name):
     if getattr(sys,"frozen",False):
@@ -92,6 +93,8 @@ def analyze(path,source="本地",hints=None,previous=None,model=None):
     p=Path(path); hints=hints or {}
     s=p.stat()
     t=Track(path_key(p),title=p.stem,source=source,mtime=s.st_mtime_ns,size=s.st_size)
+    if previous and previous.mtime==s.st_mtime_ns and previous.size==s.st_size:
+        t.audio_embedding,t.embedding_model,t.ai_error=previous.audio_embedding,previous.embedding_model,previous.ai_error
     if previous and previous.manual_genre:
         t.genre,t.genre_source,t.manual_genre=previous.genre,previous.genre_source,True
         t.genre_tags=previous.genre_tags or [previous.genre]
@@ -127,14 +130,53 @@ def analyze(path,source="本地",hints=None,previous=None,model=None):
         if not t.bpm and b: t.bpm,t.bpm_source=b,"音频估算"
         if not t.key and k: t.key,t.key_source=k,"音频估算"
         t.energy=e
-        if not t.manual_genre and model and t.genre==UNKNOWN:
-            label,prob=model.predict(p,duration)
-            if label!=UNKNOWN:
-                t.genre,t.genre_source=label,f"AI 预测 {prob:.0%}"
-                t.genre_tags=[label]
     except Exception as e:
-        t.error=(t.error+"；" if t.error else "")+f"音频/模型分析失败：{str(e)[:180]}"
+        t.error=(t.error+"；" if t.error else "")+f"音频分析失败：{str(e)[:180]}"
+    if model:
+        t=analyze_ai(t,model,duration)
     return t
+
+def analyze_ai(track,model,duration=None):
+    """Add local audio-model analysis without overwriting existing/user-edited metadata."""
+    t=replace(track)
+    identity=getattr(model,"identity","")
+    if same_audio_model(t,identity) and not t.ai_error: return t
+    try:
+        if duration is None:
+            try: _,duration=metadata(t.path)
+            except Exception: duration=0.
+        if not hasattr(model,"analyze_content"):
+            # Compatibility with a legacy classification-only model.
+            if not t.manual_genre and t.genre==UNKNOWN:
+                label,prob=model.predict(t.path,duration)
+                if label!=UNKNOWN:
+                    t.genre,t.genre_source=label,f"AI 预测 {prob:.0%}"
+                    t.genre_tags=[label]
+            return t
+        label,prob,embedding=model.analyze_content(t.path,duration)
+        if not t.manual_genre and t.genre==UNKNOWN and label!=UNKNOWN:
+            t.genre,t.genre_source=label,f"AI 预测 {prob:.0%}"
+            t.genre_tags=[label]
+        if not unpack_embedding(embedding) or not identity: raise RuntimeError("模型未生成可用的音频特征 / no usable audio feature")
+        t.audio_embedding,t.embedding_model,t.ai_error=embedding,identity,""
+    except Exception as e:
+        # Old features are retained if present, but never attributed to the new model.
+        t.ai_error=f"AI 分析失败 / AI analysis failed: {str(e)[:180]}"
+    return t
+
+def model_fingerprint(folder):
+    """Use the actual local weight and configuration bytes, not the folder name."""
+    folder=Path(folder)
+    weights=sorted(folder.glob("*.safetensors"))
+    if not weights: raise ValueError("Local safetensors model weights not found")
+    h=hashlib.sha256(b"djnb-ast-clip-embedding-v1")
+    for p in [folder/"config.json",folder/"preprocessor_config.json",*weights]:
+        if not p.is_file(): raise ValueError(f"Local model file missing: {p.name}")
+        h.update(p.name.encode("utf-8")+b"\0")
+        with p.open("rb") as f:
+            for block in iter(lambda:f.read(1024*1024),b""): h.update(block)
+        h.update(b"\0")
+    return "ast-clip-v1:"+h.hexdigest()
 
 def bundled_model():
     if getattr(sys,"frozen",False):
@@ -145,29 +187,51 @@ def bundled_model():
     return None
 
 class LocalGenreModel:
-    """Local model folder only. No download, remote code or audio transmission."""
+    """Local AST: same two passes for genre scores and content embeddings.
+
+    No download, remote code or audio transmission. The generic AudioSet model
+    provides a learned sound representation, not a dedicated DJ transition model.
+    """
     def __init__(self, folder):
         import torch
         from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
         self.torch=torch
+        self.identity=model_fingerprint(folder)
         self.extractor=AutoFeatureExtractor.from_pretrained(str(folder),local_files_only=True,trust_remote_code=False)
         self.model=AutoModelForAudioClassification.from_pretrained(str(folder),local_files_only=True,trust_remote_code=False,use_safetensors=True)
+        if self.model.config.model_type!="audio-spectrogram-transformer":
+            raise ValueError("Content recommendation requires a local AST checkpoint")
         self.model.eval()
         torch.set_num_threads(min(2,torch.get_num_threads()))
-    def predict(self,path,duration):
-        scores={}
-        for start in [max(0.,duration*.25),max(0.,duration*.55)]:
+    def analyze_content(self,path,duration):
+        scores={}; vectors=[]; count=0
+        duration=max(0.,float(duration or 0.))
+        # Use two bounded excerpts, clamped for short audio. No full-track model pass.
+        starts=sorted({max(0.,min(duration-10.,duration*f)) for f in (.25,.55)})
+        for start in starts:
             y=decode(path,10,16000,start)
-            if not len(y): continue
+            if len(y)<8000 or not np.isfinite(y).all() or np.max(np.abs(y))<1e-5: continue
             inputs=self.extractor(y,sampling_rate=16000,return_tensors="pt")
             with self.torch.inference_mode():
-                logits=self.model(**inputs).logits[0]
-                probs=self.torch.sigmoid(logits).tolist()
-            section={}
+                out=self.model(**inputs,output_hidden_states=True,return_dict=True)
+                probs=self.torch.sigmoid(out.logits[0]).tolist()
+                # Average AST's two special tokens from the final encoder
+                # hidden layer; these are learned audio features, not genre probabilities.
+                vector=out.hidden_states[-1][0,:2].mean(dim=0).detach().cpu().float().numpy()
+                del out
+            norm=float(np.linalg.norm(vector))
+            if np.isfinite(vector).all() and norm>1e-12: vectors.append(vector/norm)
+            section={};count+=1
             for idx,prob in enumerate(probs):
                 label=classify_text(self.model.config.id2label.get(idx,""))
                 if label!=UNKNOWN: section[label]=max(section.get(label,0.),prob)
-            for label,prob in section.items(): scores[label]=scores.get(label,0.)+prob/2
-        if not scores: return UNKNOWN,0.
+            for label,prob in section.items(): scores[label]=scores.get(label,0.)+prob
+        embedding=pack_embedding(np.mean(vectors,axis=0)) if vectors else ""
+        if not scores: return UNKNOWN,0.,embedding
         label,prob=max(scores.items(),key=lambda item:item[1])
-        return (label,prob) if prob>=.35 else (UNKNOWN,prob)
+        prob/=max(1,count)
+        return (label if prob>=.35 else UNKNOWN),prob,embedding
+    def predict(self,path,duration):
+        # Retain the old two-value API for existing callers.
+        label,prob,_=self.analyze_content(path,duration)
+        return label,prob

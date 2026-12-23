@@ -1,12 +1,12 @@
 """Standalone macOS desktop GUI. No integration writes and no track automation."""
 from __future__ import annotations
-import os, queue, threading, subprocess, sys, tkinter as tk
+import os, queue, threading, subprocess, sys, time, tkinter as tk
 from collections import Counter
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 from dataclasses import replace
-from .core import Store, GENRES, UNKNOWN, discover, recommend, path_key, camelot, positive_bpm
-from .audio import analyze, LocalGenreModel, executable, bundled_model
+from .core import Store, GENRES, UNKNOWN, discover, recommend, path_key, camelot, positive_bpm, same_audio_model
+from .audio import analyze, analyze_ai, LocalGenreModel, executable, bundled_model
 from .serato import default_db, import_library, HistoryMonitor
 
 BG="#111114"; PANEL="#1c1c20"; FG="#f2eff1"; MUTED="#b2a9af"; ACCENT="#f1606b"; LINE="#383039"
@@ -19,10 +19,13 @@ class App:
         self.root=root; self.store=Store(); self.tracks={}; self.selected=None; self.current=None
         self.played=set(); self.model_folder=None; self.q=queue.Queue(); self.cancel=threading.Event()
         self.busy=False; self.watch=False; self.watch_id=0; self.scan_id=0; self.popup=None
+        self.popup_compact=True
+        self.last_scan_save=0.; self.last_scan_refresh=0.
         self.db=default_db(); self.lang="en" if os.getenv("SHADY_FLOW_LANG")=="en" else "zh"; self.rows={}; self.matches=[]; self.recrows={}
         self.filter=tk.StringVar(); self.genre=tk.StringVar(value="All")
         self.mode=tk.StringVar(value="Smooth" if self.lang=="en" else "平稳"); self.tolerance=tk.StringVar(value="8")
         self.double=tk.BooleanVar(value=True); self.float_on=tk.BooleanVar(value=False); self.hide_played=tk.BooleanVar(value=True)
+        self.ai_rank=tk.BooleanVar(value=True)
         self.status=tk.StringVar(value="就绪 / Ready")
         self.current_label=tk.StringVar(value="—"); self.monitor_label=tk.StringVar(value="OFF")
         self.stats=tk.StringVar(value=""); self.progress=tk.DoubleVar(value=0)
@@ -68,7 +71,8 @@ class App:
         self.scan_buttons=[]
         for zh,en,fn,accent in [
             ("扫描音乐文件夹","Scan folder",self.scan_folder,True),("导入 Serato","Import Serato",self.scan_serato,False),
-            ("离线 AI 曲风","Offline AI genre",self.choose_model,False),("重新分析待确认","Reanalyze unknown",self.reanalyze,False)]:
+            ("AI 模型","AI model",self.choose_model,False),("AI 深度分析","Analyze AI audio",self.deep_ai,True),
+            ("重分析待确认","Reanalyze unknown",self.reanalyze,False)]:
             b=ttk.Button(tools,text=self.tr(zh,en),command=fn,style="Accent.TButton" if accent else "TButton");b.pack(side="left",padx=(0,7));self.scan_buttons.append(b)
         ttk.Button(tools,text=self.tr("停止扫描","Stop"),command=self.cancel.set).pack(side="left")
         ttk.Label(tools,textvariable=self.stats,style="Muted.TLabel").pack(side="right")
@@ -103,7 +107,8 @@ class App:
         opts=ttk.Frame(right);opts.pack(fill="x",pady=6)
         ttk.Checkbutton(opts,text=self.tr("半拍／双拍","Half/double"),variable=self.double,command=self.refresh_rec).pack(side="left")
         ttk.Checkbutton(opts,text=self.tr("排除已播","Skip played"),variable=self.hide_played,command=self.refresh_rec).pack(side="left",padx=8)
-        self.reclist=self.tree(right,[("match",self.tr("匹配","Fit"),53),("title",self.tr("下一首","Next track"),170),("bpm","BPM",60),("key","Key",45),("genre",self.tr("曲风","Genre"),92)])
+        ttk.Checkbutton(opts,text=self.tr("AI 音频匹配","AI audio matching"),variable=self.ai_rank,command=self.refresh_rec).pack(side="left")
+        self.reclist=self.tree(right,[("match",self.tr("匹配","Fit"),53),("method","AI",45),("title",self.tr("下一首","Next track"),145),("bpm","BPM",60),("key","Key",45),("genre",self.tr("曲风","Genre"),92)])
         self.reclist.bind("<<TreeviewSelect>>",self.rec_detail_select);self.reclist.bind("<Double-1>",lambda _:self.copy_selected(False))
         self.rec_detail=ttk.Label(right,text="",style="Muted.TLabel",wraplength=460);self.rec_detail.pack(anchor="w",pady=(5,2))
         bottom=ttk.Frame(right);bottom.pack(fill="x",pady=7)
@@ -162,13 +167,14 @@ class App:
             if t.path==self.selected:selected_iid=iid
         if selected_iid:self.library.selection_set(selected_iid)
         num=sum(t.genre!=UNKNOWN for t in self.tracks.values())
-        self.stats.set(self.tr(f"{len(self.tracks)} 首 · {num} 已分类",f"{len(self.tracks)} tracks · {num} classified"))
+        analyzed=sum(bool(t.audio_embedding and t.embedding_model) for t in self.tracks.values())
+        self.stats.set(self.tr(f"{len(self.tracks)} 首 · {num} 已分类 · AI {analyzed}",f"{len(self.tracks)} tracks · {num} classified · AI {analyzed}"))
         self.refresh_rec()
     def select_track(self,_=None):
         sel=self.library.selection()
         if not sel:return
         self.selected=self.rows.get(sel[0]); t=self.tracks.get(self.selected)
-        if t:self.detail.configure(text=f"{t.path}\nBPM: {t.bpm_source or '—'}   Key: {t.key_source or '—'}   Genre: {t.genre_source}\n{t.error}")
+        if t:self.detail.configure(text=f"{t.path}\nBPM: {t.bpm_source or '—'}   Key: {t.key_source or '—'}   Genre: {t.genre_source}\nAI: {'✓' if t.audio_embedding else '—'} {t.ai_error}\n{t.error}")
     def activate(self,p,source):
         if p not in self.tracks:return
         if self.current and self.current!=p:self.played.add(self.current)
@@ -184,9 +190,9 @@ class App:
         self.rec_detail.configure(text="")
         if not self.current or self.current not in self.tracks:self.matches=[];self.draw_popup();return
         mode={"Smooth":"平稳","Build":"升速","Crossover":"跨风格"}.get(self.mode.get(),self.mode.get())
-        self.matches=recommend(self.tracks[self.current],self.tracks.values(),limit=24,mode=mode,tolerance=float(self.tolerance.get()),allow_double=self.double.get(),played=self.played if self.hide_played.get() else ())
+        self.matches=recommend(self.tracks[self.current],self.tracks.values(),limit=24,mode=mode,tolerance=float(self.tolerance.get()),allow_double=self.double.get(),played=self.played if self.hide_played.get() else (),use_ai=self.ai_rank.get())
         for m in self.matches:
-            row=self.reclist.insert("","end",values=(m.score,m.track.label,bpm(m.track),m.track.key or "—",tags(m.track)));self.recrows[row]=m
+            row=self.reclist.insert("","end",values=(m.score,"AI" if m.ai_similarity is not None else self.tr("规则","Rules"),m.track.label,bpm(m.track),m.track.key or "—",tags(m.track)));self.recrows[row]=m
         self.draw_popup()
     def rec_detail_select(self,_=None):
         sel=self.reclist.selection()
@@ -235,19 +241,31 @@ class App:
         model=bundled_model()
         if model:
             if messagebox.askyesno("DJ NB · FLOW",self.tr(
-                "启用内置离线 AI 曲风模型？只分析待确认曲目，建议演出前使用。选择否则关闭。",
-                "Enable the bundled offline AI genre model? It only analyzes unknown tracks. Use it before performing. No disables it.")):
-                self.model_folder=model
-                self.set_status("内置 AI 已启用，请扫描或重新分析待确认曲目。","Bundled AI enabled; scan or reanalyze unknown tracks.")
+                "启用离线音频 AI 模型？即使曲风已知也会提取音频特征。建议演出前分批分析；选否则关闭新分析及 AI 匹配。",
+                "Enable offline audio AI? It extracts audio features even from tagged tracks. Analyze in batches before performing. No disables new analysis and AI matching.")):
+                self.model_folder=model;self.ai_rank.set(True)
+                self.set_status("内置 AI 已启用，请点击 AI 深度分析或扫描曲库。","Bundled AI enabled; use Analyze AI audio or scan library.")
             else:
-                self.model_folder=None
+                self.model_folder=None;self.ai_rank.set(False);self.refresh_rec()
                 self.set_status("AI 已关闭。","AI disabled.")
             return
         if getattr(sys,"frozen",False):
             messagebox.showinfo("DJ NB · FLOW",self.tr("此基础安装包使用文件标签分类。离线 AI 模型需完整 AI 安装包。","This basic installer classifies by metadata. The full AI installer includes the offline model."))
             return
         p=filedialog.askdirectory(title=self.tr("选择已下载的本地 AST 模型文件夹","Choose local AST model folder"))
-        if p:self.model_folder=p;self.set_status("AI 模型已选择；下一次扫描时加载。","Local model selected; loaded on next scan.")
+        if p:self.model_folder=p;self.ai_rank.set(True);self.set_status("AI 模型已选择；下一次扫描时加载。","Local model selected; loaded on next scan.")
+    def deep_ai(self):
+        if not self.tracks:
+            messagebox.showinfo("DJ NB · FLOW",self.tr("请先导入或扫描曲库。","Import or scan a library first."));return
+        folder=self.model_folder or bundled_model()
+        if not folder:
+            messagebox.showinfo("DJ NB · FLOW",self.tr("请先选择本地模型或使用完整 AI 版。","Choose a local model or use the full AI edition."));return
+        if not messagebox.askyesno("DJ NB · FLOW",self.tr(
+            "分析未索引的本地音频（包括已分类曲目）；大曲库可能耗时数小时，建议演出前分批操作。停止后保留已完成分析，下次继续。开始？",
+            "Analyze unindexed local audio, including tagged tracks? A large library may take hours. Stop and resume any time; use before performing.")): return
+        self.model_folder=folder;self.ai_rank.set(True)
+        paths={p:{} for p in self.tracks}
+        self.start_scan(lambda:(paths,0),"本地",ai_only=True)
     def scan_folder(self):
         p=filedialog.askdirectory(initialdir=str(Path.home()/"Music"))
         if p:self.start_scan(lambda:({x:{} for x in discover(p)},0),"本地")
@@ -262,11 +280,12 @@ class App:
     def reanalyze(self):
         paths={p:{} for p,t in self.tracks.items() if not t.bpm or not t.key or t.genre==UNKNOWN or t.error}
         self.start_scan(lambda:(paths,0),"本地",force=True)
-    def start_scan(self,loader,source,force=False):
+    def start_scan(self,loader,source,force=False,ai_only=False):
         if self.busy or self.watch or self.float_on.get():return
         try:executable("ffmpeg");executable("ffprobe")
         except Exception as e:messagebox.showerror("DJ NB · FLOW",str(e));return
         self.busy=True;self.update_busy();self.cancel.clear();self.progress.set(0)
+        self.last_scan_save=self.last_scan_refresh=time.monotonic()
         self.scan_id+=1;job=self.scan_id;old=dict(self.tracks);folder=self.model_folder
         def worker():
             count=0;missing=0;errors=0
@@ -276,18 +295,29 @@ class App:
                 model=None
                 if folder and not self.cancel.is_set():
                     try:model=LocalGenreModel(folder)
-                    except Exception as e:self.q.put(("status",f"AI 模型未加载，继续标签分析 / AI unavailable: {e}"))
+                    except Exception as e:
+                        if ai_only: raise RuntimeError(f"AI 模型未加载 / AI unavailable: {e}") from e
+                        self.q.put(("status",f"AI 模型未加载，继续标签分析 / AI unavailable: {e}"))
+                if ai_only and model is None: raise RuntimeError("AI model unavailable")
                 for i,(p,hints) in enumerate(rows.items()):
                     if self.cancel.is_set():break
                     prev=old.get(p)
                     try:
                         st=Path(p).stat()
                         origin="Serato" if source=="Serato" or prev and prev.source=="Serato" else "本地"
-                        if not force and prev and prev.mtime==st.st_mtime_ns and prev.size==st.st_size and not prev.error and not (model and prev.genre==UNKNOWN):
+                        unchanged=bool(prev and prev.mtime==st.st_mtime_ns and prev.size==st.st_size)
+                        # Resumable AI pass; preserve tags (especially manual edits),
+                        # and only re-read audio if its fingerprint/model changed.
+                        if unchanged and not force and (ai_only or not prev.error):
                             t=replace(prev,source=origin)
+                            if model and not self.cancel.is_set() and (not same_audio_model(t,model.identity) or t.ai_error):
+                                t=analyze_ai(t,model)
+                            elif ai_only:
+                                self.q.put(("progress",job,100*(i+1)/max(len(rows),1)))
+                                continue
                         else:
                             t=analyze(p,source=origin,hints=hints,previous=prev,model=model)
-                        self.q.put(("track",job,t));count+=1;errors+=bool(t.error)
+                        self.q.put(("track",job,t));count+=1;errors+=bool(t.error or t.ai_error)
                     except Exception:errors+=1
                     self.q.put(("progress",job,100*(i+1)/max(len(rows),1)))
                 self.q.put(("done",job,count,missing,errors,self.cancel.is_set()))
@@ -325,28 +355,38 @@ class App:
         if self.float_on.get() and self.busy:
             self.float_on.set(False);messagebox.showinfo("DJ NB · FLOW",self.tr("先停止扫描，再启动浮窗。","Stop scan before opening overlay."));return
         if self.float_on.get() and not self.popup:
-            self.popup=tk.Toplevel(self.root);self.popup.title("DJ NB · FLOW · NEXT");self.popup.configure(bg=PANEL);self.popup.geometry("510x440+40+95")
+            self.popup=tk.Toplevel(self.root);self.popup.title("DJ NB · FLOW · NEXT");self.popup.configure(bg=PANEL);self.popup_compact=True;self.popup.geometry("380x172+40+95")
             self.popup.attributes("-topmost",True);self.popup.protocol("WM_DELETE_WINDOW",self.close_popup)
         elif not self.float_on.get() and self.popup:self.popup.destroy();self.popup=None
         self.update_busy();self.draw_popup()
     def close_popup(self):self.float_on.set(False);self.toggle_popup()
+    def resize_popup(self):
+        if not self.popup:return
+        self.popup_compact=not self.popup_compact
+        self.popup.geometry("380x172" if self.popup_compact else "510x440")
+        self.draw_popup()
     def draw_popup(self):
         if not self.popup:return
         for w in self.popup.winfo_children():w.destroy()
         p=self.popup
-        tk.Label(p,text="DJ NB  /  NEXT",bg=PANEL,fg=ACCENT,font=("Helvetica",16,"bold")).pack(anchor="w",padx=15,pady=(12,3))
+        header=tk.Frame(p,bg=PANEL);header.pack(fill="x",padx=15,pady=(10,3))
+        tk.Label(header,text="DJ NB  /  NEXT",bg=PANEL,fg=ACCENT,font=("Helvetica",14,"bold")).pack(side="left")
+        tk.Button(header,text=self.tr("展开","Expand") if self.popup_compact else self.tr("收起","Collapse"),
+                  command=self.resize_popup,takefocus=False).pack(side="right")
         curr=self.tracks.get(self.current)
         tk.Label(p,text=self.tr("参考：","REF: ")+(short(curr.label,47) if curr else self.tr("请选择歌曲","Select a track")),bg=PANEL,fg=MUTED,font=("Helvetica",11),wraplength=395,justify="left").pack(anchor="w",padx=15)
         if not self.matches:
             tk.Label(p,text=self.tr("暂无候选歌曲","No matching tracks"),bg=PANEL,fg=FG).pack(pady=25)
-        for m in self.matches[:4]:
+        for m in self.matches[:1 if self.popup_compact else 4]:
             row=tk.Frame(p,bg=BG,padx=10,pady=7);row.pack(fill="x",padx=13,pady=3)
             tk.Label(row,text=str(m.score),bg=BG,fg=ACCENT,font=("Helvetica",17,"bold"),width=3).pack(side="left")
             text=tk.Frame(row,bg=BG);text.pack(side="left",fill="x",expand=True)
-            tk.Label(text,text=short(m.track.label,39),bg=BG,fg=FG,font=("Helvetica",12,"bold"),anchor="w").pack(fill="x")
-            tk.Label(text,text=f"{bpm(m.track)} BPM  ·  {m.track.key or '—'}  ·  {short(tags(m.track),23)}",bg=BG,fg=MUTED,font=("Helvetica",11),anchor="w").pack(fill="x")
-            tk.Button(row,text=self.tr("歌名","Title"),command=lambda t=m.track:self.copy_track(t,False),takefocus=False).pack(side="left")
-            tk.Button(row,text=self.tr("艺人+歌名","Artist+title"),command=lambda t=m.track:self.copy_track(t,True),takefocus=False).pack(side="left")
+            tk.Label(text,text=short(m.track.label,26 if self.popup_compact else 39),bg=BG,fg=FG,font=("Helvetica",12,"bold"),anchor="w").pack(fill="x")
+            method="AI" if m.ai_similarity is not None else self.tr("规则","Rules")
+            tk.Label(text,text=f"{bpm(m.track)} BPM · {m.track.key or '—'} · {method}",bg=BG,fg=MUTED,font=("Helvetica",11),anchor="w").pack(fill="x")
+            if not self.popup_compact:
+                tk.Button(row,text=self.tr("歌名","Title"),command=lambda t=m.track:self.copy_track(t,False),takefocus=False).pack(side="left")
+            tk.Button(row,text=self.tr("复制","Copy") if self.popup_compact else self.tr("艺人+歌名","Artist+title"),command=lambda t=m.track:self.copy_track(t,True),takefocus=False).pack(side="left")
         self.popup_feedback=tk.Label(p,text="",bg=PANEL,fg=ACCENT,font=("Helvetica",11),wraplength=475);self.popup_feedback.pack(anchor="w",padx=15,pady=5)
     def drain(self):
         changed=False
@@ -364,7 +404,12 @@ class App:
                 self.busy=False;self.update_busy();self.save();self.status.set(msg[2]);messagebox.showerror("DJ NB · FLOW",msg[2])
             elif kind=="watch_status" and msg[1]==self.watch_id:self.monitor_label.set(short(msg[2],75))
             elif kind=="event" and msg[1]==self.watch_id:self.process_event(msg[2])
-        if changed:self.schedule_refresh()
+        if changed:
+            now=time.monotonic()
+            if not self.busy or now-self.last_scan_refresh>=5.:
+                self.last_scan_refresh=now;self.schedule_refresh()
+            if self.busy and now-self.last_scan_save>=60.:
+                self.last_scan_save=now;self.save()
         self.root.after(120,self.drain)
     def close(self):
         if self.busy and not messagebox.askyesno("DJ NB · FLOW",self.tr("停止分析并退出？","Stop analysis and quit?")):return
