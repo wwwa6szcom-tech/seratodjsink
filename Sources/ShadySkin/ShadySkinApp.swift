@@ -25,10 +25,11 @@ struct ShadySkinApp: App {
 }
 
 private enum StudioPage: String, CaseIterable {
-    case home, editor, flow, compatibility, history
+    case home, nativeSkin, editor, flow, compatibility, history
     var icon: String {
         switch self {
         case .home: return "rectangle.grid.2x2"
+        case .nativeSkin: return "paintbrush.pointed"
         case .editor: return "slider.horizontal.3"
         case .history: return "clock.arrow.circlepath"
         case .compatibility: return "checkmark.shield"
@@ -58,6 +59,7 @@ struct StudioView: View {
                 Divider()
                 switch page {
                 case .home: home
+                case .nativeSkin: NativeSkinPanel(english: english)
                 case .editor: editor
                 case .history: history
                 case .compatibility: compatibility
@@ -112,7 +114,8 @@ struct StudioView: View {
     private func pageName(_ p: StudioPage) -> String {
         switch p {
         case .home: return t("工作台", "Workspace")
-        case .editor: return t("SKIN · 主题工作室", "SKIN · Theme studio")
+        case .nativeSkin: return t("SKIN · 原生换肤", "SKIN · Native skin")
+        case .editor: return t("独立主题预览", "Independent preview")
         case .history: return t("备份与还原", "Backup & restore")
         case .compatibility: return t("Serato 安装检测", "Serato installation")
         case .flow: return t("FLOW · 智能选曲", "FLOW · Smart mixing")
@@ -136,7 +139,7 @@ struct StudioView: View {
             Text(t("演出工作台", "PERFORMANCE"))
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
                 .foregroundStyle(.secondary).padding(.horizontal, 8)
-            ForEach([StudioPage.home, .editor, .flow], id: \.self) { p in navItem(p) }
+            ForEach([StudioPage.home, .nativeSkin, .editor, .flow], id: \.self) { p in navItem(p) }
             Divider().padding(.vertical, 3)
             Text(t("系统与安全", "SYSTEM & SAFETY"))
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
@@ -146,10 +149,10 @@ struct StudioView: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Image(systemName: "shield.lefthalf.filled").foregroundStyle(.secondary)
-                    Text(t("原生换肤未验证", "Native skin unverified"))
+                    Text(t("原生仅已准备布局", "Prepared layouts only"))
                         .font(.caption.weight(.semibold))
                 }.foregroundStyle(.orange)
-                Text(t("检测只读 · 不写入 Serato", "Read-only check · no Serato writes"))
+                Text(t("独立预览不修改 Serato", "Studio preview does not modify Serato"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -211,7 +214,8 @@ struct StudioView: View {
 
     private var pageSubtitle: String {
         switch page {
-        case .home: return t("主题设计、智能选曲与本地安全管理", "Themes, next-track suggestions and local safety")
+        case .home: return t("原生布局换肤、主题预览与智能选曲", "Native layout skin, theme preview and smart mixing")
+        case .nativeSkin: return t("Serato DJ Pro 4.0.0 · 仅已准备布局", "Serato DJ Pro 4.0.0 · prepared layouts only")
         case .editor: return t("独立视觉预览 · 不修改 Serato", "Independent visual preview · Serato unchanged")
         case .flow: return t("本地曲库分析与衔接推荐", "Local library analysis and transition suggestions")
         case .compatibility: return t("Serato DJ Pro 4.x · 只读兼容性诊断", "Serato DJ Pro 4.x · read-only inspection")
@@ -250,13 +254,13 @@ struct StudioView: View {
                 HStack(alignment: .top, spacing: 13) {
                     moduleCard(
                         code: "01 / SKIN",
-                        title: t("主题工作室", "Theme studio"),
+                        title: t("原生换肤", "Native skin"),
                         icon: "opticaldisc",
-                        description: t("分别设置左右唱盘、Deck、波形、列表和工作区图片。导入、编辑并保存本地主题。",
-                                       "Customize artwork for two records, decks, waveform, library and workspace. Import, edit and save local themes."),
-                        state: t("仅预览 · 原生未验证", "Preview · native unverified"),
-                        stateIcon: "eye", stateColor: .orange,
-                        action: t("打开主题工作室", "Open theme studio"), target: .editor
+                        description: t("检测已准备的 4.0.0 布局，替换整体背景或实验性共用唱盘并备份。独立主题预览是另一模块。",
+                                       "Detect a prepared 4.0.0 layout, replace the whole background or experimental shared platter with backup. Studio preview is separate."),
+                        state: t("仅限已准备布局", "Prepared layout only"),
+                        stateIcon: "exclamationmark.triangle", stateColor: .orange,
+                        action: t("进入原生换肤", "Open native skin"), target: .nativeSkin
                     )
                     moduleCard(
                         code: "02 / FLOW",
@@ -287,8 +291,8 @@ struct StudioView: View {
                             action: t("管理", "Manage")
                         ) { page = .history }
                     }
-                    Text(t("重要：主题工作室不会修改 Serato。仅替换独立预览并不表示原生换肤成功。恢复功能仅还原工作室主题。",
-                           "Important: the theme studio does not modify Serato. A preview is not native skinning. Restore applies only to studio themes."))
+                    Text(t("重要：原生换肤只修改已准备布局的图片，不准备新安装。独立主题工作室仅预览。原生图片还原和工作室主题还原分别管理。",
+                           "Important: native skin replaces images in a prepared layout only, not a fresh installation. The studio is preview-only. Native image restore and studio theme restore are separate."))
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -515,10 +519,10 @@ struct StudioView: View {
     private var compatibility: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Label(t("原生换肤：尚未验证", "Native skinning: not verified"), systemImage: "exclamationmark.triangle.fill")
+                Label(t("安装检测 · 只读", "Installation check · read only"), systemImage: "checkmark.shield")
                     .font(.title3.bold()).foregroundStyle(.orange)
-                Text(t("本版本不替换 Serato 的壁纸、唱盘或界面资源；安装检测只读取应用信息与候选资源名称。检测成功不等于原生换肤可用。",
-                       "This build does not replace wallpaper, records or UI in Serato. Inspection reads app metadata and candidate resource names only. Successful inspection does not establish native skin support."))
+                Text(t("安装检测只读取应用信息与候选资源名称。安装检测成功不等于布局已经准备；请进入原生换肤页面检查布局和图片候选。",
+                       "Installation inspection reads app metadata and candidate resource names only. Installation detection does not establish that a layout is prepared. Open Native skin to inspect layout and image candidates."))
                     .foregroundStyle(.secondary)
                 HStack {
                     Button(t("检测 Serato 安装", "Detect Serato")) { model.detect() }.buttonStyle(.borderedProminent).tint(red)
@@ -528,12 +532,15 @@ struct StudioView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Label("Serato DJ Pro \(info.version)", systemImage: info.isVersion4 ? "checkmark.circle" : "questionmark.circle")
                             .font(.headline)
-                        Text(info.isVersion4 ? t("识别为 4.x；这不代表可原生换肤。", "4.x detected; native skinning is not verified.") :
+                        Text(info.isVersion4 ? t("识别为 4.x；原生换肤需额外检测已准备布局。", "4.x detected; native skin requires a separate prepared-layout inspection.") :
                                 t("仅针对 4.x 开发；此版本不在目标范围内。", "Outside the target 4.x scope."))
                             .foregroundStyle(.secondary)
                         Text(info.report).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(t("复制诊断报告", "Copy diagnostic report")) { model.copyReport() }
+                        HStack {
+                            Button(t("复制诊断报告", "Copy diagnostic report")) { model.copyReport() }
+                            Button(t("检测原生布局", "Inspect native layout")) { page = .nativeSkin }
+                        }
                     }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 10))
                 }
                 Divider()
@@ -547,10 +554,10 @@ struct StudioView: View {
         HStack(spacing: 8) {
             Image(systemName: model.isError ? "exclamationmark.circle.fill" : "internaldrive")
                 .foregroundStyle(model.isError ? Color.orange : Color.secondary)
-            Text(model.status.isEmpty ? t("本地工作室 · 未修改 Serato", "Local workspace · Serato unchanged") : model.status)
+            Text(model.status.isEmpty ? t("DJ NB · 本地工作台", "DJ NB · Local workspace") : model.status)
                 .lineLimit(2)
             Spacer()
-            Text(model.isDirty ? t("未保存", "Unsaved") : t("已保存", "Saved"))
+            Text(model.isDirty ? t("工作室主题未保存", "Studio theme unsaved") : t("工作室主题已保存", "Studio theme saved"))
                 .foregroundStyle(model.isDirty ? Color.orange : .secondary)
         }.font(.caption).padding(.horizontal, 18).padding(.vertical, 10).foregroundStyle(.secondary)
     }
