@@ -1,4 +1,5 @@
 import XCTest
+import CoreGraphics
 @testable import ShadyCore
 
 final class SkinPreviewLayoutTests: XCTestCase {
@@ -13,7 +14,7 @@ final class SkinPreviewLayoutTests: XCTestCase {
         XCTAssertEqual(placement.height, 3600, accuracy: 0.00001)
         XCTAssertEqual(placement.midX, 900, accuracy: 0.00001)
         XCTAssertEqual(placement.midY, 540, accuracy: 0.00001)
-        XCTAssertTrue(placement.contains(CGPoint(x: 900, y: SkinPreviewLayout.libraryTop)))
+        XCTAssertTrue(placement.contains(CGPoint(x: 900, y: CGFloat(SkinPreviewLayout.libraryTop))))
     }
 
     func testLandscapeImageUsesOneCenteredCropAcrossRegions() throws {

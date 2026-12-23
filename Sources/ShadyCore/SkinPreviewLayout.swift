@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Geometry for a single continuous Serato extended-layout preview wallpaper.
 /// Coordinates are independent of the input image size.
@@ -17,6 +18,7 @@ public enum SkinPreviewLayout {
         let scale = max(width/sourceWidth, height/sourceHeight)
         let w = sourceWidth*scale, h = sourceHeight*scale
         guard w.isFinite, h.isFinite else { return nil }
-        return CGRect(x: (width-w)/2, y: (height-h)/2, width: w, height: h)
+        return CGRect(x: CGFloat((width-w)/2), y: CGFloat((height-h)/2),
+                      width: CGFloat(w), height: CGFloat(h))
     }
 }

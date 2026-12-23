@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 import ShadyCore
@@ -24,7 +25,7 @@ enum ImageAssets {
                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw ThemeError.invalidImage
         }
-        normalized.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        normalized.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
         guard let rgba = normalized.makeImage() else { throw ThemeError.invalidImage }
         let buffer = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(buffer as CFMutableData, UTType.png.identifier as CFString, 1, nil)
