@@ -1,7 +1,7 @@
 """Best-effort, strictly read-only adapters for Serato libraries and play history."""
 from __future__ import annotations
 from pathlib import Path
-import sqlite3, struct, os
+import sqlite3, struct, stat
 from urllib.parse import unquote,urlparse
 from .core import EXTS,path_key
 
@@ -24,6 +24,13 @@ def get(row,*aliases):
     ks={k.lower():k for k in row.keys()}
     return next((row[ks[a]] for a in aliases if a in ks and row[ks[a]] not in (None,"")),None)
 
+def mounted_volumes():
+    """Return accessible volume roots; macOS may expose the boot disk twice."""
+    try:
+        return sorted(Path("/Volumes").iterdir())
+    except OSError:
+        return []
+
 def resolve_path(value,base=None):
     if not isinstance(value,str) or not value.strip(): return None
     s=value.strip()
@@ -35,11 +42,20 @@ def resolve_path(value,base=None):
         options.insert(0,Path("/")/s)
         if base: options.append(Path(base)/s)
         # Serato removable drive paths may be relative to a volume root.
-        volumes=Path("/Volumes")
-        if volumes.is_dir():
-            options.extend(v/s for v in volumes.iterdir() if v.is_dir())
-    matches={path_key(p) for p in options if p.is_file()}
-    return matches.pop() if len(matches)==1 else None
+        options.extend(v/s for v in mounted_volumes())
+    # /Volumes/Macintosh HD and / can both refer to the boot disk; /var
+    # and /private/var are aliases too. Distinct path strings do not imply
+    # distinct files. Prefer the first matching spelling for cache stability.
+    matches={}
+    for p in options:
+        try:
+            info=p.stat()
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISREG(info.st_mode):
+            matches.setdefault((info.st_dev,info.st_ino),path_key(p))
+    # Still refuse genuinely ambiguous copies on different disks.
+    return next(iter(matches.values())) if len(matches)==1 else None
 
 def sqlite_library(db):
     tracks={}; missing=0

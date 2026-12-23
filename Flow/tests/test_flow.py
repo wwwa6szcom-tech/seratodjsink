@@ -1,9 +1,10 @@
-import json, tempfile, sqlite3, unittest, shutil, subprocess
+import json, tempfile, sqlite3, unittest, shutil
 from pathlib import Path
+from unittest.mock import patch
 import numpy as np
 from shadyflow.core import Track, Store, camelot, harmonic, fit_bpm, recommend, classify_many, discover
 from shadyflow.audio import features, analyze
-from shadyflow.serato import sqlite_library, HistoryMonitor, connect, legacy_library
+from shadyflow.serato import sqlite_library, HistoryMonitor, connect, legacy_library, resolve_path
 import struct
 
 class FlowTests(unittest.TestCase):
@@ -45,6 +46,18 @@ class FlowTests(unittest.TestCase):
     def test_discover(self):
         self.track("A");(self.root/"other.txt").touch()
         self.assertEqual(len(discover(self.root)),1)
+    def test_volume_alias_same_file(self):
+        track=self.track("Alias")
+        alias=self.root/"boot-volume";alias.symlink_to(Path("/"),target_is_directory=True)
+        with patch("shadyflow.serato.mounted_volumes",return_value=[alias]):
+            self.assertEqual(resolve_path(track.path.lstrip("/")),track.path)
+    def test_distinct_volume_files_remain_ambiguous(self):
+        track=self.track("Ambiguous")
+        volume=self.root/"different-volume"
+        duplicate=volume/track.path.lstrip("/")
+        duplicate.parent.mkdir(parents=True);duplicate.touch()
+        with patch("shadyflow.serato.mounted_volumes",return_value=[volume]):
+            self.assertIsNone(resolve_path(track.path.lstrip("/")))
     def test_sqlite_import_history_readonly(self):
         a=self.track("One");b=self.track("Two")
         db=self.root/"master.sqlite"
@@ -85,9 +98,14 @@ class FlowTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),"FFmpeg needed")
     def test_tagged_audio_end_to_end(self):
         p=self.root/"sample.mp3"
-        subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=440:duration=5","-metadata","title=Test Song","-metadata","artist=Test Artist","-metadata","genre=Trap","-metadata","TBPM=130","-metadata","TKEY=8A",str(p)],check=True)
+        # Original generated sine-wave fixture. Production FFmpeg is intentionally
+        # decoder-only for MP3, so the test must not require libmp3lame encoding.
+        shutil.copyfile(Path(__file__).parent/"fixtures"/"tagged-tone.mp3",p)
         before=p.read_bytes();t=analyze(p)
         self.assertEqual(t.title,"Test Song");self.assertEqual(t.genre,"Trap")
+        self.assertEqual(t.artist,"Test Artist")
         self.assertEqual(t.bpm,130);self.assertEqual(t.key,"8A")
+        self.assertEqual(t.error,"")
+        self.assertGreaterEqual(t.energy,0)
         self.assertEqual(p.read_bytes(),before)
 if __name__=="__main__":unittest.main()
