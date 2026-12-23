@@ -1,6 +1,6 @@
-# SHADY DJ · 0.2.0-alpha
+# DJ NB · 0.2.0-alpha
 
-A free MIT-licensed macOS toolkit, with a native SwiftUI hub and two independent modules: SHADY SKIN (theme design, backup/restore) and SHADY FLOW (local library and next-track suggestions). [Chinese README](README.md) · [Original theme documentation](docs/SHADY-SKIN-README_EN.md).
+A free MIT-licensed macOS toolkit, with a native SwiftUI hub and two independent modules: SKIN (formerly SHADY SKIN: theme design, backup/restore) and FLOW (formerly SHADY FLOW: local library and next-track suggestions). [Chinese README](README.md) · [Original theme documentation](docs/SHADY-SKIN-README_EN.md).
 
 ## Install
 
@@ -13,7 +13,7 @@ brew install ffmpeg
 bash scripts/install.sh
 ```
 
-The script builds the app, creates an isolated runtime in Application Support, and opens it. Move the app to Applications if desired. Use `PYTHON=/path/to/python3.12` to select a Tk-enabled interpreter. A build-only ZIP or DMG does not include Python or FFmpeg: run the installer on your Mac. No sudo, no security-setting changes, no Serato modifications. Builds are ad-hoc signed, not notarized.
+The script builds and opens `dist/DJ NB.app`; the DMG output is `DJ-NB.dmg`. The legacy SHADY SKIN and SHADY DJ Application Support paths are deliberately retained for themes, backups, library cache and the Python runtime. Move the app to Applications if desired. Use `PYTHON=/path/to/python3.12` to select a Tk-enabled interpreter. A build-only ZIP or DMG does not include Python or FFmpeg: run the installer on your Mac. No sudo, no security-setting changes, no Serato modifications. Builds are ad-hoc signed, not notarized.
 
 ## Features
 

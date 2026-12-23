@@ -6,11 +6,11 @@ if [[ "$(uname -s)" != Darwin ]]; then
   exit 1
 fi
 swift build -c release
-BIN="$(swift build -c release --show-bin-path)/SHADY-DJ"
+BIN="$(swift build -c release --show-bin-path)/DJ-NB"
 test -x "$BIN"
-APP="$PWD/dist/SHADY DJ.app"
+APP="$PWD/dist/DJ NB.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Flow/shadyflow"
-install -m 755 "$BIN" "$APP/Contents/MacOS/SHADY-DJ"
+install -m 755 "$BIN" "$APP/Contents/MacOS/DJ-NB"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Flow/main.py "$APP/Contents/Resources/Flow/"
 cp Flow/shadyflow/*.py "$APP/Contents/Resources/Flow/shadyflow/"

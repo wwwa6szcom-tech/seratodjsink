@@ -8,7 +8,7 @@ struct ShadySkinApp: App {
     @StateObject private var model = StudioModel()
 
     var body: some Scene {
-        WindowGroup("SHADY DJ") {
+        WindowGroup("DJ NB · 一款牛逼惨的助手") {
             StudioView(model: model)
                 .frame(minWidth: 1000, minHeight: 700)
                 .preferredColorScheme(.dark)
@@ -69,8 +69,8 @@ struct StudioView: View {
             Button(t("取消", "Cancel"), role: .cancel) {}
             Button(t("还原", "Restore"), role: .destructive) { model.reset() }
         } message: {
-            Text(t("当前主题（含未保存的编辑）会先备份。此操作仅还原 SHADY SKIN，不会修改 Serato。",
-                   "The current theme, including unsaved edits, is backed up first. Only SHADY SKIN is restored; Serato is unchanged."))
+            Text(t("当前主题（含未保存的编辑）会先备份。此操作仅还原 DJ NB 主题模块，不会修改 Serato。",
+                   "The current theme, including unsaved edits, is backed up first. Only the DJ NB theme studio is restored; Serato is unchanged."))
         }
         .alert(t("恢复历史主题？", "Restore this backup?"), isPresented: $model.showingRestore, presenting: model.selectedBackup) { backup in
             Button(t("取消", "Cancel"), role: .cancel) {}
@@ -123,8 +123,8 @@ struct StudioView: View {
                     Image(systemName: "opticaldisc").font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
                 }.frame(width: 40, height: 40)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("SHADY DJ").font(.system(size: 15, weight: .black, design: .monospaced))
-                    Text("SKIN + FLOW").font(.system(size: 9, design: .monospaced)).tracking(1.1).foregroundStyle(.secondary)
+                    Text("DJ NB").font(.system(size: 19, weight: .black, design: .monospaced))
+                    Text(t("一款牛逼惨的助手", "SKIN + FLOW")).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Divider()
@@ -243,7 +243,7 @@ struct StudioView: View {
                     Button { model.showingReset = true } label: {
                         Label(t("一键还原默认主题", "Restore studio defaults"), systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity)
                     }.buttonStyle(.bordered)
-                    Text(t("仅恢复 SHADY SKIN 编辑器默认主题，不会改动 Serato。", "Restores this studio only; Serato is never modified.")).font(.caption).foregroundStyle(.secondary)
+                    Text(t("仅恢复 DJ NB 编辑器默认主题，不会改动 Serato。", "Restores this studio only; Serato is never modified.")).font(.caption).foregroundStyle(.secondary)
                 }.padding(18)
             }.frame(width: 265).background(panel)
         }

@@ -9,7 +9,7 @@ from .core import Store, GENRES, UNKNOWN, discover, recommend, path_key, camelot
 from .audio import analyze, LocalGenreModel, executable
 from .serato import default_db, import_library, HistoryMonitor
 
-BG="#101419"; PANEL="#192027"; FG="#ebf3f6"; MUTED="#98aab5"; ACCENT="#65edcf"; LINE="#293640"
+BG="#111114"; PANEL="#1c1c20"; FG="#f2eff1"; MUTED="#b2a9af"; ACCENT="#f1606b"; LINE="#383039"
 def bpm(t): return f"{t.bpm:.1f}" if t.bpm else "—"
 def tags(t): return " / ".join(t.genre_tags or [t.genre])
 def short(s,n=45): return s if len(s)<=n else s[:n-1]+"…"
@@ -26,10 +26,10 @@ class App:
         self.status=tk.StringVar(value="就绪 / Ready")
         self.current_label=tk.StringVar(value="—"); self.monitor_label=tk.StringVar(value="OFF")
         self.stats=tk.StringVar(value=""); self.progress=tk.DoubleVar(value=0)
-        self.root.title("SHADY FLOW  ·  DJ Intelligence"); self.root.geometry("1260x760"); self.root.minsize(930,600)
+        self.root.title(self.tr("DJ NB · 一款牛逼惨的助手 / FLOW","DJ NB · FLOW")); self.root.geometry("1260x760"); self.root.minsize(930,600)
         self.root.configure(bg=BG)
         try: self.tracks=self.store.load()
-        except Exception as e: messagebox.showwarning("SHADY FLOW",f"无法读取缓存，不会覆盖原文件。\n{e}"); self.store=None
+        except Exception as e: messagebox.showwarning("DJ NB · FLOW",f"无法读取缓存，不会覆盖原文件。\n{e}"); self.store=None
         self.build(); self.refresh()
         self.filter.trace_add("write",lambda *_: self.schedule_refresh())
         self.genre.trace_add("write",lambda *_: self.schedule_refresh())
@@ -38,6 +38,7 @@ class App:
     def tr(self,zh,en): return zh if self.lang=="zh" else en
     def set_status(self,zh,en=None): self.status.set(self.tr(zh,en or zh))
     def build(self):
+        self.root.title(self.tr("DJ NB · 一款牛逼惨的助手 / FLOW","DJ NB · FLOW"))
         for w in self.root.winfo_children(): w.destroy()
         s=ttk.Style(self.root)
         s.theme_use("clam")
@@ -48,20 +49,20 @@ class App:
         s.configure("Title.TLabel",font=("Helvetica",24,"bold"),foreground=ACCENT)
         s.configure("Section.TLabel",font=("Helvetica",15,"bold"))
         s.configure("TButton",background=PANEL,foreground=FG,bordercolor=LINE,lightcolor=LINE,darkcolor=LINE,padding=(12,8),font=("Helvetica",11,"bold"))
-        s.map("TButton",background=[("active",LINE),("disabled","#1b2329")],foreground=[("disabled",MUTED)])
+        s.map("TButton",background=[("active",LINE),("disabled","#212024")],foreground=[("disabled",MUTED)])
         s.configure("Accent.TButton",background=ACCENT,foreground=BG)
-        s.map("Accent.TButton",background=[("active","#91ffe5")],foreground=[("disabled",MUTED)])
+        s.map("Accent.TButton",background=[("active","#ff9098")],foreground=[("disabled",MUTED)])
         s.configure("TEntry",fieldbackground=PANEL,foreground=FG,insertcolor=FG,bordercolor=LINE,padding=8)
         s.configure("TCombobox",fieldbackground=PANEL,foreground=FG,background=PANEL,arrowcolor=FG,padding=6)
         s.map("TCombobox",fieldbackground=[("readonly",PANEL)],foreground=[("readonly",FG)])
         s.configure("Treeview",background=PANEL,fieldbackground=PANEL,foreground=FG,rowheight=32,borderwidth=0)
         s.configure("Treeview.Heading",background=LINE,foreground=FG,padding=7,font=("Helvetica",11,"bold"))
-        s.map("Treeview",background=[("selected","#375a59")],foreground=[("selected",FG)])
+        s.map("Treeview",background=[("selected","#752e3a")],foreground=[("selected",FG)])
         s.configure("TCheckbutton",background=BG,foreground=FG)
         s.configure("Horizontal.TProgressbar",troughcolor=PANEL,background=ACCENT,bordercolor=PANEL)
         top=ttk.Frame(self.root,padding=(18,16)); top.pack(fill="x")
-        ttk.Label(top,text="SHADY FLOW",style="Title.TLabel").pack(side="left")
-        ttk.Label(top,text=self.tr("  •  本地智能 DJ 助手","  •  LOCAL DJ COMPANION"),style="Muted.TLabel").pack(side="left",padx=8)
+        ttk.Label(top,text="DJ NB · FLOW",style="Title.TLabel").pack(side="left")
+        ttk.Label(top,text=self.tr("  •  一款牛逼惨的助手","  •  LOCAL DJ COMPANION"),style="Muted.TLabel").pack(side="left",padx=8)
         ttk.Button(top,text="EN" if self.lang=="zh" else "中文",command=self.toggle_language).pack(side="right")
         tools=ttk.Frame(self.root,padding=(18,0,18,10)); tools.pack(fill="x")
         self.scan_buttons=[]
@@ -220,7 +221,7 @@ class App:
         def save_edit():
             b=positive_bpm(vals[2].get());k=camelot(vals[3].get())
             if vals[2].get() and not b or vals[3].get() and not k:
-                messagebox.showerror("SHADY FLOW",self.tr("BPM 或调性无效","Invalid BPM or Camelot key"),parent=win);return
+                messagebox.showerror("DJ NB · FLOW",self.tr("BPM 或调性无效","Invalid BPM or Camelot key"),parent=win);return
             t.title,t.artist,t.bpm,t.key,t.genre=vals[0].get(),vals[1].get(),b,k,vals[4].get()
             t.bpm_source=t.key_source=t.genre_source="手动 / Manual";t.manual_genre=True;t.genre_tags=[t.genre]
             self.save();self.refresh()
@@ -241,7 +242,7 @@ class App:
         p=filedialog.askopenfilename(title="Serato master.sqlite",filetypes=[("SQLite","*.sqlite"),("All files","*")])
         if p:
             self.db=Path(p);self.start_scan(lambda:import_library(self.db),"Serato");return
-        if messagebox.askyesno("SHADY FLOW",self.tr("选择旧版 _Serato_ 文件夹？","Select a legacy _Serato_ folder?")):
+        if messagebox.askyesno("DJ NB · FLOW",self.tr("选择旧版 _Serato_ 文件夹？","Select a legacy _Serato_ folder?")):
             f=filedialog.askdirectory(initialdir=str(Path.home()/"Music"))
             if f:self.start_scan(lambda:import_library(f),"Serato")
     def reanalyze(self):
@@ -250,7 +251,7 @@ class App:
     def start_scan(self,loader,source,force=False):
         if self.busy or self.watch or self.float_on.get():return
         try:executable("ffmpeg");executable("ffprobe")
-        except Exception as e:messagebox.showerror("SHADY FLOW",str(e));return
+        except Exception as e:messagebox.showerror("DJ NB · FLOW",str(e));return
         self.busy=True;self.update_busy();self.cancel.clear();self.progress.set(0)
         self.scan_id+=1;job=self.scan_id;old=dict(self.tracks);folder=self.model_folder
         def worker():
@@ -281,7 +282,7 @@ class App:
     def toggle_watch(self):
         if self.watch:
             self.watch=False;self.watch_id+=1;self.monitor_label.set("OFF");self.watch_b.configure(text=self.tr("监听 Serato 历史","Watch history"));self.update_busy();return
-        if self.busy:messagebox.showinfo("SHADY FLOW",self.tr("请先停止扫描","Stop scanning first"));return
+        if self.busy:messagebox.showinfo("DJ NB · FLOW",self.tr("请先停止扫描","Stop scanning first"));return
         if not self.db.is_file():
             p=filedialog.askopenfilename(title="Serato master.sqlite",filetypes=[("SQLite","*.sqlite")])
             if not p:return
@@ -308,9 +309,9 @@ class App:
         else:self.set_status("历史曲目未匹配，请先导入曲库或手动选择。","History track not matched; import or select manually.")
     def toggle_popup(self):
         if self.float_on.get() and self.busy:
-            self.float_on.set(False);messagebox.showinfo("SHADY FLOW",self.tr("先停止扫描，再启动浮窗。","Stop scan before opening overlay."));return
+            self.float_on.set(False);messagebox.showinfo("DJ NB · FLOW",self.tr("先停止扫描，再启动浮窗。","Stop scan before opening overlay."));return
         if self.float_on.get() and not self.popup:
-            self.popup=tk.Toplevel(self.root);self.popup.title("SHADY FLOW · NEXT");self.popup.configure(bg=PANEL);self.popup.geometry("510x440+40+95")
+            self.popup=tk.Toplevel(self.root);self.popup.title("DJ NB · FLOW · NEXT");self.popup.configure(bg=PANEL);self.popup.geometry("510x440+40+95")
             self.popup.attributes("-topmost",True);self.popup.protocol("WM_DELETE_WINDOW",self.close_popup)
         elif not self.float_on.get() and self.popup:self.popup.destroy();self.popup=None
         self.update_busy();self.draw_popup()
@@ -319,7 +320,7 @@ class App:
         if not self.popup:return
         for w in self.popup.winfo_children():w.destroy()
         p=self.popup
-        tk.Label(p,text="SHADY FLOW  /  NEXT",bg=PANEL,fg=ACCENT,font=("Helvetica",16,"bold")).pack(anchor="w",padx=15,pady=(12,3))
+        tk.Label(p,text="DJ NB  /  NEXT",bg=PANEL,fg=ACCENT,font=("Helvetica",16,"bold")).pack(anchor="w",padx=15,pady=(12,3))
         curr=self.tracks.get(self.current)
         tk.Label(p,text=self.tr("参考：","REF: ")+(short(curr.label,47) if curr else self.tr("请选择歌曲","Select a track")),bg=PANEL,fg=MUTED,font=("Helvetica",11),wraplength=395,justify="left").pack(anchor="w",padx=15)
         if not self.matches:
@@ -346,13 +347,13 @@ class App:
                 self.busy=False;self.update_busy();self.save();changed=True
                 self.set_status(f"{'已停止' if msg[5] else '扫描完成'}：{msg[2]} 首 · 未定位 {msg[3]} · 异常 {msg[4]}",f"{'Stopped' if msg[5] else 'Done'}: {msg[2]} tracks · missing {msg[3]} · errors {msg[4]}")
             elif kind=="scan_error" and msg[1]==self.scan_id:
-                self.busy=False;self.update_busy();self.save();self.status.set(msg[2]);messagebox.showerror("SHADY FLOW",msg[2])
+                self.busy=False;self.update_busy();self.save();self.status.set(msg[2]);messagebox.showerror("DJ NB · FLOW",msg[2])
             elif kind=="watch_status" and msg[1]==self.watch_id:self.monitor_label.set(short(msg[2],75))
             elif kind=="event" and msg[1]==self.watch_id:self.process_event(msg[2])
         if changed:self.schedule_refresh()
         self.root.after(120,self.drain)
     def close(self):
-        if self.busy and not messagebox.askyesno("SHADY FLOW",self.tr("停止分析并退出？","Stop analysis and quit?")):return
+        if self.busy and not messagebox.askyesno("DJ NB · FLOW",self.tr("停止分析并退出？","Stop analysis and quit?")):return
         self.cancel.set();self.watch=False;self.watch_id+=1;self.save();self.root.destroy()
 
 def main():

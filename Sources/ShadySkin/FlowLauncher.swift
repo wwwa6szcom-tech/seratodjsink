@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 import AppKit
 
-/// Launches the independent FLow worker/UI; the original theme model stays isolated.
+/// Launches the independent Flow worker/UI; the original theme model stays isolated.
 @MainActor
 final class FlowLauncher: ObservableObject {
     @Published private(set) var running = false
@@ -18,6 +18,7 @@ final class FlowLauncher: ObservableObject {
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Flow")
     }
 
+    // Preserve the pre-rename runtime location so existing installs continue to work.
     private var pythonURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/SHADY DJ/FlowRuntime/bin/python")
@@ -70,9 +71,9 @@ struct FlowModuleView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Label("SHADY FLOW", systemImage: "waveform.path")
+                Label("DJ NB · FLOW", systemImage: "waveform.path")
                     .font(.system(size: 28, weight: .black, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.38, green: 0.92, blue: 0.80))
+                    .foregroundStyle(Color(red: 0.93, green: 0.26, blue: 0.31))
                 Text(t("你的本地曲库与下一首灵感", "Your local library and next-track suggestions"))
                     .font(.title2.weight(.semibold))
                 Button {
@@ -81,7 +82,7 @@ struct FlowModuleView: View {
                     Label(launcher.running ? t("演出窗口已打开", "Flow window is running") : t("打开智能选曲", "Open intelligent mixing"),
                           systemImage: "arrow.up.right.square")
                         .padding(7)
-                }.buttonStyle(.borderedProminent).tint(.teal).disabled(launcher.running)
+                }.buttonStyle(.borderedProminent).tint(.red).disabled(launcher.running)
                 if let error = launcher.errorMessage {
                     Text(error).foregroundStyle(.orange).textSelection(.enabled)
                 }
@@ -100,7 +101,7 @@ struct FlowModuleView: View {
     }
     private func feature(_ icon: String, _ title: String, _ detail: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon).font(.title2).foregroundStyle(.teal).frame(width: 34)
+            Image(systemName: icon).font(.title2).foregroundStyle(.red).frame(width: 34)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.headline)
                 Text(detail).foregroundStyle(.secondary)

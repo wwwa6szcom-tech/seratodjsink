@@ -1,6 +1,6 @@
-# SHADY DJ · 0.2.0-alpha
+# DJ NB · 一款牛逼惨的助手 · 0.2.0-alpha
 
-为 macOS 上的 Serato DJ Pro 用户开发的免费、开源、本地优先 DJ 工具箱。一个 SwiftUI 主程序、两个隔离模块：**SHADY SKIN**（主题设计）和 **SHADY FLOW**（智能选曲）。默认简体中文，支持英文界面。MIT 许可证。
+为 macOS 上的 Serato DJ Pro 用户开发的免费、开源、本地优先 DJ 工具箱。一个 SwiftUI 主程序、两个隔离模块：**SKIN**（原 SHADY SKIN 主题设计）和 **FLOW**（原 SHADY FLOW 智能选曲）。默认简体中文，支持英文界面。MIT 许可证。
 
 [English](README_EN.md) · [原主题模块说明](docs/SHADY-SKIN-README.md) · [兼容性与测试](docs/INTEGRATION.md)
 
@@ -17,17 +17,17 @@ brew install ffmpeg
 bash scripts/install.sh
 ```
 
-脚本在本机创建独立 Python venv、安装 NumPy、编译 SwiftUI 程序并打开 `dist/SHADY DJ.app`，可手动拖到 Applications。运行环境位于 `~/Library/Application Support/SHADY DJ/FlowRuntime`。应用不是经过 Apple 公证的正式发行版，**不需要关闭 Gatekeeper 或 SIP**。不使用 sudo，也不修改 Serato。
+脚本在本机创建独立 Python venv、安装 NumPy、编译 SwiftUI 程序并打开 `dist/DJ NB.app`，可手动拖到 Applications。运行环境位于 `~/Library/Application Support/SHADY DJ/FlowRuntime`（为兼容旧版故意保留原路径）；曲库缓存和主题备份也继续使用原数据目录，无需迁移。应用文件名为 `DJ NB.app`，DMG 输出为 `DJ-NB.dmg`。应用不是经过 Apple 公证的正式发行版，**不需要关闭 Gatekeeper 或 SIP**。不使用 sudo，也不修改 Serato。
 
-只构建主题编辑器及 Flow 入口：`bash scripts/build-app.sh`；DMG：`bash scripts/build-dmg.sh`。这些构建物包含 Flow 源码，但须安装本地 Python 运行环境才能运行 Flow。CI zip 也不包含 Python/FFmpeg 依赖。开发者可直接运行 `swift run SHADY-DJ`。
+只构建主题编辑器及 Flow 入口：`bash scripts/build-app.sh`；DMG：`bash scripts/build-dmg.sh`。这些构建物包含 Flow 源码，但须安装本地 Python 运行环境才能运行 Flow。CI zip 也不包含 Python/FFmpeg 依赖。开发者可直接运行 `swift run DJ-NB`。
 
-## SHADY SKIN：主题编辑与安全还原
+## DJ NB · SKIN：主题编辑与安全还原
 
 保留原 SwiftUI 编辑器、六个独立背景、完整左右唱片图片、透明度/缩放/偏移、模拟旋转、主题导入导出、自动备份、默认主题一键还原与历史版本恢复，原数据目录 `~/Library/Application Support/SHADY SKIN/` 不变。
 
 **仍为独立原创主题预览，不是 Serato 原生皮肤注入工具。** 原生主题应用没有验证的接口，未实现。主题恢复只作用于本工具。Serato 安装检测只读。
 
-## SHADY FLOW：智能曲库与演出
+## DJ NB · FLOW：智能曲库与演出
 
 在主程序侧栏点击“智能选曲 / 演出”，打开独立 Flow 窗口：
 1. 点击“扫描音乐文件夹”或“导入 Serato”，选择本地/外置盘音乐目录或 Serato 曲库。
@@ -67,4 +67,4 @@ bash scripts/build-app.sh
 
 Python 测试覆盖 Camelot、推荐、排除已播、扫描、标签、缓存、只读 SQLite fixture、历史事件、旧 crate、音频估算及 FFmpeg 本地音频分析。保留原 XCTest。GitHub Actions 执行 macOS 构建和测试，完成后可下载产物；真机测试通过前勿用于正式演出。
 
-MIT · 保留原 SHADY SKIN 版权与原提交历史。
+MIT · 保留原 SHADY SKIN / SHADY DJ 版权、数据和提交历史。

@@ -11,6 +11,7 @@ for cmd in ffmpeg ffprobe; do
     exit 1
   fi
 done
+# Keep the legacy runtime path for compatibility with installed SHADY DJ builds.
 RUNTIME="$HOME/Library/Application Support/SHADY DJ/FlowRuntime"
 "$PYTHON" -m venv "$RUNTIME"
 "$RUNTIME/bin/python" -m pip install -r Flow/requirements.txt
@@ -18,6 +19,6 @@ if [[ "${1:-}" == "--ai" ]]; then
   "$RUNTIME/bin/python" -m pip install -r Flow/requirements-ai.txt
 fi
 bash scripts/build-app.sh
-echo "Ready: open \"$PWD/dist/SHADY DJ.app\""
+echo "Ready: open \"$PWD/dist/DJ NB.app\""
 echo "Drag this app into Applications if desired. Keep the FlowRuntime folder."
-open "$PWD/dist/SHADY DJ.app"
+open "$PWD/dist/DJ NB.app"

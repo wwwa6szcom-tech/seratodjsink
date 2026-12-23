@@ -51,7 +51,7 @@ struct SeratoInspector {
     var report: String {
         let lines = resourceCounts.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }
         return ([
-            "SHADY SKIN 0.1.0 — read-only diagnostic",
+            "DJ NB 0.2.0 — read-only diagnostic",
             "Serato DJ Pro: \(version) (build \(build))",
             "Bundle identifier: \(identifier)",
             "4.x: \(isVersion4 ? "yes" : "no")",

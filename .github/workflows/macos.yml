@@ -1,4 +1,4 @@
-name: SHADY DJ macOS checks
+name: DJ NB macOS checks
 on:
   push:
   pull_request:
@@ -27,9 +27,9 @@ jobs:
       - name: Build app
         run: bash scripts/build-app.sh
       - name: Archive app
-        run: ditto -c -k --keepParent "dist/SHADY DJ.app" "dist/SHADY-DJ-macOS.zip"
+        run: ditto -c -k --keepParent "dist/DJ NB.app" "dist/DJ-NB-macOS.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: SHADY-DJ-macOS
-          path: dist/SHADY-DJ-macOS.zip
+          name: DJ-NB-macOS
+          path: dist/DJ-NB-macOS.zip
           if-no-files-found: error
