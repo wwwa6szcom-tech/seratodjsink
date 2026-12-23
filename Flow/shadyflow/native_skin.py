@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -28,6 +28,9 @@ import zlib
 
 VERSION = "4.0.0"
 LAYOUT = "IceBlue-SDJ-400"
+# Only positively verified externally prepared layouts may be registered.
+# A new Serato version MUST be checked on that actual version before adding it.
+VERIFIED_LAYOUTS = {VERSION: LAYOUT}
 APP = Path("/Applications/Serato DJ Pro.app")
 MAX_IMAGE = 32 * 1024 * 1024
 MAX_PIXELS = 32 * 1024 * 1024
@@ -302,14 +305,24 @@ class Prepared:
         return {k:v for k,v in (("background",self.background),("platter",self.platter)) if v}
 
 
+def installed_version(app: Path = APP) -> str:
+    info = plistlib.loads(regular(absolute(app)/"Contents"/"Info.plist",2*1024*1024))
+    version = info.get("CFBundleShortVersionString") if isinstance(info,dict) else None
+    if (not isinstance(info,dict) or info.get("CFBundleIdentifier") != "com.serato.seratodj"
+            or not isinstance(version,str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}",version)):
+        raise SkinError("Serato 安装信息不匹配 / Invalid Serato installation identity")
+    return version
+
+
 def detect(home: Path, app: Path = APP) -> Prepared:
     home = absolute(home)
-    app = absolute(app)
-    info = plistlib.loads(regular(app/"Contents"/"Info.plist",2*1024*1024))
-    if (info.get("CFBundleShortVersionString") != VERSION or
-            info.get("CFBundleIdentifier") != "com.serato.seratodj"):
-        raise SkinError(f"只支持已验证 Serato DJ Pro {VERSION} / Unsupported Serato version")
-    directory = home/"Library"/"Application Support"/LAYOUT
+    version = installed_version(app)
+    layout_id = VERIFIED_LAYOUTS.get(version)
+    # The v1 manifest is version-pinned; adding future versions also needs
+    # a separately validated, version-scoped backup/restore implementation.
+    if not layout_id or version != VERSION:
+        raise SkinError(f"Serato {version} 未验证，禁止原生写入 / Unsupported Serato version; no native writes")
+    directory = home/"Library"/"Application Support"/layout_id
     cache = home/"Library"/"Caches"/"serato"/"seratodj"/"qmlcache"
     if not stat.S_ISDIR(safe_path(directory).st_mode) or not stat.S_ISDIR(safe_path(cache).st_mode):
         raise SkinError("未找到已准备界面 / Prepared layout unavailable")
@@ -346,22 +359,39 @@ def valid_hash(value):
     return isinstance(value,str) and HASH_RE.fullmatch(value) is not None
 
 
+def pending_entries(p):
+    """Read a legacy single-asset journal or a v2 multi-asset journal."""
+    if p is None:
+        return []
+    if not isinstance(p,dict):
+        raise SkinError("未完成事务清单无效 / Invalid pending transaction")
+    if "batch" in p:
+        entries=p["batch"]
+        if (set(p)!={"batch"} or not isinstance(entries,list) or
+                not 1 <= len(entries) <= 2):
+            raise SkinError("未完成事务清单无效 / Invalid pending transaction")
+        return entries
+    return [p]
+
+
 def validate_manifest(m):
-    if (not isinstance(m,dict) or m.get("schema")!=1 or
-            m.get("serato_version")!=VERSION or not isinstance(m.get("assets"),dict)):
+    if (not isinstance(m,dict) or type(m.get("schema")) is not int or m.get("schema")!=1 or
+            "pending" not in m or m.get("serato_version")!=VERSION or not isinstance(m.get("assets"),dict)):
         raise SkinError("备份清单无效 / Invalid backup manifest")
     for kind,item in m["assets"].items():
         if (not isinstance(item,dict) or not asset_name(kind,item.get("filename")) or
             not valid_hash(item.get("original_hash")) or not valid_hash(item.get("last_hash"))):
             raise SkinError("备份清单条目无效 / Invalid backup entry")
-    p=m.get("pending")
-    if p is not None:
-        if (not isinstance(p,dict) or p.get("kind") not in m["assets"] or
+    seen=set()
+    for p in pending_entries(m.get("pending")):
+        if (not isinstance(p,dict) or not isinstance(p.get("kind"),str) or
+            p.get("kind") not in m["assets"] or p["kind"] in seen or
             not asset_name(p.get("kind"),p.get("filename")) or
             not valid_hash(p.get("before_hash")) or not valid_hash(p.get("after_hash")) or
             p["filename"]!=m["assets"][p["kind"]]["filename"] or
             p["before_hash"]!=m["assets"][p["kind"]]["last_hash"]):
             raise SkinError("未完成事务清单无效 / Invalid pending transaction")
+        seen.add(p["kind"])
     return m
 
 
@@ -375,12 +405,16 @@ class NativeSkin:
 
     def inspect(self):
         """Read-only. No lock, directory creation or journal recovery."""
-        info={"ok":True,"message":"","version":"","prepared":False,"has_backup":False,
-              "background":False,"platter":False,"platter_experimental":False,
-              "pending":False}
+        info=empty_report()
+        try:
+            info["version"]=installed_version(self.app)
+            info["version_verified"]=info["version"] == VERSION and VERSION in VERIFIED_LAYOUTS
+        except (SkinError,OSError,ValueError,plistlib.InvalidFileException):
+            pass
         try:
             m,_=self.load()
             info["has_backup"]=bool(m["assets"])
+            info["backup_scope"]="prepared_assets" if m["assets"] else "none"
             info["pending"]=m["pending"] is not None
         except (SkinError,OSError,ValueError) as e:
             info["ok"]=False
@@ -388,9 +422,14 @@ class NativeSkin:
             return info
         try:
             layout=detect(self.home,self.app)
-            info.update(version=VERSION,prepared=True,background=layout.background is not None,
+            info.update(prepared=True,background=layout.background is not None,
                         platter=layout.platter is not None,
-                        platter_experimental=layout.platter is not None)
+                        platter_experimental=layout.platter is not None,
+                        backup_complete=bool(m["assets"]) and set(layout.assets) == set(m["assets"]))
+            if layout.background:
+                dims=validate_png(regular(layout.background,MAX_IMAGE,single_link=True))
+                info["background_width"],info["background_height"]=dims
+                info["background_regions_baked"]=True
             info["message"]="检测到已准备的 Serato 图像路径 / Prepared image references found"
             if layout.platter_ambiguous:
                 info["message"]+="；唱盘引用不唯一，禁用唱盘 / Ambiguous platter disabled"
@@ -399,14 +438,15 @@ class NativeSkin:
                 try:self.get_blob(kind,item["original_hash"])
                 except SkinError:
                     info["has_backup"]=False
+                    info["backup_complete"]=False
                     raise
                 path=layout.assets.get(kind)
                 if path is None or path.name!=item["filename"]:
                     info["prepared"]=False;info["message"]="引用已改变，需手动检查 / Prepared reference changed";break
                 actual=digest(regular(path,MAX_IMAGE,single_link=True))
-                pending=m["pending"]
                 acceptable={item["last_hash"]}
-                if pending and pending["kind"]==kind: acceptable.add(pending["after_hash"])
+                for pending in pending_entries(m["pending"]):
+                    if pending["kind"]==kind: acceptable.add(pending["after_hash"])
                 if actual not in acceptable:
                     info["prepared"]=False;info["message"]="检测到外部图像改动，禁用写入 / Foreign modification";break
             if info["pending"] and info["prepared"]:
@@ -414,6 +454,9 @@ class NativeSkin:
         except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
             info["prepared"]=False
             info["message"]=str(e)
+        if not info["prepared"]:
+            info["backup_complete"]=False
+            info["background_regions_baked"]=False
         return info
 
     def load(self):
@@ -483,86 +526,138 @@ class NativeSkin:
             raise SkinError("图像被其他软件修改，拒绝覆盖 / Foreign modification; no overwrite")
         return path,data
 
+    def verify_layout(self, layout, kind, entry):
+        # Recheck the precise read-only reference before each asset write.
+        fresh=detect(self.home,self.app)
+        if self.path_for(fresh,kind,entry)!=self.path_for(layout,kind,entry):
+            raise SkinError("应用前引用已变化 / Reference changed before write")
+
     def recover(self,m,sha,layout):
-        """Roll back an interrupted transaction only if target is provably ours."""
-        p=m["pending"]
-        if p is None:return m,sha
-        kind=p["kind"];entry=m["assets"][kind]
-        path=self.path_for(layout,kind,entry)
-        before=self.get_blob(kind,p["before_hash"])
-        self.get_blob(kind,entry["original_hash"])
-        actual=digest(regular(path,MAX_IMAGE,single_link=True))
-        if actual==p["after_hash"] and actual!=p["before_hash"]:
+        """Rollback all interrupted members, but only if every hash is ours."""
+        entries=pending_entries(m["pending"])
+        if not entries:
+            return m,sha
+        rollback=[]
+        # Validate all managed files and all original backups first; never
+        # partially roll back another asset when one is changed externally.
+        for kind,entry in m["assets"].items():
+            path=self.path_for(layout,kind,entry)
+            self.get_blob(kind,entry["original_hash"])
+            actual=digest(regular(path,MAX_IMAGE,single_link=True))
+            pending=next((p for p in entries if p["kind"]==kind),None)
+            if pending is None:
+                if actual!=entry["last_hash"]:
+                    raise SkinError("待恢复图像有外部修改，未覆盖 / Pending journal has foreign modification")
+                continue
+            before=self.get_blob(kind,pending["before_hash"])
+            if actual==pending["after_hash"] and actual!=pending["before_hash"]:
+                rollback.append((kind,entry,path,before,actual))
+            elif actual!=pending["before_hash"]:
+                raise SkinError("待恢复图像有外部修改，未覆盖 / Pending journal has foreign modification")
+        for kind,entry,path,before,actual in rollback:
             self.guard()
+            self.verify_layout(layout,kind,entry)
             atomic_file(path,before,expected=actual,limit=MAX_IMAGE,guard=self.guard)
-        elif actual!=p["before_hash"]:
-            raise SkinError("待恢复图像有外部修改，未覆盖 / Pending transaction has foreign modification")
+            if digest(regular(path,MAX_IMAGE,single_link=True))!=entry["last_hash"]:
+                raise SkinError("恢复后校验失败 / Rollback hash verification failed")
         m["pending"]=None
         return m,self.save(m,sha)
 
-    def transaction(self,m,sha,layout,kind,new):
-        entry=m["assets"].get(kind)
-        path,before=self.current(layout,kind,entry)
-        before_hash=digest(before);after_hash=digest(new)
-        if entry is not None:self.get_blob(kind,entry["original_hash"])
-        if before_hash==after_hash:return sha,False
+    def transaction_many(self,m,sha,layout,requested,*,snapshot_all=False):
+        """Backup and journal every requested asset before any native writes.
+
+        A durable pending batch is rolled back as a group on failure or next
+        launch. A process crash during rollback leaves the journal intact, so
+        it can safely retry members already restored as well as remaining ones.
+        """
+        if m["pending"] is not None:
+            raise SkinError("请先完成待恢复事务 / Recovery pending")
         self.guard()
-        self.store_blob(kind,before)
-        if entry is None:
-            entry={"filename":path.name,"original_hash":before_hash,"last_hash":before_hash}
-            m["assets"][kind]=entry
-        # Write intent first. If power fails before the final manifest, the
-        # pending entry contains the exact before/after hashes and saved bytes.
-        m["pending"]={"kind":kind,"filename":path.name,"before_hash":before_hash,"after_hash":after_hash}
+        # All previously managed assets must still match previous known hashes.
+        for k,entry in m["assets"].items():
+            self.current(layout,k,entry)
+            self.get_blob(k,entry["original_hash"])
+        for k in requested:
+            self.path_for(layout,k)
+        old_assets=set(m["assets"])
+        kinds=set(layout.assets) if snapshot_all else set(requested)
+        before_data={}
+        for kind in sorted(kinds):
+            entry=m["assets"].get(kind)
+            path,before=self.current(layout,kind,entry)
+            before_hash=digest(before)
+            if entry is None:
+                # Snapshot precisely the existing prepared image, not an
+                # asserted stock Serato image. Hash-verify the saved bytes.
+                self.store_blob(kind,before)
+                entry={"filename":path.name,"original_hash":before_hash,"last_hash":before_hash}
+                m["assets"][kind]=entry
+            before_data[kind]=(path,before,before_hash)
+        journal=[]
+        for kind,new in requested.items():
+            path,before,before_hash=before_data[kind]
+            after_hash=digest(new)
+            if before_hash==after_hash:
+                continue
+            self.store_blob(kind,before)
+            journal.append({"kind":kind,"filename":path.name,
+                            "before_hash":before_hash,"after_hash":after_hash})
+        # Verify every prepared original backup before any atomically published
+        # image replacement. Preserve legacy single-member journal encoding.
+        for k,entry in m["assets"].items():
+            self.get_blob(k,entry["original_hash"])
+        if not journal:
+            return (self.save(m,sha) if set(m["assets"])!=old_assets else sha),0
+        m["pending"]=journal[0] if len(journal)==1 else {"batch":journal}
         pending_sha=self.save(m,sha)
         try:
-            # Refresh read-only prepared references immediately before writing.
-            fresh=detect(self.home,self.app)
-            if self.path_for(fresh,kind,entry)!=path:
-                raise SkinError("应用前引用已变化 / Reference changed before apply")
-            atomic_file(path,new,expected=before_hash,limit=MAX_IMAGE,guard=self.guard)
-            if digest(regular(path,MAX_IMAGE,single_link=True))!=after_hash:
-                raise SkinError("写入后校验失败 / Replacement hash verification failed")
+            for p in journal:
+                kind=p["kind"]; entry=m["assets"][kind]; path=before_data[kind][0]
+                self.verify_layout(layout,kind,entry)
+                atomic_file(path,requested[kind],expected=p["before_hash"],limit=MAX_IMAGE,guard=self.guard)
+                if digest(regular(path,MAX_IMAGE,single_link=True))!=p["after_hash"]:
+                    raise SkinError("写入后校验失败 / Replacement hash verification failed")
             m["pending"]=None
-            entry["last_hash"]=after_hash
-            return self.save(m,pending_sha),True
+            for p in journal:
+                m["assets"][p["kind"]]["last_hash"]=p["after_hash"]
+            return self.save(m,pending_sha),len(journal)
         except Exception as original_error:
-            # Reload durable state (a final manifest write can itself fail).
-            # Never roll back when another application changed the file.
             try:
                 disk,disksha=self.load()
                 if disk["pending"] is not None:
                     self.recover(disk,disksha,detect(self.home,self.app))
-                elif (disk["assets"].get(kind,{}).get("last_hash")==after_hash
-                      and digest(regular(path,MAX_IMAGE,single_link=True))==after_hash):
-                    # The final manifest was already durably visible despite
-                    # a late error; do not undo a committed transaction.
-                    return disksha,True
+                elif all(disk["assets"].get(p["kind"],{}).get("last_hash")==p["after_hash"]
+                         and digest(regular(before_data[p["kind"]][0],MAX_IMAGE,single_link=True))==p["after_hash"]
+                         for p in journal):
+                    return disksha,len(journal)
             except Exception as recovery_error:
                 raise SkinError(f"操作失败；保留待恢复事务 / Recovery pending: {recovery_error}") from original_error
             raise SkinError(f"操作已停止，原图已保留或恢复 / Operation stopped safely: {original_error}") from original_error
 
     def apply(self,kind,source):
-        if kind not in ("background","platter"):
+        return self.apply_theme({kind:source})
+
+    def apply_theme(self,sources):
+        if not sources or any(kind not in ("background","platter") for kind in sources):
             raise SkinError("不支持目标区域 / Unsupported image kind")
         self.guard()
-        data=regular(absolute(source),MAX_IMAGE,single_link=True)
-        validate_png(data,normalized=True)
+        requested={}
+        for kind,source in sources.items():
+            data=regular(absolute(source),MAX_IMAGE,single_link=True)
+            validate_png(data,normalized=True)
+            requested[kind]=data
         layout=detect(self.home,self.app)
-        self.path_for(layout,kind)
+        for kind in requested:
+            self.path_for(layout,kind)
         with self.locked():
             self.guard()
             layout=detect(self.home,self.app)
-            m,sha=self.load();m,sha=self.recover(m,sha,layout)
-            # Preflight all managed assets: mismatched foreign changes stop
-            # further writes rather than silently replacing SSkin's edits.
-            for k,entry in m["assets"].items():
-                self.current(layout,k,entry)
-                self.get_blob(k,entry["original_hash"])
-            _,changed=self.transaction(m,sha,layout,kind,data)
+            m,sha=self.load(); m,sha=self.recover(m,sha,layout)
+            _,changed=self.transaction_many(m,sha,layout,requested,snapshot_all=True)
         info=self.inspect()
         info["message"]="图片已应用；重新打开 Serato 查看 / Image applied; reopen Serato" if changed else "图片相同，无需更改 / No change"
-        if kind=="platter":info["message"]+="；共享唱盘仍是实验功能 / Shared platter experimental"
+        if "platter" in requested:
+            info["message"]+="；共享唱盘仍是实验功能 / Shared platter experimental"
         return info
 
     def restore(self,kind=None):
@@ -584,12 +679,22 @@ class NativeSkin:
                 self.current(layout,k,entry)
                 original=self.get_blob(k,entry["original_hash"])
                 if k in requested:prepared[k]=original
-            count=0
-            for k,data in prepared.items():
-                sha,changed=self.transaction(m,sha,layout,k,data);count+=int(changed)
+            _,count=self.transaction_many(m,sha,layout,prepared)
         info=self.inspect()
         info["message"]=f"已还原 {count} 项；原始备份已保留 / Restored {count}; originals retained"
         return info
+
+
+def empty_report():
+    # Capability flags describe the exact verified native operation, not
+    # preview-only artwork or global settings in a rendered mockup.
+    return {"ok":True,"message":"","version":"","version_verified":False,
+            "prepared":False,"has_backup":False,"background":False,"platter":False,
+            "platter_experimental":False,"pending":False,"backup_scope":"none",
+            "backup_complete":False,"factory_stock_backup":False,
+            "native_theme_color":False,"independent_platters":False,
+            "region_opacity_native":False,"background_regions_baked":False,
+            "background_width":None,"background_height":None}
 
 
 def ensure_apps_closed():
@@ -633,6 +738,8 @@ def main(argv=None):
         apply=commands.add_parser("apply",add_help=False)
         group=apply.add_mutually_exclusive_group(required=True)
         group.add_argument("--background");group.add_argument("--platter")
+        theme=commands.add_parser("apply-theme",add_help=False)
+        theme.add_argument("--background");theme.add_argument("--platter")
         restore=commands.add_parser("restore",add_help=False)
         group=restore.add_mutually_exclusive_group()
         group.add_argument("--background",action="store_true");group.add_argument("--platter",action="store_true")
@@ -642,13 +749,14 @@ def main(argv=None):
         if args.command=="inspect":result=adapter.inspect()
         elif args.command=="apply":
             result=adapter.apply("background",args.background) if args.background else adapter.apply("platter",args.platter)
+        elif args.command=="apply-theme":
+            result=adapter.apply_theme({k:v for k,v in (("background",args.background),("platter",args.platter)) if v})
         else:
             result=adapter.restore("background" if args.background else "platter" if args.platter else None)
         emit_result(result)
         return 0 if result["ok"] else 1
     except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
-        emit_result({"ok":False,"message":str(e),"prepared":False,"has_backup":False,
-                     "background":False,"platter":False,"platter_experimental":False})
+        report=empty_report();report.update(ok=False,message=str(e));emit_result(report)
         return 1
 
 

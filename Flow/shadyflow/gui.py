@@ -16,7 +16,7 @@ def short(s,n=45): return s if len(s)<=n else s[:n-1]+"…"
 
 class App:
     def __init__(self,root):
-        self.root=root; self.store=Store(); self.tracks={}; self.selected=None; self.current=None
+        self.root=root; self.prep_only=os.getenv("SHADY_FLOW_PREP_ONLY")=="1"; self.store=Store(); self.tracks={}; self.selected=None; self.current=None
         self.played=set(); self.model_folder=None; self.q=queue.Queue(); self.cancel=threading.Event()
         self.busy=False; self.watch=False; self.watch_id=0; self.scan_id=0; self.popup=None
         self.popup_compact=True
@@ -29,7 +29,7 @@ class App:
         self.status=tk.StringVar(value="就绪 / Ready")
         self.current_label=tk.StringVar(value="—"); self.monitor_label=tk.StringVar(value="OFF")
         self.stats=tk.StringVar(value=""); self.progress=tk.DoubleVar(value=0)
-        self.root.title(self.tr("DJ NB · 一款牛逼惨的助手 / FLOW","DJ NB · FLOW")); self.root.geometry("1260x760"); self.root.minsize(930,600)
+        self.root.title(self.tr("DJ NB · 曲库准备","DJ NB · Library preparation") if self.prep_only else self.tr("DJ NB · FLOW","DJ NB · FLOW")); self.root.geometry("1260x760"); self.root.minsize(930,600)
         self.root.configure(bg=BG)
         try: self.tracks=self.store.load()
         except Exception as e: messagebox.showwarning("DJ NB · FLOW",f"无法读取缓存，不会覆盖原文件。\n{e}"); self.store=None
@@ -41,7 +41,7 @@ class App:
     def tr(self,zh,en): return zh if self.lang=="zh" else en
     def set_status(self,zh,en=None): self.status.set(self.tr(zh,en or zh))
     def build(self):
-        self.root.title(self.tr("DJ NB · 一款牛逼惨的助手 / FLOW","DJ NB · FLOW"))
+        self.root.title(self.tr("DJ NB · 曲库准备","DJ NB · Library preparation") if self.prep_only else self.tr("DJ NB · FLOW","DJ NB · FLOW"))
         for w in self.root.winfo_children(): w.destroy()
         s=ttk.Style(self.root)
         s.theme_use("clam")
@@ -64,8 +64,9 @@ class App:
         s.configure("TCheckbutton",background=BG,foreground=FG)
         s.configure("Horizontal.TProgressbar",troughcolor=PANEL,background=ACCENT,bordercolor=PANEL)
         top=ttk.Frame(self.root,padding=(18,16)); top.pack(fill="x")
-        ttk.Label(top,text="DJ NB · FLOW",style="Title.TLabel").pack(side="left")
-        ttk.Label(top,text=self.tr("  •  一款牛逼惨的助手","  •  LOCAL DJ COMPANION"),style="Muted.TLabel").pack(side="left",padx=8)
+        ttk.Label(top,text=self.tr("DJ NB · 曲库准备","DJ NB · Library preparation") if self.prep_only else "DJ NB · FLOW",style="Title.TLabel").pack(side="left")
+        ttk.Label(top,text="by：ACKARY",style="Muted.TLabel").pack(side="left",padx=12)
+        ttk.Label(top,text=self.tr("  •  仅演出前分析，不修改 Serato","  •  Prepare before performing; no Serato writes") if self.prep_only else self.tr("  •  本地工具","  •  LOCAL DJ COMPANION"),style="Muted.TLabel").pack(side="left",padx=8)
         ttk.Button(top,text="EN" if self.lang=="zh" else "中文",command=self.toggle_language).pack(side="right")
         tools=ttk.Frame(self.root,padding=(18,0,18,10)); tools.pack(fill="x")
         self.scan_buttons=[]
@@ -87,9 +88,10 @@ class App:
         self.library=self.tree(left,[
             ("title",self.tr("歌名","Track"),170),("artist",self.tr("艺人","Artist"),120),("bpm","BPM",60),("key",self.tr("调性","Key"),54),
             ("genre",self.tr("曲风","Genre"),110),("source",self.tr("来源","Source"),70)])
-        self.library.bind("<<TreeviewSelect>>",self.select_track); self.library.bind("<Double-1>",lambda _:self.use_selected())
+        self.library.bind("<<TreeviewSelect>>",self.select_track)
+        if not self.prep_only:self.library.bind("<Double-1>",lambda _:self.use_selected())
         actions=ttk.Frame(left);actions.pack(fill="x",pady=8)
-        ttk.Button(actions,text=self.tr("设为当前播放","Set current"),command=self.use_selected,style="Accent.TButton").pack(side="left")
+        if not self.prep_only:ttk.Button(actions,text=self.tr("设为当前播放","Set current"),command=self.use_selected,style="Accent.TButton").pack(side="left")
         ttk.Button(actions,text=self.tr("编辑标签","Edit tags"),command=self.edit).pack(side="left",padx=6)
         ttk.Button(actions,text=self.tr("在访达显示","Reveal"),command=self.reveal).pack(side="left")
         self.detail=ttk.Label(left,text="",style="Muted.TLabel",wraplength=560,justify="left");self.detail.pack(anchor="w",fill="x")
@@ -122,6 +124,10 @@ class App:
         self.watch_b=ttk.Button(live,text=self.tr("监听 Serato 历史","Watch history"),command=self.toggle_watch);self.watch_b.pack(side="left")
         ttk.Label(live,textvariable=self.monitor_label,style="Muted.TLabel",wraplength=250).pack(side="left",padx=8)
         ttk.Label(right,text=self.tr("历史监听为实验功能，可能延迟；不等同于当前推子或播放中的歌曲。","History watch is experimental and may lag; it is not live deck/mixer state."),style="Muted.TLabel",wraplength=460).pack(anchor="w",pady=6)
+        if self.prep_only:
+            # Retain internal widgets for shared refresh methods, but do not
+            # expose legacy history/track-selection/performance controls.
+            body.forget(right)
         foot=ttk.Frame(self.root,padding=(18,5,18,14));foot.pack(fill="x")
         ttk.Label(foot,textvariable=self.status,style="Muted.TLabel",wraplength=900).pack(side="left")
         ttk.Progressbar(foot,variable=self.progress,maximum=100,length=150).pack(side="right")

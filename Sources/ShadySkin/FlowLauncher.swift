@@ -2,73 +2,44 @@ import SwiftUI
 import Foundation
 import AppKit
 
-/// Launches the independent Flow worker/UI; the original theme model stays isolated.
+/// The standalone helper is now a library preparation tool only; live deck
+/// detection, ranking and the performance overlay are native to DJ NB.
 @MainActor
 final class FlowLauncher: ObservableObject {
-    @Published private(set) var running = false
+    @Published private(set) var running=false
     @Published private(set) var errorMessage: String?
+    let live=LiveSessionModel()
     private var process: Process?
-
-    private var sourceDirectory: URL {
-        if let resources = Bundle.main.resourceURL {
-            let bundled = resources.appendingPathComponent("Flow")
-            if FileManager.default.fileExists(atPath: bundled.appendingPathComponent("main.py").path) { return bundled }
-        }
-        return URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Flow")
-    }
-
-    // Preserve the pre-rename runtime location so existing installs continue to work.
-    private var pythonURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/SHADY DJ/FlowRuntime/bin/python")
-    }
 
     func launch(english: Bool) {
         guard !running else { return }
-        errorMessage = nil
-        let child = Process()
-        // Installed DMG: launch the signed, frozen helper inside this same bundle.
-        let embedded = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow")
-        if FileManager.default.isExecutableFile(atPath: embedded.path) {
-            child.executableURL = embedded
-            child.arguments = []
-            child.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        } else {
-            // Keep the source-build workflow for contributors.
-            let entry = sourceDirectory.appendingPathComponent("main.py")
-            guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
-                errorMessage = english ? "The Flow runtime is missing. Download the complete DJ NB DMG." :
-                    "缺少 Flow 运行环境，请下载完整 DJ NB DMG 安装包。"
-                return
-            }
-            guard FileManager.default.isReadableFile(atPath: entry.path) else {
-                errorMessage = english ? "Flow source was not found. Rebuild the app." : "找不到 Flow 模块，请重新构建应用。"
-                return
-            }
-            child.executableURL = pythonURL
-            child.arguments = [entry.path]
-            child.currentDirectoryURL = sourceDirectory
-        }
-        var env = ProcessInfo.processInfo.environment
-        env["SHADY_FLOW_LANG"] = english ? "en" : "zh"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        child.environment = env
-        child.terminationHandler = { [weak self] p in
-            let status = p.terminationStatus
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.running = false
-                self.process = nil
-                if status != 0 { self.errorMessage = "Flow exited with code \(status). Please try reinstalling the complete app." }
-            }
-        }
+        errorMessage=nil
         do {
-            try child.run()
-            process = child
-            running = true
-        } catch { errorMessage = error.localizedDescription }
+            let child=try LiveWorker.child(arguments:[])
+            var env=child.environment ?? ProcessInfo.processInfo.environment
+            env["SHADY_FLOW_LANG"]=english ? "en" : "zh"
+            env["SHADY_FLOW_PREP_ONLY"]="1"
+            child.environment=env
+            child.terminationHandler={ [weak self] p in
+                let status=p.terminationStatus
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.running=false; self.process=nil
+                    self.live.setPreparationRunning(false)
+                    if status != 0 { self.errorMessage="曲库准备程序退出（\(status)） / Library preparation exited" }
+                }
+            }
+            live.setPreparationRunning(true)
+            do {
+                try child.run()
+                process=child; running=true
+            } catch {
+                live.setPreparationRunning(false)
+                throw error
+            }
+        } catch {
+            errorMessage=english ? "The library preparation helper could not open. Install the complete DMG." : "无法打开曲库准备程序，请安装完整 DMG。"
+        }
     }
 }
 
@@ -76,93 +47,227 @@ final class FlowLauncher: ObservableObject {
 struct FlowModuleView: View {
     @ObservedObject var launcher: FlowLauncher
     let english: Bool
-    private let panel = Color(red: 0.085, green: 0.086, blue: 0.102)
-    private let red = Color(red: 0.96, green: 0.24, blue: 0.30)
-    private let line = Color.white.opacity(0.10)
-    private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
-
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 13) {
-                    HStack {
-                        Text("FLOW / NEXT TRACK").font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            .tracking(2).foregroundStyle(red)
-                        Spacer()
-                        Label(launcher.running ? t("选曲窗口运行中", "Mixing window running") : t("准备启动", "Ready to launch"),
-                              systemImage: launcher.running ? "circle.fill" : "arrow.up.right.square")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(launcher.running ? Color.green : Color.secondary)
-                    }
-                    Text(t("智能接歌控制室", "Smart mixing control room"))
-                        .font(.system(size: 29, weight: .black))
-                    Text(t("扫描或导入本地音乐，配置离线 AI 分析并选择参考曲目，查找可衔接的歌曲。",
-                           "Scan or import your music, configure offline AI analysis and choose a reference track for transition suggestions."))
-                        .foregroundStyle(.secondary)
-                    Button {
-                        launcher.launch(english: english)
-                    } label: {
-                        Label(launcher.running ? t("选曲窗口已启动", "Mixing window launched") : t("启动智能选曲", "Launch smart mixing"),
-                              systemImage: "arrow.up.right.square")
-                            .font(.headline).padding(7)
-                    }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running)
-                    if let error = launcher.errorMessage {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
-                            .padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-                .padding(22)
-                .background(LinearGradient(colors: [red.opacity(0.13), panel, panel],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: RoundedRectangle(cornerRadius: 11))
-                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(line))
+        LiveMainPage(model:launcher.live,launcher:launcher,english:english)
+    }
+}
 
-                Text(t("工作流程", "MIXING WORKFLOW"))
-                    .font(.system(size: 11, weight: .heavy, design: .monospaced)).tracking(2)
-                    .foregroundStyle(.secondary)
+@MainActor
+private struct LiveMainPage: View {
+    @ObservedObject var model: LiveSessionModel
+    @ObservedObject var launcher: FlowLauncher
+    let english: Bool
+    private let red=Color(red:0.96,green:0.16,blue:0.25)
+    private let panel=Color(red:0.08,green:0.08,blue:0.09)
+    private let stroke=Color.white.opacity(0.12)
+    private func t(_ zh:String,_ en:String)->String { english ? en : zh }
+    private func text(_ value:String)->String {
+        let parts=value.components(separatedBy:" / ")
+        return english ? (parts.last ?? value) : (parts.first ?? value)
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            header
+            liveStatus
+            HStack(alignment:.top,spacing:12) {
+                deckColumn
+                matchesColumn
+            }
+            settings
+            if !model.feedback.isEmpty {
+                Text(text(model.feedback)).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+            }
+            Text(t("仅复制和搜索，不会加载歌曲或控制播放。全屏浮窗与实时识别需要真机验证。","Copy and search only; never load or play. Full-screen overlay and live detection require real-device validation."))
+                .font(.caption2).foregroundStyle(.secondary)
+        }.padding(18).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+            .onAppear { model.setLanguage(english); model.refreshLibrary() }
+            .onChange(of:english) { value in model.setLanguage(value) }
+    }
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                    feature("01", "folder", t("准备本地曲库", "Prepare library"),
-                            t("扫描选定目录或只读导入 Serato 4.x 曲库。", "Scan selected folders or import the Serato 4.x library in read-only mode."))
-                    feature("02", "waveform.path", t("音频与 AI 分析", "Audio & AI analysis"),
-                            t("标签分类、可选离线 AI、音频估算和 Camelot 匹配。", "Tag classification, optional offline AI, audio analysis and Camelot matching."))
-                    feature("03", "music.note.list", t("寻找下一首", "Find the next track"),
-                            t("平稳、升速或跨风格；支持半拍、双拍和排除已播歌曲。", "Smooth, build and crossover; half/double tempo and skip played tracks."))
-                    feature("04", "macwindow", t("演出辅助窗口", "Live assistance"),
-                            t("在选曲窗口启用演出浮窗、快速复制歌名及艺人。全屏和跨空间显示需要实机确认。", "Enable the compact live popover in the mixing window and copy artist and title. Full-screen and Spaces behavior must be verified on the Mac."))
-                }
-                HStack(alignment: .top, spacing: 11) {
-                    Image(systemName: "info.circle.fill").font(.title3).foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(t("演出安全 · 实验功能", "Performance safety · experimental")).font(.headline)
-                        Text(t("Serato 历史记录监听可能有延迟，不能保证识别正在播放的 Deck。不会修改 Serato 的曲库或程序，也不控制播放。",
-                               "Serato history polling may lag and cannot identify the active deck reliably. No Serato database or app changes and no playback control."))
-                            .font(.callout).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }.padding(14).background(panel, in: RoundedRectangle(cornerRadius: 8))
-                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(line))
-            }.frame(maxWidth: 960, alignment: .leading).padding(24)
-             .frame(maxWidth: .infinity, alignment: .center)
+    private var header: some View {
+        HStack(spacing:12) {
+            VStack(alignment:.leading,spacing:5) {
+                Label(t("AI 智能接歌","AI MIXING"),systemImage:"waveform.path")
+                    .font(.title2.weight(.bold)).foregroundStyle(red)
+                Text(t("读取已验证的实时唱盘，推荐本地兼容歌曲","Observe verified live decks and rank compatible local tracks"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button { model.requestAccessibility() } label: {
+                Label(t("辅助功能","Accessibility"),systemImage:"lock.shield")
+            }.buttonStyle(.bordered)
+            Button { model.setObservationEnabled(!model.observing) } label: {
+                Label(model.observing ? t("停止识别","Stop") : t("开启实时识别","Start live"),systemImage:model.observing ? "stop.circle" : "play.circle")
+            }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running)
+            Toggle(t("演出浮窗","Show overlay"),isOn:Binding(get:{model.overlayVisible},set:{model.setOverlay($0)}))
+                .toggleStyle(.switch).tint(red).disabled(launcher.running)
         }
     }
 
-    private func feature(_ number: String, _ icon: String, _ title: String, _ detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(number).font(.system(size: 12, weight: .heavy, design: .monospaced)).foregroundStyle(red)
-                Spacer()
-                Image(systemName: icon).font(.title3.weight(.semibold)).foregroundStyle(red)
+    private var liveStatus: some View {
+        HStack(spacing:10) {
+            Circle().fill(model.activeDeck==nil ? Color.orange : Color.green).frame(width:8,height:8)
+            Text(text(model.status)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Spacer(minLength:8)
+            Toggle(t("屏幕备用识别（实验）","Visual fallback (experimental)"),isOn:Binding(get:{model.visualEnabled},set:{model.setVisualEnabled($0)}))
+                .toggleStyle(.switch).tint(red).font(.caption)
+                .help(t("仅在 AX 无法读取状态时，通过已授权的 Serato 窗口图像确认唱盘，不保存或上传截图。4.0.0 扩展双唱盘布局；不支持时停止识别。","Only with consent and only a Serato window; no screenshots are retained or sent. Experimental 4.0.0 extended two-deck layout."))
+        }
+    }
+
+    private var deckColumn: some View {
+        VStack(alignment:.leading,spacing:13) {
+            ForEach(model.decks,id:\.number) { deck in deckCard(deck) }
+            VStack(alignment:.leading,spacing:9) {
+                Label(t("本地曲库","Local library"),systemImage:"internaldrive").font(.headline)
+                HStack {
+                    Text("\(model.libraryCount) "+t("首已索引","indexed")).font(.title3.weight(.semibold))
+                    Spacer()
+                    Text("AI \(model.audioCount)").font(.caption.weight(.semibold)).foregroundStyle(red)
+                }
+                Text(t("本地 AST 音频特征需演出前分析；未分析的歌曲明确标记为规则推荐。","Prepare local AST sound features before playing. Unanalyzed tracks are marked as rule-based."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                Button { launcher.launch(english:english) } label: {
+                    Label(launcher.running ? t("曲库准备进行中","Preparing library") : t("准备曲库 / AI 分析","Prepare / analyze library"),systemImage:"folder")
+                        .frame(maxWidth:.infinity)
+                }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running)
+                Button { model.refreshLibrary() } label: {
+                    Label(t("刷新索引","Refresh index"),systemImage:"arrow.clockwise")
+                }.buttonStyle(.plain).font(.caption).disabled(launcher.running)
+                if let error=launcher.errorMessage {
+                    Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                }
             }
-            Text(title).font(.headline)
-            Text(detail).font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: 32, alignment: .topLeading)
-        }.padding(14).frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(panel, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(line))
+            .padding(14).frame(maxWidth:.infinity,alignment:.leading)
+            .background(panel,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(stroke))
+            Spacer(minLength:0)
+        }.frame(width:275)
+    }
+
+    private var matchesColumn: some View {
+        VStack(alignment:.leading,spacing:11) {
+            HStack {
+                Picker(t("接歌策略","Strategy"),selection:$model.mode) {
+                    ForEach(LiveMode.allCases) { mode in Text(mode.label(english)).tag(mode) }
+                }.pickerStyle(.segmented).labelsHidden()
+                Spacer(minLength:5)
+                Button { model.refreshLibrary() } label: { Image(systemName:"arrow.clockwise") }
+                    .buttonStyle(.bordered).help(t("重新匹配","Refresh matches")).disabled(launcher.running)
+            }
+            Text(text(model.recommendationStatus)).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+            HStack(spacing:7) {
+                Text("#").frame(width:24,alignment:.leading)
+                Text(t("歌曲 / 艺人","Track / Artist")).frame(maxWidth:.infinity,alignment:.leading)
+                Text("BPM").frame(width:47)
+                Text("Key").frame(width:42)
+                Text(t("匹配分","Fit")).frame(width:54)
+                Text(t("理由","Reason")).frame(width:145,alignment:.leading)
+                Text(t("操作","Action")).frame(width:90)
+            }.font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal,8).padding(.vertical,7)
+            Divider()
+            if model.matches.isEmpty {
+                VStack(spacing:10) {
+                    Image(systemName:"waveform.circle").font(.system(size:38)).foregroundStyle(.secondary)
+                    Text(t("等待可验证的实时唱盘","Waiting for verified live deck")).font(.headline)
+                    Text(t("不会用历史记录、手动输入或演示数据替代实时状态。","No history, manual track input or demo data substitutes for real transport state."))
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }.frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing:5) {
+                        ForEach(Array(model.matches.enumerated()),id:\.offset){ index,match in
+                            matchRow(index:index,match:match)
+                        }
+                    }
+                }
+            }
+            HStack {
+                Image(systemName:"brain.head.profile").foregroundStyle(red)
+                Text(t("AST 本地音频特征 · BPM · 调性 · 相对能量 · 风格","Local AST audio features · BPM · Key · Relative energy · Genre")).font(.caption)
+                Spacer()
+                Text(t("分数不是成功概率","Scores ≠ probabilities")).font(.caption2).foregroundStyle(.secondary)
+            }
+        }.padding(12).frame(maxWidth:.infinity,maxHeight:.infinity)
+            .background(panel,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(stroke))
+    }
+
+    private var settings: some View {
+        HStack(spacing:10) {
+            Label(t("浮窗设置","Overlay"),systemImage:"gearshape").font(.caption.weight(.semibold))
+            Text(t("透明度","Opacity")).font(.caption)
+            Slider(value:$model.opacity,in:0.3...1).frame(maxWidth:130).tint(red)
+            Text("\(Int(model.opacity*100))%").font(.caption.monospacedDigit())
+            Divider().frame(height:22)
+            Toggle(t("圆球模式","Compact circle"),isOn:$model.collapsed).toggleStyle(.switch).tint(red).font(.caption)
+            Divider().frame(height:22)
+            Toggle(t("自动全库搜索","Search all automatically"),isOn:$model.autoSearch).toggleStyle(.switch).tint(red).font(.caption)
+            Spacer(minLength:0)
+        }.padding(10).background(panel,in:RoundedRectangle(cornerRadius:8))
+    }
+
+    private func deckCard(_ deck: LiveDeck) -> some View {
+        let active=model.activeDeck?.number==deck.number
+        let transport=deck.transport
+        let color = active ? red : Color.secondary
+        let target=model.activeDeck.map { $0.number != deck.number } ?? false
+        return VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Image(systemName:transport == .playing ? "play.fill" : (transport == .stopped ? "pause.fill" : "questionmark.circle"))
+                    .foregroundStyle(transport == .playing ? Color.green : Color.secondary)
+                Text("DECK \(deck.number)").font(.headline)
+                Spacer()
+                Text(transport == .playing ? t("正在播放","Playing") : transport == .stopped ? (target ? t("待接歌","Standby") : t("暂停","Stopped")) : t("未验证","Unverified"))
+                    .font(.caption.weight(.semibold)).foregroundStyle(color)
+            }
+            Divider()
+            if !deck.title.isEmpty {
+                HStack(alignment:.top,spacing:11) {
+                    Image(systemName:"opticaldisc").font(.system(size:40)).foregroundStyle(color).frame(width:48,height:48)
+                    VStack(alignment:.leading,spacing:5) {
+                        Text(deck.title).font(.headline).lineLimit(2)
+                        Text(deck.artist).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text(deck.bpm.map { String(format:"%.1f BPM",$0) } ?? "BPM —").font(.caption.monospacedDigit())
+                    }
+                }
+            } else {
+                HStack(spacing:12) {
+                    Image(systemName:"music.note").font(.title).foregroundStyle(.secondary).frame(width:44,height:44)
+                    Text(target ? t("等待下一首接歌","Waiting for next track") : t("暂无可确认歌曲","No verified track"))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
+            }
+            if active, let other=model.decks.first(where:{ $0.number != deck.number }) {
+                Label("DECK \(deck.number) → DECK \(other.number)",systemImage:"arrow.right.circle")
+                    .font(.caption.weight(.semibold)).foregroundStyle(red)
+            }
+        }
+        .padding(14).frame(maxWidth:.infinity,alignment:.leading)
+        .background(panel,in:RoundedRectangle(cornerRadius:10))
+        .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(active ? red : stroke,lineWidth:active ? 1.5 : 1))
+    }
+
+    private func matchRow(index:Int,match:LiveMatch)->some View {
+        HStack(spacing:7) {
+            Text("\(index+1)").font(.caption.monospacedDigit()).frame(width:24,alignment:.leading)
+            VStack(alignment:.leading,spacing:3) {
+                Text(match.title).font(.callout.weight(.semibold)).lineLimit(1)
+                Text(match.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            Text(match.bpm.map{String(format:"%.1f",$0)} ?? "—").font(.caption.monospacedDigit()).frame(width:47)
+            Text(match.key.isEmpty ? "—" : match.key).font(.caption).frame(width:42)
+            VStack(spacing:1) {
+                Text("\(match.score)").font(.headline.monospacedDigit()).foregroundStyle(red)
+                Text(match.audioSimilarity == nil ? t("规则","Rules") : "AI").font(.caption2).foregroundStyle(.secondary)
+            }.frame(width:54)
+            Text(match.reason).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                .frame(width:145,alignment:.leading).help(match.reason)
+            Button { model.copyAndSearch(match,fromOverlay:false) } label: {
+                Text(model.autoSearch ? t("复制并搜索","Copy & find") : t("复制","Copy")).font(.caption.weight(.medium))
+            }.buttonStyle(.bordered).frame(width:90)
+        }.padding(8).background(index==0 ? red.opacity(0.12) : Color.white.opacity(0.03),in:RoundedRectangle(cornerRadius:7))
+            .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(index==0 ? red.opacity(0.7) : .clear))
     }
 }

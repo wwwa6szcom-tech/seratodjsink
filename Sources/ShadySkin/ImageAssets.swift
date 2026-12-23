@@ -15,12 +15,67 @@ enum ImageAssets {
                 kCGImageSourceThumbnailMaxPixelSize: 1600,
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary) else { throw ThemeError.invalidImage }
+        // Normalize all supported artwork (including indexed and 16-bit PNGs)
+        // into the 8-bit RGBA sRGB format required by the native asset validator.
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let normalized = CGContext(data: nil, width: image.width, height: image.height,
+                                         bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                         space: colorSpace,
+                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw ThemeError.invalidImage
+        }
+        normalized.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let rgba = normalized.makeImage() else { throw ThemeError.invalidImage }
         let buffer = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(buffer as CFMutableData, UTType.png.identifier as CFString, 1, nil)
         else { throw ThemeError.invalidImage }
-        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationAddImage(destination, rgba, nil)
         guard CGImageDestinationFinalize(destination) else { throw ThemeError.invalidImage }
         guard buffer.length <= Theme.maxImageBytes else { throw ThemeError.tooLarge }
+        return buffer as Data
+    }
+
+    /// Bake one continuous wallpaper; the lower portion is dimmed without
+    /// rescaling or duplicating the image. Native renderer mapping is not verified.
+    static func bakedWallpaper(_ data: Data, upper: Double, lower: Double,
+                               targetWidth: Int?, targetHeight: Int?) throws -> Data {
+        guard upper.isFinite, lower.isFinite, (0...1).contains(upper), (0...1).contains(lower),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ThemeError.invalidImage
+        }
+        let width = max(1, targetWidth ?? image.width)
+        let height = max(1, targetHeight ?? image.height)
+        let factor = min(1, 1600.0 / Double(max(width, height)))
+        let w = max(1, Int(Double(width) * factor))
+        let h = max(1, Int(Double(height) * factor))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw ThemeError.invalidImage
+        }
+        let full = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
+        context.setFillColor(NSColor.black.cgColor)
+        context.fill(full)
+        guard let drawRect = SkinPreviewLayout.aspectFill(sourceWidth: Double(image.width),
+                  sourceHeight: Double(image.height), width: Double(w), height: Double(h)) else { throw ThemeError.invalidImage }
+        let lowerHeight = CGFloat(h) * (1 - SeratoSkinDraft.performanceFraction)
+        for (clip, opacity) in [(CGRect(x: 0, y: lowerHeight, width: CGFloat(w), height: CGFloat(h)-lowerHeight), upper),
+                                (CGRect(x: 0, y: 0, width: CGFloat(w), height: lowerHeight), lower)] {
+            context.saveGState()
+            context.clip(to: clip)
+            context.setAlpha(CGFloat(opacity))
+            context.draw(image, in: drawRect)
+            context.restoreGState()
+        }
+        guard let output = context.makeImage() else { throw ThemeError.invalidImage }
+        let buffer = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(buffer as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            throw ThemeError.invalidImage
+        }
+        CGImageDestinationAddImage(destination, output, nil)
+        guard CGImageDestinationFinalize(destination), buffer.length <= Theme.maxImageBytes else { throw ThemeError.tooLarge }
         return buffer as Data
     }
 

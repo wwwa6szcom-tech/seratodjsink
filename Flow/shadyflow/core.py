@@ -161,11 +161,11 @@ def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_doub
         if mode=="跨风格": g=0.2 if gr=="同风格" else .75 if gr=="近似风格" else .5 if gr=="跨风格" else 0.
         energy=0.
         if current.energy>=0 and t.energy>=0:
-            target=min(1.,current.energy + (.10 if mode=="升速" else 0.))
+            target=max(0.,min(1.,current.energy + (.16 if mode in ("升速","升能") else -.16 if mode=="降能" else 0.)))
             energy=max(0.,1.-abs(target-t.energy))
         # Tempo gating stays hard. Audio similarity re-ranks compatible choices,
         # including songs that have never been played; history is not a scoring feature.
-        base=.43*tempo+.32*h+.20*g+.05*energy
+        base=(.40*tempo+.30*h+.15*g+.15*energy) if mode in ("升能","降能") else (.43*tempo+.32*h+.20*g+.05*energy)
         ai=None
         if ref and t.embedding_model==current.embedding_model:
             ai=audio_similarity(ref,unpack_embedding(t.audio_embedding))
@@ -177,8 +177,10 @@ def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_doub
             reason+=f" · AI 音频相似度 / audio similarity {ai:.0%}"
         else:
             reason+=" · 规则推荐 / rule-based"
+        if mode in ("升能","降能") and current.energy>=0 and t.energy>=0:
+            reason+=f" · 音量能量估计 {t.energy-current.energy:+.2f}"
         out.append(Match(t,score,delta,speed,reason,ai))
-    return sorted(out,key=lambda m:(-m.score, abs(m.delta) if m.delta is not None else 1000,m.track.label.casefold(),m.track.path))[:limit]
+    return sorted(out,key=lambda m:(-m.score, 0 if m.ai_similarity is not None else 1, abs(m.delta) if m.delta is not None else 1000,m.track.label.casefold(),m.track.path))[:limit]
 
 def discover(root):
     root=Path(root).expanduser()

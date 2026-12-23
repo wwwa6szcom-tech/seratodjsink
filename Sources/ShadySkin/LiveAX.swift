@@ -1,0 +1,248 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+/// A returned identity means its source exposed a title, artist, and transport
+/// evidence. An empty or unsupported deck is never inferred from history.
+struct LiveDeck: Equatable, Sendable {
+    enum Transport: String, Hashable, Sendable { case playing, stopped, unknown }
+    let number: Int
+    let title: String
+    let artist: String
+    let transport: Transport
+    let bpm: Double?
+    static func unknown(_ number: Int) -> Self {
+        .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil)
+    }
+}
+
+struct LiveDeckReport: Sendable {
+    let decks: [LiveDeck]
+    let status: String
+    let capability: Bool
+    static func unavailable(_ reason: String) -> Self {
+        .init(decks: [.unknown(1), .unknown(2)], status: reason, capability: false)
+    }
+    /// During a real transition both transports may be playing. Do not guess
+    /// which is audible: their fader/mixer state is not exposed.
+    var active: LiveDeck? {
+        guard capability, decks.count == 2,
+              let playing = decks.first(where: { $0.transport == .playing }),
+              !playing.title.isEmpty, !playing.artist.isEmpty,
+              decks.contains(where: { $0.number != playing.number && $0.transport == .stopped })
+        else { return nil }
+        return playing
+    }
+}
+
+enum LiveAX {
+    struct RunningSerato {
+        let app: NSRunningApplication
+        let version: String
+    }
+
+    static func runningSerato() -> RunningSerato? {
+        let possible = NSWorkspace.shared.runningApplications.compactMap { app -> RunningSerato? in
+            guard !app.isTerminated, let url = app.bundleURL,
+                  let bundle = Bundle(url: url), let identifier = bundle.bundleIdentifier,
+                  identifier.lowercased().contains("serato"),
+                  let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                  version.compare("4.0.0", options: .numeric) != .orderedAscending else { return nil }
+            let name = (app.localizedName ?? "") + " " + (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "")
+            guard normalize(name).replacingOccurrences(of: " ", with: "").contains("seratodjpro") else { return nil }
+            return RunningSerato(app: app, version: version)
+        }
+        // Never choose a process arbitrarily when multiple editions run.
+        return possible.count == 1 ? possible[0] : nil
+    }
+
+    static func normalize(_ text: String) -> String {
+        text.precomposedStringWithCompatibilityMapping.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static func value(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        return AXUIElementCopyAttributeValue(e, key as CFString, &result) == .success ? result : nil
+    }
+    static func string(_ e: AXUIElement, _ key: String) -> String? {
+        value(e, key) as? String
+    }
+    static func bool(_ e: AXUIElement, _ key: String) -> Bool? {
+        guard let v = value(e, key), CFGetTypeID(v) == CFBooleanGetTypeID() || CFGetTypeID(v) == CFNumberGetTypeID()
+        else { return nil }
+        if let n = v as? NSNumber, n.intValue == 0 || n.intValue == 1 { return n.boolValue }
+        return nil
+    }
+    static func element(_ e: AXUIElement, _ key: String) -> AXUIElement? {
+        guard let v = value(e, key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return (v as! AXUIElement)
+    }
+    static func labels(_ e: AXUIElement) -> Set<String> {
+        Set([kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, kAXHelpAttribute]
+            .compactMap { string(e, $0) }.map(normalize).filter { !$0.isEmpty })
+    }
+    static func role(_ e: AXUIElement) -> String {
+        string(e, kAXRoleAttribute) ?? ""
+    }
+
+    struct Node {
+        let element: AXUIElement
+        let labels: Set<String>
+        let role: String
+        let ancestors: [AXUIElement]
+    }
+
+    private static let skipDescendants: Set<String> = ["AXTable","AXOutline","AXList","AXMenuBar","AXMenu","AXScrollBar","AXBrowser"]
+    private static let groupRoles: Set<String> = ["AXGroup", "AXLayoutArea", "AXSplitGroup", "AXUnknown", "AXScrollArea"]
+    static func nodes(_ root: AXUIElement, max: Int = 220, seconds: Double = 0.85, skipLarge: Bool = true) -> [Node] {
+        let deadline=Date().addingTimeInterval(seconds)
+        var out: [Node] = []
+        var pending: [(AXUIElement,[AXUIElement])] = [(root, [])]
+        while !pending.isEmpty, out.count < max, Date() < deadline {
+            let (e, ancestors)=pending.removeFirst()
+            if ancestors.contains(where: { CFEqual($0, e) }) { continue }
+            let r=role(e)
+            out.append(Node(element: e, labels: labels(e), role: r, ancestors: ancestors))
+            if ancestors.count >= 8 || (skipLarge && skipDescendants.contains(r)) { continue }
+            // Limit the child list even if an accessibility provider exposes a
+            // massive library as siblings. Never traverse tracks or read files.
+            var count=0
+            guard AXUIElementGetAttributeValueCount(e,kAXChildrenAttribute as CFString,&count) == .success,count>0 else { continue }
+            guard count<=80 else { return [] }
+            var children: CFArray?
+            let err=AXUIElementCopyAttributeValues(e, kAXChildrenAttribute as CFString, 0, count, &children)
+            if err == .success, let group=children as? [AXUIElement] {
+                let parents=ancestors + [e]
+                pending.append(contentsOf: group.map { ($0,parents) })
+            }
+        }
+        return pending.isEmpty ? out : []
+    }
+
+    private static func window(_ app: AXUIElement) -> AXUIElement? {
+        element(app,kAXFocusedWindowAttribute) ?? element(app,kAXMainWindowAttribute)
+    }
+
+    static func observe() -> LiveDeckReport {
+        guard AXIsProcessTrusted() else { return .unavailable("需要开启 DJ NB 辅助功能权限 / Accessibility permission required") }
+        guard let running=runningSerato() else { return .unavailable("未检测到唯一运行中的 Serato DJ Pro 4.0.0+ / Serato not available") }
+        let application=AXUIElementCreateApplication(running.app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application,0.12)
+        guard let win=window(application) else { return .unavailable("Serato 未公开可读窗口 / No accessible Serato window") }
+        let tree=nodes(win)
+        let deck1=readDeck(tree,1)
+        let deck2=readDeck(tree,2)
+        let available=deck1.transport != .unknown && deck2.transport != .unknown
+        var reason="Serato \(running.version) · 实时 AX 唱盘"
+        if !available { reason="Serato \(running.version) 未公开可验证的双唱盘状态；不会猜测 / Deck state unavailable" }
+        else if deck1.transport == .playing && deck2.transport == .playing { reason="双唱盘均播放，无法确认主唱盘 / Both decks playing" }
+        else if deck1.transport == .stopped && deck2.transport == .stopped { reason="等待唱盘播放 / Waiting for playback" }
+        return LiveDeckReport(decks:[deck1,deck2],status:reason,capability:available)
+    }
+
+    private static func readDeck(_ tree: [Node], _ number: Int) -> LiveDeck {
+        let deckLabels: Set<String> = ["deck \(number)", "deck\(number)", "deck \(number) controls", "唱盘 \(number)", "唱盘\(number)", "转盘 \(number)", "转盘\(number)","deck-\(number)","deck_\(number)"]
+        var groups=tree.filter { groupRoles.contains($0.role) && !$0.labels.isDisjoint(with: deckLabels) }
+        // If wrapper and its directly nested group duplicate the same label,
+        // prefer neither unless there is exactly one distinct subtree.
+        let allGroups=groups
+        groups=groups.filter { n in !allGroups.contains(where: { other in !CFEqual(n.element,other.element) && n.ancestors.contains(where:{ CFEqual($0,other.element) }) }) }
+        guard groups.count == 1 else { return .unknown(number) }
+        let children=nodes(groups[0].element, max:100, seconds:0.5)
+        func field(_ labels: Set<String>) -> String? {
+            let candidates=children.filter { !$0.labels.isDisjoint(with:labels) }.compactMap { n -> String? in
+                guard let v=string(n.element,kAXValueAttribute)?.trimmingCharacters(in:.whitespacesAndNewlines), !v.isEmpty, v.count<=500 else { return nil }
+                return v
+            }
+            let unique=Set(candidates)
+            return unique.count==1 ? unique.first : nil
+        }
+        let title=field(["track title","song title","track name","title","歌曲标题","曲目名称","曲目标题","歌名","歌曲名称"]) ?? ""
+        let artist=field(["artist","track artist","song artist","艺术家","歌手","艺人"]) ?? ""
+        let bpm=field(["bpm","current bpm","tempo","当前 bpm"]).flatMap { Double($0) }.flatMap { (30...300).contains($0) ? $0 : nil }
+        var states: Set<LiveDeck.Transport> = []
+        if let state=field(["playback state","transport state","play status","播放状态","唱盘状态"]) {
+            switch normalize(state) {
+            case "playing","play","正在播放","播放中": states.insert(.playing)
+            case "paused","pause","stopped","empty","已暂停","暂停","停止","空闲","无曲目": states.insert(.stopped)
+            default: break
+            }
+        }
+        for n in children where !n.labels.isDisjoint(with:["play/pause","play pause","play-pause","播放/暂停","播放／暂停","播放暂停"]) {
+            guard ["AXCheckBox","AXButton","AXRadioButton","AXToggle"].contains(n.role),
+                  let on=bool(n.element,kAXValueAttribute) ?? bool(n.element,kAXSelectedAttribute)
+            else { continue }
+            states.insert(on ? .playing : .stopped)
+        }
+        guard states.count==1, let state=states.first else { return .unknown(number) }
+        if state == .playing && (title.isEmpty || artist.isEmpty) { return .unknown(number) }
+        return .init(number:number,title:title,artist:artist,transport:state,bpm:bpm)
+    }
+
+    private static func settable(_ e: AXUIElement, _ key: String) -> Bool {
+        var flag: DarwinBoolean=false
+        return AXUIElementIsAttributeSettable(e,key as CFString,&flag) == .success && flag.boolValue
+    }
+
+    /// Only runs after the user clicks Copy & Search. No keyboard/mouse
+    /// synthesis exists. Prove the field's role, library scope, ownership,
+    /// focus and writable value before changing it; otherwise copy-only.
+    static func search(_ title: String, allowActivate: Bool) -> String {
+        guard !title.isEmpty, title.count<=500, AXIsProcessTrusted(),
+              let running=runningSerato() else { return "已复制歌名；Serato 搜索未验证 / Copied only" }
+        let pid=running.app.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            guard allowActivate else { return "已复制歌名；Serato 不在前台 / Copied only" }
+            _=running.app.activate(options: [])
+            for _ in 0..<6 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                Thread.sleep(forTimeInterval:0.1)
+            }
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return "已复制；无法确认 Serato 前台 / Copied only" }
+        let app=AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app,0.12)
+        guard let win=window(app) else { return "已复制；无可读 Serato 窗口 / Copied only" }
+        let tree=nodes(win, max:260, seconds:0.9)
+        let explicit: Set<String> = ["library search","search library","search all tracks","曲库搜索","搜索曲库","全部搜索","搜索歌曲","library search field"]
+        let generic: Set<String> = ["search","搜索"]
+        let library: Set<String> = ["library","music library","track library","曲库","音乐库","歌曲库","曲目库","library panel"]
+        let fields=tree.filter { n in
+            guard n.role=="AXSearchField" || n.role=="AXTextField" else { return false }
+            let local = n.ancestors.contains { !labels($0).isDisjoint(with: library) }
+            let isSearch = n.role=="AXSearchField" || string(n.element,kAXSubroleAttribute)=="AXSearchField"
+            return !n.labels.isDisjoint(with:explicit) || (local && isSearch && !n.labels.isDisjoint(with:generic))
+        }
+        guard fields.count==1 else { return "已复制；搜索框不唯一或未识别 / Copied only" }
+        let f=fields[0].element
+        guard settable(f,kAXValueAttribute), settable(f,kAXFocusedAttribute) else { return "已复制；搜索框不可安全编辑 / Copied only" }
+        // Scope must be an explicitly identified All control, not a track
+        // titled 'All'. Require a semantic toggle and a library ancestor.
+        let allLabels: Set<String> = ["all","全部","all tracks","全部曲目","search all","搜索全部","all library","全部歌曲"]
+        let scopes=tree.filter { n in
+            ["AXRadioButton","AXCheckBox","AXButton","AXTab","AXToggle"].contains(n.role)
+                && !n.labels.isDisjoint(with:allLabels)
+                && n.ancestors.contains { !labels($0).isDisjoint(with:library) }
+        }
+        guard scopes.count==1 else { return "已复制；无法确认「全部」搜索范围 / Copied only" }
+        let scope=scopes[0].element
+        func selected() -> Bool {
+            (bool(scope,kAXSelectedAttribute) ?? false) || (bool(scope,kAXValueAttribute) ?? false)
+        }
+        if !selected() {
+            // A toggle action might be confused with unrelated controls. Only
+            // set the explicitly exposed selection/value and verify afterwards.
+            let key = settable(scope,kAXSelectedAttribute) ? kAXSelectedAttribute : kAXValueAttribute
+            guard settable(scope,key),
+                  AXUIElementSetAttributeValue(scope,key as CFString,kCFBooleanTrue) == .success,
+                  selected() else { return "已复制；无法验证「全部」范围切换 / Copied only" }
+        }
+        let focused=AXUIElementSetAttributeValue(f,kAXFocusedAttribute as CFString,kCFBooleanTrue)
+        guard focused == .success, let actual=element(app,kAXFocusedUIElementAttribute), CFEqual(actual,f),
+              selected(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        else { return "已复制；未验证搜索框焦点 / Copied only" }
+        guard AXUIElementSetAttributeValue(f,kAXValueAttribute as CFString,title as CFString) == .success,
+              string(f,kAXValueAttribute) == title
+        else { return "已复制；搜索结果未验证，请检查 / Search not confirmed" }
+        return "已复制并搜索全部曲库 / Copied and searched all"
+    }
+}

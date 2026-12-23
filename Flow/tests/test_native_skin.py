@@ -50,6 +50,140 @@ class NativeSkinTests(unittest.TestCase):
     def set_version(self,version):
         self.info.write_bytes(plistlib.dumps({"CFBundleIdentifier":"com.serato.seratodj","CFBundleShortVersionString":version}))
 
+    def test_capability_report_and_future_version_fail_closed(self):
+        info=self.adapter.inspect()
+        self.assertEqual(info["version"],"4.0.0")
+        self.assertTrue(info["version_verified"] and info["background_regions_baked"])
+        self.assertEqual((info["background_width"],info["background_height"]),(2,2))
+        self.assertEqual(info["backup_scope"],"none")
+        for key in ("factory_stock_backup","native_theme_color","independent_platters","region_opacity_native","backup_complete"):
+            self.assertFalse(info[key])
+        self.set_version("4.0.1")
+        info=self.adapter.inspect()
+        self.assertEqual(info["version"],"4.0.1")
+        self.assertFalse(info["version_verified"] or info["prepared"] or info["background_regions_baked"])
+        for command in (lambda:self.adapter.apply_theme({"background":self.src}),self.adapter.restore):
+            with self.assertRaises(ns.SkinError):command()
+        self.assertFalse(self.adapter.state.exists())
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+
+    def test_first_apply_snapshots_all_prepared_assets_before_write(self):
+        atomic=ns.atomic_file
+        def assert_snapshots_exist(path,*args,**kwargs):
+            if path==self.bg:
+                manifest,_=self.adapter.load()
+                self.assertEqual(set(manifest["assets"]),{"background","platter"})
+                for kind,entry in manifest["assets"].items():
+                    self.assertEqual(self.adapter.get_blob(kind,entry["original_hash"]),
+                                     self.orig if kind=="background" else self.other)
+            return atomic(path,*args,**kwargs)
+        with patch.object(ns,"atomic_file",side_effect=assert_snapshots_exist):
+            info=self.adapter.apply("background",self.src)
+        self.assertTrue(info["backup_complete"])
+        self.assertEqual(info["backup_scope"],"prepared_assets")
+        self.assertFalse(info["factory_stock_backup"])
+        self.assertEqual(self.platter.read_bytes(),self.other)
+        self.adapter.restore()
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+
+    def test_apply_theme_cli_then_restore_all_and_keep_library_unchanged(self):
+        other_source=self.base/"second.png"; other_source.write_bytes(self.new)
+        library=self.home/"Music"/"_Serato_"/"database V2"
+        library.parent.mkdir(parents=True);library.write_bytes(b"fixture library")
+        cache=self.cache_file.read_bytes()
+        app=self.info.read_bytes()
+        for args in (["apply-theme","--background",str(self.src),"--platter",str(other_source)],
+                     ["restore"]):
+            out=io.StringIO()
+            with patch.object(ns.sys,"platform","darwin"),patch.object(ns,"NativeSkin",return_value=self.adapter),redirect_stdout(out):
+                self.assertEqual(ns.main(args),0)
+            info=json.loads(out.getvalue())
+            self.assertTrue(info["ok"] and info["backup_complete"])
+            self.assertEqual(info["backup_scope"],"prepared_assets")
+            if args[0]=="apply-theme":
+                self.assertEqual(self.bg.read_bytes(),self.new)
+                self.assertEqual(self.platter.read_bytes(),self.new)
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+        self.assertEqual(self.platter.read_bytes(),self.other)
+        self.assertEqual(library.read_bytes(),b"fixture library")
+        self.assertEqual(cache,self.cache_file.read_bytes())
+        self.assertEqual(app,self.info.read_bytes())
+
+    def test_batch_preflight_invalid_second_asset_leaves_no_state(self):
+        invalid=self.base/"broken.png";invalid.write_bytes(b"invalid")
+        with self.assertRaises(ns.SkinError):
+            self.adapter.apply_theme({"background":self.src,"platter":invalid})
+        self.assertFalse(self.adapter.state.exists())
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+        self.assertEqual(self.platter.read_bytes(),self.other)
+
+    def test_failed_second_write_rolls_back_full_batch(self):
+        atomic=ns.atomic_file
+        def fail_second(path,*args,**kwargs):
+            if path==self.platter:
+                raise ns.SkinError("simulated second asset write failure")
+            return atomic(path,*args,**kwargs)
+        with patch.object(ns,"atomic_file",side_effect=fail_second):
+            with self.assertRaises(ns.SkinError):
+                self.adapter.apply_theme({"background":self.src,"platter":self.src})
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+        self.assertEqual(self.platter.read_bytes(),self.other)
+        m,_=self.adapter.load()
+        self.assertIsNone(m["pending"])
+        self.assertEqual(set(m["assets"]),{"background","platter"})
+
+    def test_crash_after_first_write_recovers_batch_before_next_write(self):
+        atomic=ns.atomic_file
+        def interrupt_second(path,*args,**kwargs):
+            if path==self.platter:
+                raise KeyboardInterrupt
+            return atomic(path,*args,**kwargs)
+        with patch.object(ns,"atomic_file",side_effect=interrupt_second):
+            with self.assertRaises(KeyboardInterrupt):
+                self.adapter.apply_theme({"background":self.src,"platter":self.src})
+        self.assertEqual(self.bg.read_bytes(),self.new)
+        self.assertEqual(self.platter.read_bytes(),self.other)
+        info=self.adapter.inspect()
+        self.assertTrue(info["pending"] and info["backup_complete"])
+        self.adapter.restore()
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+        self.assertEqual(self.platter.read_bytes(),self.other)
+        self.assertFalse(self.adapter.inspect()["pending"])
+
+    def test_crash_foreign_modification_stops_batch_recovery_without_writes(self):
+        atomic=ns.atomic_file
+        def interrupt_second(path,*args,**kwargs):
+            if path==self.platter:
+                raise KeyboardInterrupt
+            return atomic(path,*args,**kwargs)
+        with patch.object(ns,"atomic_file",side_effect=interrupt_second):
+            with self.assertRaises(KeyboardInterrupt):
+                self.adapter.apply_theme({"background":self.src,"platter":self.src})
+        self.platter.write_bytes(self.orig)
+        before=self.adapter.manifest.read_bytes()
+        self.assertFalse(self.adapter.inspect()["prepared"])
+        with self.assertRaises(ns.SkinError):
+            self.adapter.restore()
+        self.assertEqual(self.adapter.manifest.read_bytes(),before)
+        self.assertEqual(self.bg.read_bytes(),self.new)
+        self.assertEqual(self.platter.read_bytes(),self.orig)
+
+    def test_restore_batch_rolls_back_if_second_restore_fails(self):
+        self.adapter.apply_theme({"background":self.src,"platter":self.src})
+        atomic=ns.atomic_file
+        def fail_second(path,*args,**kwargs):
+            if path==self.platter:
+                raise ns.SkinError("simulated second restore failure")
+            return atomic(path,*args,**kwargs)
+        with patch.object(ns,"atomic_file",side_effect=fail_second):
+            with self.assertRaises(ns.SkinError):self.adapter.restore()
+        self.assertEqual(self.bg.read_bytes(),self.new)
+        self.assertEqual(self.platter.read_bytes(),self.new)
+        self.assertFalse(self.adapter.inspect()["pending"])
+        self.adapter.restore()
+        self.assertEqual(self.bg.read_bytes(),self.orig)
+        self.assertEqual(self.platter.read_bytes(),self.other)
+
     def test_detect_uri_encodings_and_read_only_inspect(self):
         prepared=ns.detect(self.home,self.app)
         self.assertEqual(prepared.background,self.bg)
