@@ -169,7 +169,7 @@ enum LiveWorker {
               LiveAX.hasOwnedMainWindow(current) else { return nil }
         guard payload.ok,let sid=payload.sessionID else {
             let invalid=["session_closed","session_stale","session_ambiguous","no_current_session","session_unverified","decks_ambiguous","deck_unverified","load_unverified"].contains(payload.state)
-            if invalid { return .init(decks:[.unknown(1),.unknown(2)],status:"当前曲库会话未确认 / Current session unverified",capability:false,session:token,databaseInvalidated:true) }
+            if invalid { return .init(decks:[.unknown(1),.unknown(2)],status:"当前曲库会话未确认（\(payload.state)） / Current session unverified",capability:false,session:token,databaseInvalidated:true) }
             return nil
         }
         guard payload.decks.count==2,Set(payload.decks.map(\.number))==Set([1,2]) else { return nil }
@@ -793,12 +793,12 @@ final class LiveSessionModel: ObservableObject {
                   let other=evidence.decks.first(where:{$0.number==row.number && $0.identityVerified && !$0.isStale}),
                   other.identity==row.identity,other.loadEventID==row.loadEventID,
                   other.portableID==row.portableID,
-                  other.transport != .unknown || other.output != .unknown
+                  other.transport != .unknown || other.output != .unknown || other.channelSignal != .unknown
             else { return row }
             // Conflicting positive transport cues are not combined. The
             // loaded identity and its exact local portable ID remain intact.
             let transport:LiveDeck.Transport=row.transport != .unknown && other.transport != .unknown && row.transport != other.transport ? .unknown : other.transport
-            return row.withTransport(transport,bpm:other.bpm,output:other.output)
+            return row.withTransport(transport,bpm:other.bpm,output:other.output,channelSignal:other.channelSignal)
         }
         let allKnown=combined.allSatisfy{$0.transport != .unknown}
         // Expose the actual capture/control verification step rather than
@@ -855,6 +855,7 @@ final class LiveSessionModel: ObservableObject {
     private func referenceText(_ reason:LiveReferenceTracker.Reason)->String {
         switch reason {
         case .playing:return "播放状态已确认（主输出未验证） / Transport verified; output unverified"
+        case .channelSignal:return "唱盘信号已确认（外接主输出未验证） / Deck signal verified; external output unverified"
         case .audible:return s11Monitoring && s11Snapshot.routingConfirmed ?
             "S11 推子与播放证据（主输出推断） / S11 fader + play evidence" :
             "软件混音通路已确认 / Mixer route verified"
@@ -911,7 +912,7 @@ final class LiveSessionModel: ObservableObject {
             case .unknown:transport = .unknown
             }
             return .init(number:value.number,identity:value.identity,
-                         emptyVerified:value.isEmptyVerified && !value.isStale,transport:transport,output:value.output)
+                         emptyVerified:value.isEmptyVerified && !value.isStale,transport:transport,output:value.output,channelSignal:value.channelSignal)
         }
         let picked=tracker.choose(observations,manual:manualDeck,currentSessionVerified:report.databaseVerified,
                                   recordedLastLoaded:report.lastLoadedNumber)
@@ -944,7 +945,7 @@ final class LiveSessionModel: ObservableObject {
             return
         }
         let wasStale=referenceStale
-        if picked.reason == .playing || picked.reason == .audible {
+        if picked.reason == .playing || picked.reason == .audible || picked.reason == .channelSignal {
             if let prior=lastConfirmedAutomaticDeck,prior.displayIdentity != a.displayIdentity {
                 // Even if the old reference temporarily vanished while the
                 // other was being verified, retain the last confirmed deck.
@@ -1100,6 +1101,7 @@ final class LiveSessionModel: ObservableObject {
         if !autoSearch { feedback="已复制完整歌名和艺人 / Copied full title and artist"; return }
         feedback="已复制完整歌名和艺人，验证 Serato 搜索框 / Copied title and artist; checking search field"
         searchInFlight=true
+        NotificationCenter.default.post(name:.visualSkinSearchWillBegin,object:nil)
         if let p=panel,p.isVisible {
             searchHiddenPanel=p
             p.orderOut(nil)
@@ -1107,7 +1109,7 @@ final class LiveSessionModel: ObservableObject {
         let useVisual=searchVisualEnabled
         ax.async { [weak self] in
             let running=LiveAX.runningSerato()
-            let message=LiveAX.search(query,allowActivate:!fromOverlay)
+            let message=LiveAX.search(query,allowActivate:true)
             if message==LiveAX.needsVisualSearch,let running=running {
                 if #available(macOS 14.0,*),useVisual {
                     let pid=running.app.processIdentifier,session=running.session
@@ -1133,6 +1135,7 @@ final class LiveSessionModel: ObservableObject {
             current.orderFrontRegardless()
         }
         searchHiddenPanel=nil
+        NotificationCenter.default.post(name:.visualSkinSearchDidEnd,object:nil)
     }
 
     func setOverlay(_ enabled: Bool) {

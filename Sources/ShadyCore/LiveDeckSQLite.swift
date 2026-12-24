@@ -88,30 +88,32 @@ public enum LiveDeckSQLite {
             let current=try query(db,"SELECT id FROM history_session WHERE end_time=-1 AND start_time>=? LIMIT 2",bind:{ sqlite3_bind_double($0,1,launchTime-2) }){ integer($0,0) }
             guard current.count==1,current[0]==sid else { return .unavailable("session_ambiguous") }
             let playedExpression=hasPlayedMarker ? "played" : "NULL"
-            let rows=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key,\(playedExpression) FROM history_entry WHERE session_id=? AND end_time=-1 LIMIT 3",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Row? in
-                let d:String
-                switch sqlite3_column_type(stmt,1) {
-                case SQLITE_INTEGER:d=String(sqlite3_column_int64(stmt,1))
-                case SQLITE_TEXT:d=text(stmt,1,limit:1,trim:false)
-                default:return nil
-                }
-                guard d=="1" || d=="2",let n=Int(d) else { return nil }
-                let tempo=number(stmt,6)
-                return .init(number:n,loaded:true,eventID:integer(stmt,0),loadedAt:number(stmt,2),
-                             title:text(stmt,3,limit:500),artist:text(stmt,4,limit:500),
-                             portableID:text(stmt,5,limit:4096,trim:false),
-                             bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil },key:text(stmt,7,limit:64),
-                             markedPlayed:integer(stmt,8).flatMap { $0==0 ? false : $0==1 ? true : nil })
-            }
-            guard rows.count<=2 else { return .unavailable("decks_ambiguous") }
+            // Serato 4.0.0 may leave older load records open after another
+            // track is loaded into the same deck. Read the newest event for
+            // each deck, including a closed newest event, so an old orphan
+            // cannot either invalidate both decks or resurrect an ejected track.
+            let unsupported=try query(db,"SELECT 1 FROM history_entry WHERE session_id=? AND end_time=-1 AND (deck IS NULL OR CAST(deck AS TEXT) NOT IN ('1','2')) LIMIT 1",bind:{ sqlite3_bind_int64($0,1,sid) }){ integer($0,0) }
+            guard unsupported.isEmpty else { return .unavailable("deck_unverified") }
             var opened:[Int:Row]=[:]
-            var ids=Set<Int64>()
-            for row in rows {
-                guard let row else { return .unavailable("deck_unverified") }
-                guard opened[row.number]==nil else { return .unavailable("decks_ambiguous") }
-                guard let id=row.eventID,ids.insert(id).inserted,let at=row.loadedAt,
-                      at>=start-2,at<=now+2 else { return .unavailable("load_unverified") }
-                opened[row.number]=row
+            for n in [1,2] {
+                struct Event {
+                    let row:Row
+                    let end:Double?
+                }
+                let events=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key,\(playedExpression),end_time FROM history_entry WHERE session_id=? AND CAST(deck AS TEXT)='\(n)' ORDER BY id DESC LIMIT 1",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Event in
+                    let tempo=number(stmt,6)
+                    let row=Row(number:n,loaded:true,eventID:integer(stmt,0),loadedAt:number(stmt,2),
+                                title:text(stmt,3,limit:500),artist:text(stmt,4,limit:500),
+                                portableID:text(stmt,5,limit:4096,trim:false),
+                                bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil },key:text(stmt,7,limit:64),
+                                markedPlayed:integer(stmt,8).flatMap { $0==0 ? false : $0==1 ? true : nil })
+                    return Event(row:row,end:number(stmt,9))
+                }
+                guard let event=events.first else { continue }
+                guard event.row.eventID != nil,let at=event.row.loadedAt,let end=event.end,
+                      at>=start-2,at<=now+2,end == -1 || (end>=at-2 && end<=now+2)
+                else { return .unavailable("load_unverified") }
+                if end == -1 { opened[n]=event.row }
             }
             let latest=opened.values.max { a,b in
                 if a.loadedAt != b.loadedAt { return (a.loadedAt ?? 0)<(b.loadedAt ?? 0) }

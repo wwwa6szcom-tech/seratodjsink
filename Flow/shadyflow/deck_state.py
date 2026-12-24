@@ -1,8 +1,8 @@
 """Read-only Serato DJ Pro 4.0.0 current-session loaded deck snapshot.
 
 Observed on an actual authorized Mac: an open history_session has end_time=-1;
-loading/replacing/ejecting a track immediately creates/closes its history_entry
-open row per deck even before playback. Only open rows in a current verified
+loading/replacing/ejecting a track creates history_entry rows even before playback.
+Older rows may remain open after replacement; the newest event per deck in a current verified
 application launch's newest open session describe loaded state. The table name
 is historical; its *current open state* is distinct from prior play history.
 Never use the played flag, a closed row, or any past session as active playback.
@@ -108,28 +108,35 @@ def snapshot(path, launch_time, *, now=None):
         ).fetchall()
         if len(current) != 1 or _integer(current[0]["id"]) != sid:
             return unavailable("session_ambiguous")
-        # One open row maximum for each of two decks in the verified current
-        # session. An unexpected deck identifier/duplicate is not guessed.
-        rows = con.execute(
-            "SELECT id,deck,start_time,name,artist,portable_id,bpm,key "
-            "FROM history_entry WHERE session_id=? AND end_time=-1 LIMIT 3",
+        # The latest event per deck wins even if its predecessor was left
+        # open. A closed latest event means empty, not an invitation to
+        # resurrect an older orphan. This matches the Swift live reader.
+        unsupported = con.execute(
+            "SELECT 1 FROM history_entry WHERE session_id=? AND end_time=-1 "
+            "AND (deck IS NULL OR CAST(deck AS TEXT) NOT IN ('1','2')) LIMIT 1",
             (sid,),
-        ).fetchall()
-        if len(rows) > 2:
-            return unavailable("decks_ambiguous")
+        ).fetchone()
+        if unsupported is not None:
+            return unavailable("deck_unverified")
         opened = {}
         order = []
-        for row in rows:
-            deck_raw = row["deck"]
-            if isinstance(deck_raw, bool) or str(deck_raw) not in ("1", "2"):
-                return unavailable("deck_unverified")
-            deck = int(deck_raw)
-            if deck in opened:
-                return unavailable("decks_ambiguous")
+        for deck in (1, 2):
+            row = con.execute(
+                "SELECT id,deck,start_time,end_time,name,artist,portable_id,bpm,key "
+                "FROM history_entry WHERE session_id=? AND CAST(deck AS TEXT)=? "
+                "ORDER BY id DESC LIMIT 1", (sid, str(deck)),
+            ).fetchone()
+            if row is None:
+                continue
             rid = _integer(row["id"])
             loaded = _number(row["start_time"])
-            if rid is None or any(previous[1] == rid for previous in order) or loaded is None or loaded < start - _CLOCK_TOLERANCE or loaded > now + _CLOCK_TOLERANCE:
+            end_time = _number(row["end_time"])
+            if (rid is None or loaded is None or end_time is None
+                    or loaded < start - _CLOCK_TOLERANCE or loaded > now + _CLOCK_TOLERANCE
+                    or (end_time != -1 and not loaded - _CLOCK_TOLERANCE <= end_time <= now + _CLOCK_TOLERANCE)):
                 return unavailable("load_unverified")
+            if end_time != -1:
+                continue
             title = _text(row["name"])
             artist = _text(row["artist"])
             raw_portable = row["portable_id"]

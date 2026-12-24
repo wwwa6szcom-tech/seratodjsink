@@ -29,6 +29,18 @@ class LiveRankingTests(TestCase):
         self.assertTrue(all(m.ai_similarity is None for m in result if m.track.title=="Rules only"))
         self.assertTrue(all("未比对音频" in m.reason for m in result if m.track.title=="Rules only"))
 
+    def test_directional_history_breaks_unknown_style_tie_but_not_known_clash(self):
+        ref=song("Reference","DJ",genre=UNKNOWN,bpm=80,embedding=None,energy=None)
+        first=song("AAA alphabetical","A",genre=UNKNOWN,bpm=80,embedding=None,energy=None)
+        familiar=song("ZZZ proven transition","Z",genre=UNKNOWN,bpm=80,embedding=None,energy=None)
+        result=recommendations(ref,[first,familiar],transition_counts={familiar.path:21})
+        self.assertEqual(result[0].track.title,familiar.title)
+        self.assertIn("实际相邻接歌 21 次",result[0].reason)
+        self.assertIn("风格待确认",result[0].reason)
+        hiphop=song("Reference","DJ",genre="Hip-Hop",bpm=80,embedding=None)
+        clash=song("Rock","B",genre="Rock",bpm=80,embedding=None)
+        self.assertFalse(recommendations(hiphop,[clash],transition_counts={clash.path:50}))
+
     def test_wrong_key_high_embedding_cannot_beat_compatible(self):
         ref=song("Ref", "Song A")
         bad=song("Same tempo clash",key="2A",embedding=(1,0,0))

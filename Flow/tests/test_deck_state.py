@@ -87,10 +87,17 @@ class DeckStateTests(unittest.TestCase):
         self.assertTrue(self.read()["ok"])
         self.assertFalse(self.read()["decks"][0]["loaded"])
 
-    def test_ambiguous_session_or_duplicate_deck(self):
+    def test_orphaned_load_and_ambiguous_session(self):
         self.load(10,1,self.launch+15,"First")
-        self.load(11,1,self.launch+20,"Duplicate")
-        self.assertEqual(self.read()["state"],"decks_ambiguous")
+        self.load(11,2,self.launch+17,"Other deck")
+        self.load(12,1,self.launch+20,"Replacement")
+        result=self.read()
+        self.assertTrue(result["ok"])
+        self.assertEqual([d["event_id"] for d in result["decks"]],[12,11])
+        self.assertEqual(result["last_loaded"],1)
+        self.con.execute("UPDATE history_entry SET end_time=? WHERE id=12",(self.launch+25,))
+        self.con.commit()
+        self.assertEqual([d["loaded"] for d in self.read()["decks"]],[False,True])
         self.session(3,self.launch+30,-1)
         self.assertEqual(self.read()["state"],"session_ambiguous")
 

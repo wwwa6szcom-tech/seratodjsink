@@ -293,7 +293,8 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     def verified_candidate(t):
         st=verified(t)
         return bool(st and (not t.mtime or (t.mtime==st.st_mtime_ns and t.size==st.st_size)))
-    ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history,expanded=True)
+    ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history,expanded=True,
+                     transition_counts={p:meta["count"] for p,meta in habits.items()} if use_history else None)
     matches=verified_live_matches(ranked,verified_candidate,limit=MAX_RECOMMENDATIONS,expanded=True)
     by_match={m.track.path:m for m,identity in ranked}
     def brief(t):

@@ -18,6 +18,8 @@ public struct LiveVisualSample: Equatable, Sendable {
 }
 
 public enum LiveVisualTransport: Equatable, Sendable { case playing, stopped, unknown }
+/// Observed per-deck meter signal, not a claim about the external master output.
+public enum LiveChannelSignal: Equatable, Sendable { case present, quiet, unknown }
 /// Software mixer output evidence only. Positive output requires a verified
 /// signal and verified open output route, not a playing button or a meter
 /// whose pre/post-fader semantics are unknown. External hardware remains unknown.
@@ -230,6 +232,42 @@ public struct LiveVisualRGB: Equatable, Sendable {
 }
 
 extension LivePlaybackEvidence {
+    /// Two real parallel segmented meter columns, with a narrow dark gap
+    /// and regular horizontal breaks. A cue pad or a waveform alone does not
+    /// satisfy this shape. Signal requires multiple colored meter segments.
+    public static func channelMeter(_ pixels:[LiveVisualRGB],width:Int,height:Int)->LiveChannelSignal {
+        guard width>=20,height>=45,pixels.count==width*height else { return .unknown }
+        func level(_ p:LiveVisualRGB)->Int { (p.r+p.g+p.b)/3 }
+        func band(_ y:Int,_ range:Range<Int>)->Int {
+            let values=range.map{level(pixels[y*width+$0])}.sorted()
+            return values[values.count/2]
+        }
+        let left=width/7..<(width*3/7),mid=width*3/7..<(width*4/7),right=width*4/7..<(width*6/7)
+        guard !left.isEmpty,!mid.isEmpty,!right.isEmpty else { return .unknown }
+        var runs=0,breaks=0,signalRows=0,shapeRows=0,wasBar=false
+        for y in 0..<height {
+            let l=band(y,left),m=band(y,mid),r=band(y,right)
+            let isBar=min(l,r)>=m+3 && abs(l-r)<=max(40,max(l,r)/2)
+            if isBar {
+                shapeRows+=1
+                if !wasBar { runs+=1 }
+                func brightSignal(_ range:Range<Int>)->Bool {
+                    let count=range.filter { x in
+                        let p=pixels[y*width+x]
+                        return p.high>=93 && p.high-p.low>=45
+                    }.count
+                    return count*2>=range.count
+                }
+                if brightSignal(left) || brightSignal(right) { signalRows+=1 }
+            } else if wasBar { breaks+=1 }
+            wasBar=isBar
+        }
+        guard runs>=6,breaks>=5,shapeRows>=height/5,shapeRows<=height*9/10 else { return .unknown }
+        if signalRows>=3 { return .present }
+        if signalRows==0 { return .quiet }
+        return .unknown
+    }
+
     public static func buttonColor(interior: [LiveVisualRGB], accent: [LiveVisualRGB]) -> LiveVisualSample.Button {
         guard interior.count >= 20, accent.count >= 20 else { return .unknown }
         if Double(interior.filter(\.dark).count)/Double(interior.count) > 0.80 { return .inactive }
@@ -420,7 +458,7 @@ extension LivePlaybackEvidence {
 /// Missing observations are never treated as ejections or load events.
 public struct LiveReferenceTracker: Sendable {
     public enum Reason: String, Equatable, Sendable {
-        case playing, audible, lastLoaded, soleLoaded, verifiedLoaded, manual
+        case playing, audible, channelSignal, lastLoaded, soleLoaded, verifiedLoaded, manual
     }
     public struct Observation: Equatable, Sendable {
         public let number:Int
@@ -428,8 +466,11 @@ public struct LiveReferenceTracker: Sendable {
         public let emptyVerified:Bool
         public let transport:LiveVisualTransport
         public let output:LiveVisualOutput
-        public init(number:Int,identity:String?,emptyVerified:Bool,transport:LiveVisualTransport,output:LiveVisualOutput = .unknown) {
+        public let channelSignal:LiveChannelSignal
+        public init(number:Int,identity:String?,emptyVerified:Bool,transport:LiveVisualTransport,output:LiveVisualOutput = .unknown,
+                    channelSignal:LiveChannelSignal = .unknown) {
             self.number=number;self.identity=identity;self.emptyVerified=emptyVerified;self.transport=transport;self.output=output
+            self.channelSignal=channelSignal
         }
     }
     public struct Choice: Equatable, Sendable {
@@ -454,6 +495,21 @@ public struct LiveReferenceTracker: Sendable {
         if let manual {
             guard let o=loaded.first(where:{$0.number==manual}),let id=o.identity else { return nil }
             return .init(number:o.number,identity:id,reason:.manual)
+        }
+        // A verified single active channel and opposite quiet channel are
+        // direct, current evidence without requiring the transport to stop.
+        // Do not override an independently measured S11 closed output route.
+        if let signal=loaded.first(where:{$0.channelSignal == .present && $0.output != .silent}),
+           let opposite=valid.first(where:{$0.number != signal.number}),
+           opposite.channelSignal == .quiet || opposite.emptyVerified || opposite.output == .silent,
+           let id=signal.identity {
+            let reason:Reason=signal.output == .audible ? .audible : .channelSignal
+            let pick=Choice(number:signal.number,identity:id,reason:reason)
+            selected=pick;return pick
+        }
+        if let previous=selected,let same=loaded.first(where:{$0.number==previous.number && $0.channelSignal == .present && $0.output != .silent}),let id=same.identity {
+            let pick=Choice(number:same.number,identity:id,reason:same.output == .audible ? .audible : .channelSignal)
+            selected=pick;return pick
         }
         let players=loaded.filter {
             $0.output != .silent && ($0.output == .audible || $0.transport == .playing)

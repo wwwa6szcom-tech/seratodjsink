@@ -297,6 +297,8 @@ struct NativeSkinPanel: View {
     let english: Bool
     @Binding var draft: SeratoSkinDraft
     @ObservedObject var controller: NativeSkinController
+    @ObservedObject var visual:VisualSkinOverlayController
+    @State private var visualThemeEnabled=true
     @State private var pending: NativeSkinAction?
     @State private var confirmation = false
     @State private var detailsExpanded = false
@@ -366,7 +368,10 @@ struct NativeSkinPanel: View {
         .alert(t("确认原生图片操作？", "Confirm native image operation?"), isPresented: $confirmation) {
             Button(t("取消", "Cancel"), role: .cancel) { pending = nil }
             Button(t("确认", "Confirm")) {
-                if let action = pending { controller.execute(action) }
+                if let action = pending {
+                    if action.changesDisplay && visual.enabled { visual.stop() }
+                    controller.execute(action)
+                }
                 pending = nil
             }
         } message: {
@@ -389,9 +394,49 @@ struct NativeSkinPanel: View {
                                isOn: $exampleTracks).toggleStyle(.checkbox).font(.caption)
                     }
                 }
+                visualOverlayPanel
                 compatibilityPanel
             }.padding(16)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var visualOverlayPanel: some View {
+        VStack(alignment:.leading,spacing:9) {
+            HStack(spacing:8) {
+                Label(t("视觉换肤 · 测试版","Visual skin · beta"),systemImage:"square.on.square")
+                    .font(.headline)
+                Spacer()
+                Text(visual.enabled ? t("已开启","Enabled") : t("未开启","Off"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(visual.enabled ? Color.green:Color.secondary)
+            }
+            Text(t("独立叠加、鼠标穿透，不改动 Serato 文件。","Independent click-through overlay; no Serato files changed."))
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(t("视觉主题调色（保护 Cue / 波形标记）","Visual accent (protect cues and waveform)"),
+                   isOn:$visualThemeEnabled).toggleStyle(.checkbox).font(.caption)
+            HStack(spacing:8) {
+                Button {
+                    customized=true
+                    visual.apply(draft,theme:visualThemeEnabled)
+                } label:{
+                    Label(visual.enabled ? t("更新视觉换肤","Update visual skin") : t("应用视觉换肤","Apply visual skin"),
+                          systemImage:"paintbrush")
+                }.buttonStyle(.borderedProminent).tint(red)
+                    .disabled(!draft.hasArtwork && !(visualThemeEnabled && draft.changedAccent))
+                Button {
+                    visual.stop()
+                } label:{
+                    Label(t("关闭并还原","Turn off / restore"),systemImage:"arrow.counterclockwise")
+                }.buttonStyle(.bordered).disabled(!visual.enabled)
+                if !visual.enabled {
+                    Button(t("屏幕授权","Screen permission")) { visual.requestPermission() }
+                        .buttonStyle(.bordered)
+                }
+            }
+            Text(english ? (visual.status.components(separatedBy:" / ").last ?? visual.status) : (visual.status.components(separatedBy:" / ").first ?? visual.status))
+                .font(.caption)
+                .foregroundStyle(visual.enabled ? Color.secondary:Color.orange)
+        }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:8))
     }
 
     private var customization: some View {
@@ -435,7 +480,7 @@ struct NativeSkinPanel: View {
                 Text(t("左右均用右图", "Use right for both")).tag(SharedPlatter.right)
             }.labelsHidden()
             .disabled(!canPlatter)
-            Text(t("左右独立图案：暂不可用，仅预览。", "Separate artwork: unavailable, preview only."))
+            Text(t("视觉模式可尝试左右独立外圈；原生模式仅共用。", "Visual beta supports separate outer rings; native uses shared art."))
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
             Button(t("重置视觉草稿", "Reset visual draft")) {
@@ -486,7 +531,7 @@ struct NativeSkinPanel: View {
                 RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 29, height: 11)
                 Text(t("按钮、标题、选中条", "Button/title/row")).font(.caption2).lineLimit(1)
             }
-            Text(t("仅预览：原生主题色暂不可用。", "Preview only: native accent unavailable."))
+            Text(t("视觉模式可尝试调色；原生主题色暂不可用。", "Visual beta accent available; native accent unavailable."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }

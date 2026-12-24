@@ -5,6 +5,34 @@ final class LivePlaybackEvidenceTests: XCTestCase {
     func samples(_ times:[Double], button:LiveVisualSample.Button = .active, identity:String="Track|Artist")->[LiveVisualSample] {
         times.enumerated().map { i,t in LiveVisualSample(identity:identity,empty:false,seconds:t,wallTime:Double(i)*1.5,button:button) }
     }
+    func testSegmentedStereoMeterCarriesIndependentSignal() {
+        let w=32,h=112
+        let dark=LiveVisualRGB(14,14,14),dim=LiveVisualRGB(31,31,31),green=LiveVisualRGB(83,189,16)
+        func sample(active:Bool,segmented:Bool=true)->[LiveVisualRGB] {
+            (0..<w*h).map { i in
+                let x=i%w,y=i/w
+                guard (4..<13).contains(x) || (18..<28).contains(x) else { return dark }
+                if segmented && y%7>=3 { return dark }
+                return active && y>40 ? green : dim
+            }
+        }
+        XCTAssertEqual(LivePlaybackEvidence.channelMeter(sample(active:true),width:w,height:h),.present)
+        XCTAssertEqual(LivePlaybackEvidence.channelMeter(sample(active:false),width:w,height:h),.quiet)
+        XCTAssertEqual(LivePlaybackEvidence.channelMeter(sample(active:true,segmented:false),width:w,height:h),.unknown)
+    }
+
+    func testSignalHandoffWithoutStoppingTransport() {
+        var tracker=LiveReferenceTracker()
+        func obs(_ n:Int,_ signal:LiveChannelSignal,_ output:LiveVisualOutput = .unknown)->LiveReferenceTracker.Observation {
+            .init(number:n,identity:"deck\(n)",emptyVerified:false,transport:.unknown,output:output,channelSignal:signal)
+        }
+        XCTAssertEqual(tracker.choose([obs(1,.present),obs(2,.quiet)])?.number,1)
+        XCTAssertEqual(tracker.choose([obs(1,.present),obs(2,.present)])?.number,1)
+        XCTAssertEqual(tracker.choose([obs(1,.quiet),obs(2,.present)])?.reason,.channelSignal)
+        XCTAssertEqual(tracker.choose([obs(1,.quiet),obs(2,.present)])?.number,2)
+        XCTAssertNil(tracker.choose([obs(1,.quiet),obs(2,.present,.silent)]))
+    }
+
     func testRequiresMovementAndActiveControlInThreeFrames() {
         XCTAssertEqual(LivePlaybackEvidence.transport(samples([20,22,23.5])),.playing)
         XCTAssertEqual(LivePlaybackEvidence.transport(samples([-40,-38.5,-37])),.playing)

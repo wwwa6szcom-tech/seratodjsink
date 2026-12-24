@@ -7,6 +7,35 @@ final class SearchVisualEvidenceTests: XCTestCase {
             .init($0.0,CGRect(x:$0.1-17,y:y,width:34,height:20))
         }
     }
+    func testKeyboardFocusedSearchUsesShapeNotLanguage() throws {
+        // Synthetic rectangle at the observed relative size and location,
+        // no real screenshot, translated labels or private song text.
+        let w=1065,h=1130
+        let origin=CGPoint(x:1815,y:377)
+        let window=CGSize(width:2880,height:1714)
+        func fixture(filled:Bool,duplicate:Bool=false)->[UInt8] {
+            var rgba=[UInt8](repeating:12,count:w*h*4)
+            func set(_ x:Int,_ y:Int,_ color:[UInt8]) {
+                let offset=(y*w+x)*4
+                for c in 0..<3 { rgba[offset+c]=color[c] }
+                rgba[offset+3]=255
+            }
+            for top in (duplicate ? [622,800] : [622]) {
+                let l=550,r=1050,bottom=top+64
+                for y in top...bottom { for x in l...r {
+                    if x==l || x==r || y==top || y==bottom { set(x,y,[232,232,232]) }
+                    else if filled,(l+10...l+57).contains(x),(top+10...bottom-10).contains(y) { set(x,y,[8,111,184]) }
+                }}
+            }
+            return rgba
+        }
+        let result=try XCTUnwrap(SearchVisualEvidence.focusedField(width:w,height:h,rgba:fixture(filled:true),origin:origin,windowSize:window))
+        XCTAssertTrue(result.input.contains(CGPoint(x:2530,y:1031)))
+        XCTAssertFalse(result.input.contains(CGPoint(x:2399,y:1031)))
+        XCTAssertNil(SearchVisualEvidence.focusedField(width:w,height:h,rgba:fixture(filled:false),origin:origin,windowSize:window))
+        XCTAssertNil(SearchVisualEvidence.focusedField(width:w,height:h,rgba:fixture(filled:true,duplicate:true),origin:origin,windowSize:window))
+    }
+
     func testChineseAndEnglishToolbar() {
         for labels in [["文件","准备","历史","全部"],["Files","Prepare","History","All"]] {
             let field=SearchVisualEvidence.locate(toolbar(labels),width:2880,height:1714)

@@ -26,10 +26,12 @@ struct StudioView: View {
     @ObservedObject var model: StudioModel
     @StateObject private var flowLauncher = FlowLauncher()
     @StateObject private var nativeSkin = NativeSkinController()
+    @StateObject private var visualSkin = VisualSkinOverlayController()
     @AppStorage("englishLanguage") private var english = false
     @AppStorage("DJNB.interface.dark") private var darkInterface = false
     @State private var draft = SeratoSkinDraft()
     @State private var page: StudioPage = .home
+    @State private var previousFlowPage: StudioPage = .home
     @State private var installedVersion: String?
     private var panel: Color { darkInterface ? Color(themeHex: "#121316") : .white }
     private var canvas: Color { darkInterface ? Color(themeHex: "#090A0C") : Color(themeHex: "#F5F5F7") }
@@ -40,15 +42,15 @@ struct StudioView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            header.layoutPriority(10)
             Divider()
             switch page {
             case .home:
                 home
             case .skin:
-                NativeSkinPanel(english: english, draft: $draft, controller: nativeSkin)
+                NativeSkinPanel(english: english, draft: $draft, controller: nativeSkin, visual:visualSkin)
             case .flow:
-                FlowModuleView(launcher: flowLauncher, english: english)
+                FlowModuleView(launcher: flowLauncher, english: english, onBack: { page = previousFlowPage })
             case .settings:
                 settings
             }
@@ -60,6 +62,16 @@ struct StudioView: View {
         .task { refreshInstalledVersion(); nativeSkin.autoInspect(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
         .sheet(isPresented:$flowLauncher.librarySheet) { LibraryConsentView(launcher:flowLauncher,english:english) }
         .onChange(of: english) { value in flowLauncher.live.setLanguage(value) }
+        .onReceive(NotificationCenter.default.publisher(for:.visualSkinSearchWillBegin)) { _ in
+            visualSkin.searchSuspended(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for:.visualSkinSearchDidEnd)) { _ in
+            visualSkin.searchSuspended(false)
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didActivateApplicationNotification)) { _ in
+            visualSkin.frontChanged()
+        }
+
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { note in
             refreshInstalledVersion()
             nativeSkin.applicationChanged(note)
@@ -103,6 +115,12 @@ struct StudioView: View {
             Divider().frame(height: 22)
             navTab(t("AI 推荐", "AI picks"), .flow)
             Spacer(minLength: 2)
+            if visualSkin.enabled {
+                Button { visualSkin.stop() } label: {
+                    Label(t("关闭视觉换肤","Close visual skin"),systemImage:"eye.slash")
+                        .font(.caption)
+                }.buttonStyle(.bordered)
+            }
             Text("by：ACKARY")
                 .font(.system(size: 12, weight: .medium))
                 .tracking(1)
@@ -115,7 +133,7 @@ struct StudioView: View {
                 Text(installedVersion.map { "Serato \($0)" } ?? t("未检测 Serato", "Serato not found"))
                     .font(.caption).lineLimit(1)
                 Divider().frame(height: 17)
-                HomeHeaderLiveStatus(live: flowLauncher.live, english: english) { page = .flow }
+                HomeHeaderLiveStatus(live: flowLauncher.live, english: english) { navigate(to: .flow) }
             }.padding(8)
                 .background(canvas, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(separator))
@@ -128,7 +146,7 @@ struct StudioView: View {
                 Image(systemName: darkInterface ? "sun.max" : "moon")
                     .font(.system(size: 18, weight: .medium)).foregroundStyle(Color.primary)
             }.buttonStyle(.plain).help(t("切换软件黑白界面", "Toggle app appearance"))
-            Button { page = .settings } label: {
+            Button { navigate(to: .settings) } label: {
                 Image(systemName: "gearshape").font(.system(size: 20))
                     .foregroundStyle(page == .settings ? red : Color.primary)
             }.buttonStyle(.plain).help(t("设置与兼容检测", "Settings and compatibility"))
@@ -138,8 +156,15 @@ struct StudioView: View {
         .background(panel)
     }
 
+    private func navigate(to target: StudioPage) {
+        if page != target {
+            if target == .flow { previousFlowPage = page }
+            page = target
+        }
+    }
+
     private func navTab(_ title: String, _ target: StudioPage) -> some View {
-        Button { page = target } label: {
+        Button { navigate(to: target) } label: {
             VStack(spacing: 9) {
                 Text(title).font(.system(size: 17, weight: page == target ? .semibold : .medium))
                     .foregroundStyle(page == target ? red : Color.primary)
@@ -200,7 +225,7 @@ struct StudioView: View {
             }
             Text(t("设计预览，不是实时窗口。原生兼容能力以实际检测为准。", "Design preview, not live. Native capabilities depend on inspection."))
                 .font(.caption2).foregroundStyle(.secondary)
-            Button { page = .skin } label: {
+            Button { navigate(to: .skin) } label: {
                 Label(t("开始设计", "Start designing"), systemImage: "paintbrush")
                     .font(.headline).padding(.vertical, 5).padding(.horizontal, 28)
             }.buttonStyle(.borderedProminent).tint(red)
@@ -225,7 +250,7 @@ struct StudioView: View {
             cardTitle(t("AI 智能推荐", "AI smart picks"), icon: "sparkles",
                       subtitle: t("本地曲库音频分析 · 实时接歌辅助", "Local audio analysis · live mixing support"))
             HomeLiveSummary(live: flowLauncher.live, english: english)
-            Button { page = .flow } label: {
+            Button { navigate(to: .flow) } label: {
                 Label(t("进入智能推荐", "Open AI picks"), systemImage: "waveform")
                     .font(.headline).padding(.vertical, 5).frame(maxWidth: .infinity)
             }.buttonStyle(.borderedProminent).tint(red)

@@ -202,7 +202,7 @@ enum LiveSearchVisual {
         return states.contains(.outlined) ? .outlined : states.filter{$0 == .selected}.count>=2 ? .selected : .unknown
     }
 
-    private static func capture(_ pid:pid_t,session:String,reference:SearchVisualEvidence.Field?=nil) async -> Capture {
+    private static func capture(_ pid:pid_t,session:String,reference:SearchVisualEvidence.Field?=nil,keyboardFocused:Bool=false) async -> Capture {
         guard CGPreflightScreenCaptureAccess() else { return .fail("屏幕录制未授权","screen capture permission missing") }
         guard LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return .fail("Serato 前台会话无法核验","front Serato session unverified") }
         guard let content=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -230,6 +230,8 @@ enum LiveSearchVisual {
         config.width=Int((bounds.width*scale).rounded())
         config.height=Int((bounds.height*scale).rounded())
         config.showsCursor=false;config.capturesAudio=false;config.ignoreShadowsSingleWindow=true
+        config.scalesToFit=true
+        if #available(macOS 15.0,*) { config.preservesAspectRatio=true }
         guard let image=try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config) else {
             return .fail("Serato 单帧截图失败","Serato screenshot capture failed")
         }
@@ -238,6 +240,21 @@ enum LiveSearchVisual {
         guard abs(image.width-config.width)<=2,abs(image.height-config.height)<=2,
               SearchVisualEvidence.screenPoint(.zero,imageWidth:width,imageHeight:height,window:bounds) != nil else {
             return .fail("截图像素尺寸与内容比例不匹配","screenshot pixel/aspect mismatch")
+        }
+        if keyboardFocused {
+            // Control-F on the verified Serato 4.0.0 main window selects
+            // global search and highlights its query. Locate the resulting
+            // outline and filled scope badge anywhere along the right side.
+            let roi=CGRect(x:floor(width*0.63),y:floor(height*0.22),
+                           width:width-floor(width*0.63),height:floor(height*0.66)).integral
+            guard let pixels=Pixels(image,rect:roi),
+                  let field=SearchVisualEvidence.focusedField(width:pixels.width,height:pixels.height,
+                      rgba:pixels.bytes,origin:roi.origin,windowSize:CGSize(width:width,height:height))
+            else { return .fail("快捷键后的搜索焦点未确认","focused search outline not verified") }
+            let frame=Frame(image:image,windowID:w.windowID,field:field,bounds:bounds,windowBounds:w.frame,
+                            scope:.selected,stamp:stamp)
+            if let issue=windowIssue(frame,pid:pid,session:session) { return issue }
+            return .ok(frame)
         }
         let narrow=CGRect(x:width*0.70,y:height*0.55,width:width*0.30,height:height*0.11)
         let broad=CGRect(x:width*0.53,y:height*0.27,width:width*0.47,height:height*0.57)
@@ -324,11 +341,11 @@ enum LiveSearchVisual {
         return true
     }
 
-    private static func key(_ code:CGKeyCode,frame:Frame,pid:pid_t,session:String,point:CGPoint)->Bool {
+    private static func key(_ code:CGKeyCode,frame:Frame,pid:pid_t,session:String,point:CGPoint,flags:CGEventFlags = .maskCommand)->Bool {
         guard windowStillVerified(frame,pid:pid,session:session,at:point),
               let down=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:true),
               let up=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:false) else { return false }
-        down.flags = .maskCommand;up.flags = .maskCommand
+        down.flags = flags;up.flags = flags
         down.postToPid(pid);up.postToPid(pid)
         return true
     }
@@ -346,6 +363,47 @@ enum LiveSearchVisual {
               board.string(forType:.string)==query else { return fallback("授权、前台窗口或剪贴板无法核验","permissions, front window or clipboard unverified") }
         let clipboard=board.changeCount
         func clipboardUnchanged()->Bool { board.changeCount==clipboard && board.string(forType:.string)==query }
+        // On ACKARY's actual Serato 4.0.0 Mac, Ctrl-F immediately selected
+        // All and focused/selected the existing query; Cmd-F did not.
+        // Send only this non-destructive shortcut to the verified owner.
+        // Do not paste until its unique focused widget has been observed.
+        if let running=LiveAX.runningSerato(),running.session==session,
+           running.app.processIdentifier==pid,LiveAX.hasOwnedMainWindow(running),
+           let down=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:true),
+           let up=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:false),
+           LiveAX.searchWindowStillVerified(pid:pid,session:session),clipboardUnchanged() {
+            down.flags = .maskControl;up.flags = .maskControl
+            down.postToPid(pid);up.postToPid(pid)
+            try? await Task.sleep(nanoseconds:160_000_000)
+            for _ in 0..<2 {
+                let captureResult=await capture(pid,session:session,keyboardFocused:true)
+                if let focused=captureResult.frame,clipboardUnchanged() {
+                    let local=CGPoint(x:focused.field.input.midX,y:focused.field.input.midY)
+                    if let point=target(focused,local,pid:pid,session:session),
+                       key(9,frame:focused,pid:pid,session:session,point:point) {
+                        // Never retry a possibly successful paste. Read the
+                        // specific query afterwards only for confirmation.
+                        try? await Task.sleep(nanoseconds:350_000_000)
+                        if let next=(await capture(pid,session:session,keyboardFocused:true)).frame,
+                           sameToolbar(focused,next),
+                           let cropped=next.image.cropping(to:next.field.input.integral) {
+                            let req=VNRecognizeTextRequest();req.recognitionLevel = .accurate
+                            req.usesLanguageCorrection=false
+                            if (try? VNImageRequestHandler(cgImage:cropped,options:[:]).perform([req])) != nil {
+                                let actual=(req.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:" ")
+                                if LiveAX.normalize(actual)==LiveAX.normalize(query) {
+                                    return "已复制并搜索完整歌名和艺人 / Copied and searched full title and artist"
+                                }
+                            }
+                        }
+                        return "已粘贴至已核验的全部搜索框；请查看结果 / Pasted into verified All search; check results"
+                    }
+                }
+                try? await Task.sleep(nanoseconds:100_000_000)
+            }
+        }
+        // Optional legacy fallback for uncommon themes without a detectable
+        // focused outline; never needed by the keyboard-first path.
         var initial=await capture(pid,session:session)
         // At most one fresh retry for a transient stale image, before any events.
         if initial.frame==nil,initial.en=="search image stale" { initial=await capture(pid,session:session) }
@@ -387,7 +445,7 @@ enum LiveSearchVisual {
             }
             try? await Task.sleep(nanoseconds:110_000_000)
         }
-        // Serato's documented macOS library search shortcut is Command-F.
+        // Serato 4.0.0's actual library search shortcut is Control-F.
         // If the verified edit click did not produce focus evidence, retry
         // only this non-paste shortcut after freshly verifying the same
         // selected All toolbar and its exact on-screen owner. Then require
@@ -397,7 +455,7 @@ enum LiveSearchVisual {
            let retry=(await capture(pid,session:session,reference:frame.field)).frame,
            sameToolbar(frame,retry),retry.scope == .selected,
            let retryPoint=target(retry,local,pid:pid,session:session),
-           key(3,frame:retry,pid:pid,session:session,point:retryPoint) {
+           key(3,frame:retry,pid:pid,session:session,point:retryPoint,flags:.maskControl) {
             try? await Task.sleep(nanoseconds:100_000_000)
             for _ in 0..<2 {
                 let snapshot=await capture(pid,session:session,reference:frame.field)

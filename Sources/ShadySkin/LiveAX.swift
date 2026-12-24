@@ -13,6 +13,7 @@ struct LiveDeck: Equatable, Sendable {
     let artist: String
     let transport: Transport
     let output:LiveVisualOutput
+    let channelSignal:LiveChannelSignal
     let bpm: Double?
     let key: String
     let fromVisual: Bool
@@ -29,12 +30,12 @@ struct LiveDeck: Equatable, Sendable {
     init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,key:String="",
          fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false,
          isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil,
-         output:LiveVisualOutput = .unknown,markedPlayed:Bool?=nil) {
+         output:LiveVisualOutput = .unknown,markedPlayed:Bool?=nil,channelSignal:LiveChannelSignal = .unknown) {
         self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.key=key;self.fromVisual=fromVisual
         self.identityVerified=identityVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
         self.isEmptyVerified=isEmptyVerified;self.isStale=isStale
         self.isLoadedVerified=isLoadedVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
-        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt;self.output=output;self.markedPlayed=markedPlayed
+        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt;self.output=output;self.markedPlayed=markedPlayed;self.channelSignal=channelSignal
     }
     var displayIdentity:String? {
         guard identityVerified,!isEmptyVerified else { return nil }
@@ -50,10 +51,10 @@ struct LiveDeck: Equatable, Sendable {
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true,
               isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,markedPlayed:markedPlayed)
     }
-    func withTransport(_ transport:Transport,bpm:Double?=nil,output:LiveVisualOutput?=nil)->Self {
+    func withTransport(_ transport:Transport,bpm:Double?=nil,output:LiveVisualOutput?=nil,channelSignal:LiveChannelSignal?=nil)->Self {
         .init(number:number,title:title,artist:artist,transport:transport,bpm:bpm ?? self.bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:isStale,
-              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,output:output ?? self.output,markedPlayed:markedPlayed)
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,output:output ?? self.output,markedPlayed:markedPlayed,channelSignal:channelSignal ?? self.channelSignal)
     }
     static func unknown(_ number: Int) -> Self {
         .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil,identityVerified:false)
@@ -300,8 +301,20 @@ enum LiveAX {
         let pid=running.app.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
             guard allowActivate else { return "已复制歌名和艺人；Serato 不在前台 / Copied only" }
-            _=running.app.activate(options: [])
-            for _ in 0..<6 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            // The explicit Copy & Search click authorizes bringing Serato
+            // forward, even when DJ NB's floating panel was the active app.
+            // AppKit activation belongs on the main thread; Qt also exposes
+            // a window Raise action when ordinary activation is delayed.
+            DispatchQueue.main.sync {
+                _=running.app.activate(options:[.activateIgnoringOtherApps])
+            }
+            let target=AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(target,0.20)
+            if let main=window(target) {
+                AXUIElementPerformAction(main,kAXRaiseAction as CFString)
+            }
+            AXUIElementSetAttributeValue(target,kAXFrontmostAttribute as CFString,kCFBooleanTrue)
+            for _ in 0..<15 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
                 Thread.sleep(forTimeInterval:0.1)
             }
         }

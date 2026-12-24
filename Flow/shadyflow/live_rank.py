@@ -148,7 +148,7 @@ def _cached_audio(current, candidates):
             c.ai=float(v) if math.isfinite(float(v)) else None
 
 
-def rank_live(current, tracks, mode="智能综合", history_counts=None, expanded=False):
+def rank_live(current, tracks, mode="智能综合", history_counts=None, expanded=False, transition_counts=None):
     """Rank all eligible metadata first; caller verifies real local files."""
     reference_id=recording_identity(current)
     ref_genres=genres(current)
@@ -158,6 +158,7 @@ def rank_live(current, tracks, mode="智能综合", history_counts=None, expande
     energy_shift=.14 if mode=="升能" else -.14 if mode=="降能" else 0.
     target=max(0.,min(1.,ref_energy+energy_shift)) if ref_energy is not None else None
     history_counts=history_counts or {}
+    transition_counts=transition_counts or {}
     prepared=[]
     for track in tracks:
         if track.path==current.path or not str(track.title or "").strip():continue
@@ -237,6 +238,19 @@ def rank_live(current, tracks, mode="智能综合", history_counts=None, expande
         if c.factor!=1.:cap=min(cap,86)
         if c.energy is None:cap=min(cap,94)
         if c.pitch is not None and abs(c.pitch)>4:cap=min(cap,76)
+        # A verified directional transition is much stronger than generic
+        # play count when the current track has no style embedding yet.
+        # It supplements BPM/key evidence but never overrides known genre
+        # incompatibility, a large pitch shift, or an unverified path.
+        transitions=transition_counts.get(c.track.path,0)
+        transition_bonus=0
+        if (type(transitions) is int and transitions>=2 and not c.exploration
+                and c.delta is not None and c.pitch is not None and abs(c.pitch)<=5
+                and (c.genre is None or c.genre>=.55)):
+            transition_bonus=min(16,4+round(4*math.log2(transitions)))
+            if c.genre is None and c.key is not None and c.key>0 and transitions>=5:
+                cap=max(cap, min(65,58+transition_bonus//2))
+            score+=transition_bonus
         score=max(0,min(cap,round(score)))
         # A half/double-beat label alone is not support for matching groove.
         if c.factor!=1. and c.genre==0 and (c.ai is None or c.ai<.7):score=min(score,46)
@@ -253,6 +267,7 @@ def rank_live(current, tracks, mode="智能综合", history_counts=None, expande
         if c.energy_delta is not None:reason+=f" · 音量能量估计 {c.energy_delta:+.2f}"
         if c.ai is None:reason+=" · 规则推荐 / rule-based（未比对音频）"
         else:reason+=f" · AI 音频相似度 / audio similarity {c.ai:.0%}"
+        if transition_bonus:reason+=f" · 实际相邻接歌 {transitions} 次（辅助）"
         if bonus:reason+=f" · 历史播放偏好 +{bonus}（辅助）"
         if score<60:reason+=" · 备选，混合前试听"
         if score<40:

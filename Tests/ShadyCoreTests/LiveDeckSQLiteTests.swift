@@ -54,13 +54,21 @@ final class LiveDeckSQLiteTests: XCTestCase {
         sql("UPDATE history_session SET end_time=1700000050 WHERE id=3;")
         XCTAssertEqual(read().state,"session_closed")
     }
-    func testDuplicateAndUnknownDeck() {
+    func testOrphanedOpenLoadDoesNotInvalidateNewerLoadOrResurrectAfterEject() {
         sql("""
         INSERT INTO history_entry VALUES(10,2,1,'1',1700000015,-1,0,'First','Artist','Music/1.mp3',110,'8A');
         INSERT INTO history_entry VALUES(11,2,2,'1',1700000020,-1,0,'Duplicate','Artist','Music/2.mp3',120,'8A');
+        INSERT INTO history_entry VALUES(12,2,3,'2',1700000018,-1,1,'Other deck','Artist','Music/3.mp3',110,'8A');
         """)
-        XCTAssertEqual(read().state,"decks_ambiguous")
-        sql("UPDATE history_entry SET deck='3' WHERE id=11;")
+        let loaded=read()
+        XCTAssertTrue(loaded.ok)
+        XCTAssertEqual(loaded.decks[0].eventID,11)
+        XCTAssertEqual(loaded.decks[0].title,"Duplicate")
+        XCTAssertEqual(loaded.decks[1].eventID,12)
+        sql("UPDATE history_entry SET end_time=1700000040 WHERE id=11;")
+        XCTAssertTrue(read().ok)
+        XCTAssertFalse(read().decks[0].loaded)
+        sql("UPDATE history_entry SET deck='3',end_time=-1 WHERE id=11;")
         XCTAssertEqual(read().state,"deck_unverified")
     }
     func testReadonlyMissingFileDoesNotCreate() {

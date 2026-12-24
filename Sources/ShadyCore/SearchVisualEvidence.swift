@@ -24,6 +24,93 @@ public enum SearchVisualEvidence {
     }
     public enum Scope: Equatable { case outlined, selected, unknown }
 
+    /// After the explicit, PID-targeted Serato Control-F shortcut, recognize
+    /// the focused search widget by its long bright outline and filled All
+    /// badge. Neither a title nor a translated toolbar word is required.
+    /// Input is a crop of the right-side window region in top-origin pixels.
+    public static func focusedField(width:Int,height:Int,rgba:[UInt8],
+                                    origin:CGPoint,windowSize:CGSize)->Field? {
+        guard width>=100,height>=60,width<=2000,height<=2200,
+              rgba.count==width*height*4,windowSize.width>=500,windowSize.height>=300 else { return nil }
+        func pixel(_ x:Int,_ y:Int)->(Int,Int,Int) {
+            let i=(y*width+x)*4
+            return (Int(rgba[i]),Int(rgba[i+1]),Int(rgba[i+2]))
+        }
+        func bright(_ x:Int,_ y:Int)->Bool {
+            let (r,g,b)=pixel(x,y)
+            return min(r,min(g,b))>=145 && max(r,max(g,b))-min(r,min(g,b))<=65
+        }
+        func fill(_ x:Int,_ y:Int)->Bool {
+            let (r,g,b)=pixel(x,y)
+            let high=max(r,max(g,b)),low=min(r,min(g,b))
+            return high>=80 && (high-low>=32 || low>=125)
+        }
+        struct Line { var y:Int; var left:Int; var right:Int }
+        var lines:[Line]=[]
+        let minLength=max(50,Int(windowSize.width*0.07))
+        let rightFloor=width-max(8,Int(windowSize.width*0.035))
+        // Find the right-aligned continuous border, not bright text or
+        // waveform detail. A candidate line needs a matching lower edge.
+        for y in 1..<(height-1) {
+            var x=width-2
+            while x>=rightFloor && !bright(x,y) { x-=1 }
+            guard x>=rightFloor else { continue }
+            let end=x
+            while x>0 && bright(x,y) { x-=1 }
+            let start=x+1
+            guard end-start+1>=minLength else { continue }
+            if let last=lines.last,last.y==y-1,
+               abs(last.left-start)<=3,abs(last.right-end)<=3 {
+                continue
+            }
+            lines.append(.init(y:y,left:start,right:end))
+        }
+        // Convert absolute pixel locations to a verified field. One unique
+        // rectangle with a filled compact badge at its left is required.
+        var fields:[Field]=[]
+        for first in lines {
+            for second in lines {
+                let boxH=second.y-first.y
+                guard boxH>=max(15,Int(windowSize.height*0.012)),
+                      boxH<=Int(windowSize.height*0.062),
+                      abs(first.left-second.left)<=4,abs(first.right-second.right)<=4 else { continue }
+                let l=max(first.left,second.left),r=min(first.right,second.right)
+                let w=r-l+1
+                guard w>=boxH*4,w<=Int(windowSize.width*0.32) else { continue }
+                let rows=(first.y+2)..<(second.y-1)
+                guard !rows.isEmpty else { continue }
+                func edge(_ x:Int)->Bool {
+                    let columns=[max(0,x-1),x,min(width-1,x+1)]
+                    return Double(rows.filter { y in columns.contains { bright($0,y) } }.count)/Double(rows.count)>=0.67
+                }
+                guard edge(l),edge(r) else { continue }
+                let midY=(first.y+second.y)/2
+                let bx0=l+max(3,Int(Double(boxH)*0.18))
+                let bx1=l+Int(Double(boxH)*0.83)
+                let by0=midY-Int(Double(boxH)*0.29),by1=midY+Int(Double(boxH)*0.29)
+                guard bx0<bx1,by0<by1,bx1<r,by0>=0,by1<height else { continue }
+                var total=0,lit=0
+                for y in by0...by1 { for x in bx0...bx1 {
+                    total+=1;if fill(x,y) { lit+=1 }
+                }}
+                guard total>0,Double(lit)/Double(total)>=0.72 else { continue }
+                let H=Double(boxH),left=Double(l)+origin.x,top=Double(first.y)+origin.y
+                let mid=top+H/2
+                let badge=CGRect(x:left+H*0.10,y:mid-H*0.38,width:H*0.85,height:H*0.76)
+                let icon=CGRect(x:left+H*0.96,y:mid-H*0.35,width:H*0.60,height:H*0.70)
+                // Exclude the clear button at the far right from input OCR.
+                let input=CGRect(x:left+H*1.63,y:mid-H*0.36,
+                                 width:Double(w)-H*2.15,height:H*0.72)
+                guard input.width>H*2 else { continue }
+                let field=Field(all:badge,input:input,badge:badge,placeholder:nil,glyphHeight:H*0.37,
+                                icon:icon,editBoundary:CGRect(x:left,y:top,width:Double(w),height:H),anchored:false)
+                if !fields.contains(where:{abs($0.editBoundary.midY-field.editBoundary.midY)<5 &&
+                                             abs($0.editBoundary.minX-field.editBoundary.minX)<5}) { fields.append(field) }
+            }
+        }
+        return fields.count==1 ? fields[0] : nil
+    }
+
     /// The stock All badge changes from a bright rectangular outline over
     /// a dark interior to a solid themed fill. Require both horizontal and
     /// vertical border evidence for an unselected badge, not just pale text.

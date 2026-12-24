@@ -17,7 +17,7 @@ struct PlatterAsset: Sendable {
     let height: Int?
 }
 
-struct SeratoSkinDraft: Equatable {
+struct SeratoSkinDraft: Equatable, Sendable {
     static let originalAccent = "#007EBC"
     // Matched to the reference extended-mode layout: toolbar/decks/waves/mixer
     // end at the beginning of the library. One image, two opacity treatments.

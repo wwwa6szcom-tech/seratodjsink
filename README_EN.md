@@ -1,4 +1,6 @@
-# DJ NB 0.3.8 · Feature Test · by: ACKARY
+# DJ NB 0.3.9 · Feature Test · by: ACKARY
+
+**0.3.9 device regression test:** newest per-deck load event survives orphaned open records, independent visible channel signal (not external mixer master output), Control-F first library search, fixed back navigation and directional transition scoring. Added independent click-through visual overlay beta with protected background pixels, detectable platter outer rings, guarded accent coloring, and automatic hide when unsafe. Standalone native skin initialization remains unsupported. Live device acceptance is still required.
 
 A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 

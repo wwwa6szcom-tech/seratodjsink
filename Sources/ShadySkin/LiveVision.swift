@@ -36,6 +36,7 @@ actor LiveVisionObserver {
     private var transportDiagnostic=""
     private var lastAnchorDiagnostic=""
     private var raster:TopRaster?
+    private var meterState:[Int:(identity:String,mode:LiveVisualLayout,signal:LiveChannelSignal,stamp:Double,count:Int)]=[:]
     /// Decode once per frame using explicit byte order and color space.
     /// Pixel sampling is in top-origin CGImage coordinates, never screen
     /// coordinates; no repeated CoreGraphics crop/decode on every probe.
@@ -98,7 +99,7 @@ actor LiveVisionObserver {
     }
     private let contrastContext=CIContext(options:nil)
     func reset() {
-        samples=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
+        samples=[:];meterState=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
         databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil;transportCaptureWidth=1920;transportDiagnostic="";lastAnchorDiagnostic="";raster=nil
     }
 
@@ -119,7 +120,7 @@ actor LiveVisionObserver {
         }
         if database != nil && exactDatabase==nil { reset();return unavailable("当前唱盘会话待验证 / Deck session unverified") }
         if databaseSessionID != exactDatabase?.databaseSessionID {
-            samples=[:];headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
+            samples=[:];meterState=[:];headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
         }
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -225,8 +226,13 @@ actor LiveVisionObserver {
     private func transportOnly(_ database:LiveDeckReport,image:CGImage,wallTime:Double)->LiveDeckReport {
         let frame=CGSize(width:CGFloat(image.width),height:CGFloat(image.height))
         if lastFrameSize != frame {
-            samples=[:];lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
+            samples=[:];meterState=[:];lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
         }
+        // Read the actual dual channel LED meters independently of button
+        // glyphs. The two-frame result is separate from transport and cannot
+        // claim an external mixer's master output is audible.
+        let metered=channelSignals(database,wallTime:wallTime)
+        let meterConfirmed=metered.allSatisfy{$0.isEmptyVerified || $0.channelSignal != .unknown}
         func geometry(_ anchor:LayoutAnchor)->Bool {
             let offsets=[0.0,-0.004,0.004,-0.008,0.008]
             let parts=[(1,anchor.left),(2,anchor.right)]
@@ -243,7 +249,7 @@ actor LiveVisionObserver {
         if let cached=anchor,!geometry(cached) {
             anchor=nil;lastAnchor=nil;samples=[:]
         }
-        if anchor==nil, lastTransportAnchorAttempt.map({ wallTime-$0>=8 }) ?? true {
+        if anchor==nil, lastTransportAnchorAttempt.map({ wallTime-$0>=3 }) ?? true {
             lastTransportAnchorAttempt=wallTime;lastAnchorDiagnostic=""
             // One pixel-only calibration pass. Small mode/SYNC recognition
             // is an infrequent fallback; never run full song-header OCR.
@@ -263,13 +269,14 @@ actor LiveVisionObserver {
         }
         guard let anchor else {
             samples=[:]
-            return .init(decks:database.decks,status:"播放控件待验证 · \(transportDiagnostic) · \(lastAnchorDiagnostic) / Playback controls unverified",
-                         capability:false,session:database.session,databaseSessionID:database.databaseSessionID,
+            return .init(decks:metered,status:meterConfirmed ? "双唱盘信号已确认 / Deck channel signals verified" :
+                         "播放控件待验证 · \(transportDiagnostic) · \(lastAnchorDiagnostic) / Playback controls unverified",
+                         capability:meterConfirmed,session:database.session,databaseSessionID:database.databaseSessionID,
                          lastLoadedNumber:database.lastLoadedNumber)
         }
         if lastLayout != anchor.mode { samples=[:];lastLayout=anchor.mode }
         lastAnchor=anchor
-        let rows=database.decks.map { row -> LiveDeck in
+        let rows=metered.map { row -> LiveDeck in
             if row.isEmptyVerified { samples[row.number]=nil;return row.withTransport(.stopped) }
             guard row.isLoadedVerified,let identity=row.identity else {
                 samples[row.number]=nil;return row.withTransport(.unknown)
@@ -302,8 +309,54 @@ actor LiveVisionObserver {
             return "D\(row.number) \(label) \(n)/3"
         }.joined(separator:" · ")
         return .init(decks:rows,status:"\(anchor.mode.chinese) · \(details)",
-                     capability:rows.allSatisfy{$0.transport != .unknown},session:database.session,
+                     capability:rows.allSatisfy{$0.transport != .unknown || $0.channelSignal != .unknown},session:database.session,
                      databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
+    }
+
+    private func channelSignals(_ database:LiveDeckReport,wallTime:Double)->[LiveDeck] {
+        guard let raster else { meterState=[:];return database.decks }
+        var candidates:[(LiveVisualLayout,LiveChannelSignal,LiveChannelSignal)]=[]
+        // Relative geometry of the meter columns for the three actual Serato
+        // modes; the segmented two-column structure must be present. Small
+        // offsets absorb window dimensions and UI scaling differences.
+        for mode in LiveVisualLayout.allCases {
+            let center:Double = mode == .extended ? 0.484 : mode == .vertical ? 0.394 : 0.345
+            let y:Double = mode == .extended ? 0.809 : 0.702
+            let hh:Double = mode == .extended ? 0.061 : 0.087
+            func reading(_ number:Int)->LiveChannelSignal {
+                if database.decks.contains(where:{$0.number==number && $0.isEmptyVerified}) { return .quiet }
+                let x=number==1 ? center : 1-center
+                var values:[LiveChannelSignal]=[]
+                for dx in [0.0,-0.0025,0.0025] {
+                    for dy in [0.0,-0.012,0.012] {
+                        if let pixels=raster.grid(x:CGFloat(x+dx),y:CGFloat(y+dy),halfWidth:0.009,halfHeight:CGFloat(hh),w:32,h:112) {
+                            let result=LivePlaybackEvidence.channelMeter(pixels,width:32,height:112)
+                            if result != .unknown { values.append(result) }
+                        }
+                    }
+                }
+                // Contradictory valid probes leave the channel unknown.
+                if values.contains(.present),!values.contains(.quiet) { return .present }
+                if values.contains(.quiet),!values.contains(.present) { return .quiet }
+                return .unknown
+            }
+            let l=reading(1),r=reading(2)
+            if l != .unknown,r != .unknown { candidates.append((mode,l,r)) }
+        }
+        guard candidates.count==1,let chosen=candidates.first else {
+            meterState=[:];return database.decks
+        }
+        return database.decks.map { row in
+            if row.isEmptyVerified { meterState[row.number]=nil;return row.withTransport(.stopped,channelSignal:.quiet) }
+            guard row.isLoadedVerified,let identity=row.identity else { meterState[row.number]=nil;return row }
+            let signal=row.number==1 ? chosen.1 : chosen.2
+            let prior=meterState[row.number]
+            let consecutive=prior?.identity==identity && prior?.mode==chosen.0 && prior?.signal==signal &&
+                prior.map{(0.5...5.5).contains(wallTime-$0.stamp)}==true
+            let count=consecutive ? min(3,(prior?.count ?? 0)+1) : 1
+            meterState[row.number]=(identity,chosen.0,signal,wallTime,count)
+            return row.withTransport(row.transport,channelSignal:count>=2 ? signal : .unknown)
+        }
     }
 
     /// Fast first pass at the two observed normalized windowed/fullscreen

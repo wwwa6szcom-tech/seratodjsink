@@ -331,8 +331,22 @@ final class FlowLauncher: ObservableObject {
 struct FlowModuleView: View {
     @ObservedObject var launcher: FlowLauncher
     let english: Bool
+    let onBack: () -> Void
     var body: some View {
-        LiveMainPage(model:launcher.live,launcher:launcher,english:english)
+        VStack(spacing:0) {
+            HStack {
+                Button(action:onBack) {
+                    Label(english ? "Back" : "返回上一页", systemImage:"chevron.left")
+                }.buttonStyle(.bordered)
+                Spacer()
+            }
+            .padding(.horizontal,18).padding(.vertical,8)
+            .layoutPriority(10)
+            Divider()
+            ScrollView(.vertical) {
+                LiveMainPage(model:launcher.live,launcher:launcher,english:english)
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 }
 
@@ -362,14 +376,14 @@ private struct LiveMainPage: View {
                 deckColumn
                 matchesColumn
                 transitionMemory
-            }
+            }.frame(minHeight:450)
             settings
             if !model.feedback.isEmpty {
                 Text(text(model.feedback)).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
             }
             Text(t("仅复制和搜索，不会加载歌曲或控制播放。全屏浮窗与实时识别需要真机验证。","Copy and search only; never load or play. Full-screen overlay and live detection require real-device validation."))
                 .font(.caption2).foregroundStyle(.secondary)
-        }.padding(18).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+        }.padding(18).frame(maxWidth:.infinity,alignment:.topLeading)
             .onAppear { model.setLanguage(english); model.refreshLibrary() }
             .onChange(of:english) { value in model.setLanguage(value) }
     }
@@ -584,7 +598,7 @@ private struct LiveMainPage: View {
                             matchRow(index:model.resultPageOffset+index,match:match)
                         }
                     }
-                }.id(model.selectedCategory.rawValue+"|"+String(model.resultPage))
+                }.frame(minHeight:280).id(model.selectedCategory.rawValue+"|"+String(model.resultPage))
             }
             HStack {
                 Image(systemName:"brain.head.profile").foregroundStyle(red)
@@ -643,8 +657,8 @@ private struct LiveMainPage: View {
             HStack(spacing:7) {
                 Text("DECK \(deck.number)").font(.caption.weight(.bold))
                     .padding(.horizontal,7).padding(.vertical,4).background(color.opacity(0.17),in:RoundedRectangle(cornerRadius:4))
-                Text(deck.isStale ? t("上次确认","Stale") : transport == .playing ? t("正在播放","Playing") : deck.isEmptyVerified ? t("空盘","Empty") : deck.isLoadedVerified ? t("已载入","Loaded") : t("未验证","Unverified"))
-                    .font(.caption2.weight(.semibold)).foregroundStyle(transport == .playing ? Color.green : Color.secondary)
+                Text(deck.isStale ? t("上次确认","Stale") : transport == .playing ? t("正在播放","Playing") : deck.channelSignal == .present ? t("有信号","Signal present") : deck.isEmptyVerified ? t("空盘","Empty") : deck.isLoadedVerified ? t("已载入","Loaded") : t("未验证","Unverified"))
+                    .font(.caption2.weight(.semibold)).foregroundStyle(transport == .playing || deck.channelSignal == .present ? Color.green : Color.secondary)
                 if active { Text(t("当前基准","Reference")).font(.caption2.weight(.semibold)).foregroundStyle(red) }
                 Spacer(minLength:6)
                 if deck.identityVerified && !deck.isStale {
