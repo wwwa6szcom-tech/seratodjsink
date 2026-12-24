@@ -32,6 +32,7 @@ class LiveBridgeTests(unittest.TestCase):
         self.assertEqual(r['reference']['artist'],'Ethan Vale')
         self.assertEqual(r['audio_count'],2)
         self.assertNotIn('path',r['matches'][0])
+        self.assertIsNone(r['matches'][0]['artwork_file']) # no folder authorization
     def test_reject_missing_artist_or_ambiguous(self):
         self.save(self.track('a.mp3','Song','Artist'), self.track('b.mp3','Song','Artist'))
         self.assertEqual(response_for(self.store,'Song','')['state'],'identity_unverified')
@@ -109,13 +110,15 @@ class LiveBridgeTests(unittest.TestCase):
         a={m['title']:m for m in aided['matches']}
         self.assertEqual(aided['matches'][0]['title'],'Never Played')
         self.assertEqual(a['Never Played']['score'],p['Never Played']['score'])
-        self.assertNotIn('Poor Match',p)
-        self.assertNotIn('Poor Match',a)
+        for title in ("Poor Match","Wrong Tempo"):
+            self.assertTrue(p[title]["reason"].startswith("拓展推荐"))
+            self.assertLessEqual(a[title]["score"],39)
+            self.assertEqual(a[title]["score"],p[title]["score"])
+            self.assertNotIn("历史播放偏好",a[title]["reason"])
         self.assertGreater(a['Frequent']['score'],p['Frequent']['score'])
         self.assertLessEqual(a['Frequent']['score']-p['Frequent']['score'],3)
         self.assertIn("历史播放偏好",a['Frequent']['reason'])
         self.assertNotIn("历史播放偏好",a['Never Played']['reason'])
-        self.assertNotIn("Wrong Tempo",a)
         self.assertEqual(before,db.read_bytes())
 
     def test_history_never_supplies_playing_reference(self):

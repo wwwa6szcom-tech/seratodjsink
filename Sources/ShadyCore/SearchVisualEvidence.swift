@@ -15,6 +15,43 @@ public enum SearchVisualEvidence {
         public let input: CGRect
         public let glyphHeight: Double
     }
+    public enum Scope: Equatable { case outlined, selected, unknown }
+
+    /// The stock All badge changes from a bright rectangular outline over
+    /// a dark interior to a solid themed fill. Require both horizontal and
+    /// vertical border evidence for an unselected badge, not just pale text.
+    /// Unknown is intentionally not a click authorization.
+    public static func scope(width:Int,height:Int,brightness:[UInt8])->Scope {
+        guard width>=12,height>=10,width<=200,height<=200,brightness.count==width*height else { return .unknown }
+        func lit(_ x:Int,_ y:Int)->Bool { brightness[y*width+x]>75 }
+        let dx=max(2,width/6),dy=max(2,height/6)
+        let innerX=dx..<(width-dx),innerY=dy..<(height-dy)
+        guard !innerX.isEmpty,!innerY.isEmpty else { return .unknown }
+        let innerCount=innerX.count*innerY.count
+        let innerLit=innerY.reduce(0){ count,y in count+innerX.filter{lit($0,y)}.count }
+        let filledRows=innerY.filter{ y in Double(innerX.filter{lit($0,y)}.count)/Double(innerX.count)>0.75 }.count
+        let fraction=Double(innerLit)/Double(innerCount)
+        if fraction>0.70 && Double(filledRows)/Double(innerY.count)>0.48 { return .selected }
+        guard fraction<0.48 else { return .unknown }
+        func horizontal(_ rows:Range<Int>)->Bool {
+            rows.contains { y in Double(innerX.filter { lit($0,y) }.count)/Double(innerX.count)>0.70 }
+        }
+        func vertical(_ cols:Range<Int>)->Bool {
+            cols.contains { x in Double(innerY.filter { lit(x,$0) }.count)/Double(innerY.count)>0.70 }
+        }
+        return horizontal(0..<dx) && horizontal((height-dy)..<height) &&
+            vertical(0..<dx) && vertical((width-dx)..<width) ? .outlined : .unknown
+    }
+    /// Convert a verified point in window-local pixels to global CoreGraphics
+    /// top-origin coordinates, refusing distorted/stale frame geometry.
+    public static func screenPoint(_ point:CGPoint,imageWidth:Double,imageHeight:Double,window:CGRect)->CGPoint? {
+        guard imageWidth>0,imageHeight>0,window.width>=500,window.height>=300,
+              point.x>=0,point.y>=0,point.x<imageWidth,point.y<imageHeight,
+              abs(imageWidth/imageHeight-window.width/window.height)<0.02 else { return nil }
+        return CGPoint(x:window.minX+point.x/imageWidth*window.width,
+                       y:window.minY+point.y/imageHeight*window.height)
+    }
+
     public static func locate(_ tokens: [Token], width: Double, height: Double) -> Field? {
         guard width>=950,height>=560 else { return nil }
         let aliases: [[String]]=[["files","文件"],["prepare","准备"],["history","历史"],["all","全部"]]

@@ -4,7 +4,9 @@ import hashlib, json, re, shutil, subprocess, sys
 from dataclasses import replace
 from pathlib import Path
 import numpy as np
-from .core import Track, UNKNOWN, camelot, classify_text, classify_many, positive_bpm, path_key, MAJOR, MINOR, pack_embedding, unpack_embedding, same_audio_model
+from .core import Track, GENRES, UNKNOWN, camelot, classify_text, classify_many, positive_bpm, path_key, MAJOR, MINOR, pack_embedding, unpack_embedding, same_audio_model
+
+from .genre import ast_label, ast_choice, style_evidence, STYLE_VERSION, style_analysis_complete
 
 def executable(name):
     if getattr(sys,"frozen",False):
@@ -95,6 +97,7 @@ def analyze(path,source="本地",hints=None,previous=None,model=None):
     t=Track(path_key(p),title=p.stem,source=source,mtime=s.st_mtime_ns,size=s.st_size)
     if previous and previous.mtime==s.st_mtime_ns and previous.size==s.st_size:
         t.audio_embedding,t.embedding_model,t.ai_error=previous.audio_embedding,previous.embedding_model,previous.ai_error
+        t.style_analysis_version,t.style_model_genre,t.style_model_score=previous.style_analysis_version,previous.style_model_genre,previous.style_model_score
     if previous and previous.manual_genre:
         t.genre,t.genre_source,t.manual_genre=previous.genre,previous.genre_source,True
         t.genre_tags=previous.genre_tags or [previous.genre]
@@ -117,12 +120,16 @@ def analyze(path,source="本地",hints=None,previous=None,model=None):
         t.key=camelot(hints.get("key"))
         if t.key: t.key_source="Serato"
     if not t.manual_genre:
-        for label,origin in [(get("genre"),"文件标签"),(str(hints.get("genre") or ""),"Serato"),(" / ".join(p.parts[-4:-1]),"文件夹推断")]:
+        for label,origin in [(get("genre"),"文件标签"),(str(hints.get("genre") or ""),"Serato")]:
             genre=classify_text(label)
             if genre!=UNKNOWN:
                 t.genre,t.genre_source=genre,origin
                 t.genre_tags=classify_many(label)
                 break
+        if t.genre==UNKNOWN:
+            evidence=style_evidence(t)
+            if evidence.genre!=UNKNOWN:
+                t.genre,t.genre_source,t.genre_tags=evidence.genre,evidence.source,list(evidence.tags)
     try:
         start=min(45.,max(0.,duration*.15))
         samples=decode(p,60,22050,start)
@@ -140,24 +147,31 @@ def analyze_ai(track,model,duration=None):
     """Add local audio-model analysis without overwriting existing/user-edited metadata."""
     t=replace(track)
     identity=getattr(model,"identity","")
-    if same_audio_model(t,identity) and not t.ai_error: return t
+    if style_analysis_complete(t,identity): return t
     try:
         if duration is None:
             try: _,duration=metadata(t.path)
             except Exception: duration=0.
         if not hasattr(model,"analyze_content"):
             # Compatibility with a legacy classification-only model.
-            if not t.manual_genre and t.genre==UNKNOWN:
+            if not t.manual_genre and (t.genre==UNKNOWN or "文件夹" in t.genre_source):
                 label,prob=model.predict(t.path,duration)
                 if label!=UNKNOWN:
-                    t.genre,t.genre_source=label,f"AI 预测 {prob:.0%}"
+                    t.genre,t.genre_source=label,f"AI AudioSet 模型分数 {prob:.0%}"
                     t.genre_tags=[label]
             return t
         label,prob,embedding=model.analyze_content(t.path,duration)
-        if not t.manual_genre and t.genre==UNKNOWN and label!=UNKNOWN:
-            t.genre,t.genre_source=label,f"AI 预测 {prob:.0%}"
-            t.genre_tags=[label]
         if not unpack_embedding(embedding) or not identity: raise RuntimeError("模型未生成可用的音频特征 / no usable audio feature")
+        if label not in GENRES: label=UNKNOWN
+        if not np.isfinite(prob) or not 0<=prob<=1:label,prob=UNKNOWN,0.
+        t.style_analysis_version,t.style_model_genre,t.style_model_score=STYLE_VERSION,label,float(prob)
+        if not t.manual_genre and (t.genre==UNKNOWN or "文件夹" in t.genre_source or t.genre_source.startswith("AI")):
+            if label!=UNKNOWN:
+                t.genre,t.genre_source=label,f"AI AudioSet 模型分数 {prob:.0%}"
+                t.genre_tags=[label]
+            elif t.genre_source.startswith("AI"):
+                t.genre,t.genre_source,t.genre_tags=UNKNOWN,"待识别",[]
+
         t.audio_embedding,t.embedding_model,t.ai_error=embedding,identity,""
     except Exception as e:
         # Old features are retained if present, but never attributed to the new model.
@@ -223,14 +237,12 @@ class LocalGenreModel:
             if np.isfinite(vector).all() and norm>1e-12: vectors.append(vector/norm)
             section={};count+=1
             for idx,prob in enumerate(probs):
-                label=classify_text(self.model.config.id2label.get(idx,""))
+                label=ast_label(self.model.config.id2label.get(idx,""))
                 if label!=UNKNOWN: section[label]=max(section.get(label,0.),prob)
             for label,prob in section.items(): scores[label]=scores.get(label,0.)+prob
         embedding=pack_embedding(np.mean(vectors,axis=0)) if vectors else ""
-        if not scores: return UNKNOWN,0.,embedding
-        label,prob=max(scores.items(),key=lambda item:item[1])
-        prob/=max(1,count)
-        return (label if prob>=.35 else UNKNOWN),prob,embedding
+        label,prob=ast_choice(scores,count)
+        return label,prob,embedding
     def predict(self,path,duration):
         # Retain the old two-value API for existing callers.
         label,prob,_=self.analyze_content(path,duration)

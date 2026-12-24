@@ -18,8 +18,101 @@ public struct LiveVisualSample: Equatable, Sendable {
 }
 
 public enum LiveVisualTransport: Equatable, Sendable { case playing, stopped, unknown }
+/// Software mixer output evidence only. Positive output requires a verified
+/// signal and verified open output route, not a playing button or a meter
+/// whose pre/post-fader semantics are unknown. External hardware remains unknown.
+public enum LiveVisualOutput: Equatable, Sendable { case audible, silent, unknown }
+
+/// Mixer evidence is independent of play transport. A closed, positively
+/// identified software route can establish silence even if a deck is running.
+/// A visible track meter alone is not post-fader output.
+public struct LiveMixerSample: Equatable, Sendable {
+    public enum Route: Equatable, Sendable { case open, closed, unknown }
+    public let identity:String
+    public let wallTime:Double
+    public let route:Route
+    public let softwareMixerVerified:Bool
+    public let signalPresent:Bool
+    public init(identity:String,wallTime:Double,route:Route,softwareMixerVerified:Bool,signalPresent:Bool) {
+        self.identity=identity;self.wallTime=wallTime;self.route=route
+        self.softwareMixerVerified=softwareMixerVerified;self.signalPresent=signalPresent
+    }
+}
+
+/// Pure validation for a *future* live-calibrated software mixer observer.
+/// Static screenshots and estimated knob positions cannot set the required
+/// calibration or mode flags. No screen action, playback or hardware inference.
+public enum LiveMixerGeometry {
+    public enum Axis: Sendable { case horizontal, vertical }
+    public enum Position: Equatable, Sendable { case minimum, maximum, interior, unknown }
+
+    /// Validate a distinct slider rail, tick sequence and knob against known
+    /// end positions. Axis coordinates are in image pixels, and the direction
+    /// (which endpoint is minimum) must already have been verified by a real
+    /// mode-specific calibration. Neither a decorative meter nor an estimate
+    /// of a near-zero slider is proof of a fully closed route.
+    public static func position(rail:CGRect,knob:CGRect,axis:Axis,minimum:Double,maximum:Double,
+                                verifiedCalibration:Bool,independentTickCount:Int)->Position {
+        guard verifiedCalibration,independentTickCount>=4,
+              !rail.isNull,!rail.isInfinite,!knob.isNull,!knob.isInfinite,
+              rail.width>0,rail.height>0,knob.width>0,knob.height>0,
+              minimum.isFinite,maximum.isFinite else { return .unknown }
+        let along:Double,across:Double,railAlong:Double,railAcross:Double
+        let railStart:Double,railEnd:Double,knobAcross:Double,knobCenterAcross:Double
+        switch axis {
+        case .horizontal:
+            along=Double(knob.midX);across=Double(rail.midY)
+            railAlong=Double(rail.width);railAcross=Double(rail.height)
+            railStart=Double(rail.minX);railEnd=Double(rail.maxX)
+            knobAcross=Double(knob.height);knobCenterAcross=Double(knob.midY)
+        case .vertical:
+            along=Double(knob.midY);across=Double(rail.midX)
+            railAlong=Double(rail.height);railAcross=Double(rail.width)
+            railStart=Double(rail.minY);railEnd=Double(rail.maxY)
+            knobAcross=Double(knob.width);knobCenterAcross=Double(knob.midX)
+        }
+        guard railAlong>=80,railAlong>=railAcross*6,
+              knobAcross>=railAcross,knobAcross<=railAlong*0.35,
+              abs(knobCenterAcross-across)<=max(1,railAcross*0.5),
+              abs(maximum-minimum)>=railAlong*0.75,
+              min(minimum,maximum)>=railStart-1,max(minimum,maximum)<=railEnd+1,
+              along>=min(minimum,maximum)-0.5,along<=max(minimum,maximum)+0.5
+        else { return .unknown }
+        if abs(along-minimum)<=0.5 { return .minimum }
+        if abs(along-maximum)<=0.5 { return .maximum }
+        // Near endpoints, localization uncertainty means neither full closure
+        // nor an open path can be asserted.
+        guard abs(along-minimum)>2,abs(along-maximum)>2 else { return .unknown }
+        return .interior
+    }
+
+    /// Software mode and fader assignment must be verified independently
+    /// from pixels. The crossfader's output state is an independently
+    /// calibrated route (including reverse/curve/THRU); mere position cannot
+    /// establish it. Channel endpoint closure dominates, otherwise both
+    /// routes must be positively known to permit signal.
+    public static func route(softwareMixerVerified:Bool,bothChannelsVerified:Bool,
+                             channel:Position,crossfader:LiveMixerSample.Route)->LiveMixerSample.Route {
+        guard softwareMixerVerified,bothChannelsVerified else { return .unknown }
+        if channel == .minimum || crossfader == .closed { return .closed }
+        if (channel == .maximum || channel == .interior) && crossfader == .open { return .open }
+        return .unknown
+    }
+}
 
 public enum LivePlaybackEvidence {
+    public static func output(_ samples:[LiveMixerSample])->LiveVisualOutput {
+        guard samples.count>=3 else { return .unknown }
+        let frames=Array(samples.suffix(3))
+        guard !frames[0].identity.isEmpty,Set(frames.map(\.identity)).count==1,
+              frames.allSatisfy({$0.softwareMixerVerified && $0.wallTime.isFinite}),
+              (0.7...5.5).contains(frames[1].wallTime-frames[0].wallTime),
+              (0.7...5.5).contains(frames[2].wallTime-frames[1].wallTime) else { return .unknown }
+        if frames.allSatisfy({$0.route == .closed}) { return .silent }
+        if frames.allSatisfy({$0.route == .open && $0.signalPresent}) { return .audible }
+        return .unknown
+    }
+
     /// Three consistent frames of positively identified transport state.
     /// A visible, verified play glyph/control is direct transport evidence;
     /// a missing platter clock is not contradictory evidence. Visible clocks
@@ -223,15 +316,16 @@ extension LivePlaybackEvidence {
 /// Missing observations are never treated as ejections or load events.
 public struct LiveReferenceTracker: Sendable {
     public enum Reason: String, Equatable, Sendable {
-        case playing, lastLoaded, soleLoaded, verifiedLoaded, manual
+        case playing, audible, lastLoaded, soleLoaded, verifiedLoaded, manual
     }
     public struct Observation: Equatable, Sendable {
         public let number:Int
         public let identity:String?
         public let emptyVerified:Bool
         public let transport:LiveVisualTransport
-        public init(number:Int,identity:String?,emptyVerified:Bool,transport:LiveVisualTransport) {
-            self.number=number;self.identity=identity;self.emptyVerified=emptyVerified;self.transport=transport
+        public let output:LiveVisualOutput
+        public init(number:Int,identity:String?,emptyVerified:Bool,transport:LiveVisualTransport,output:LiveVisualOutput = .unknown) {
+            self.number=number;self.identity=identity;self.emptyVerified=emptyVerified;self.transport=transport;self.output=output
         }
     }
     public struct Choice: Equatable, Sendable {
@@ -239,92 +333,46 @@ public struct LiveReferenceTracker: Sendable {
         public let identity:String
         public let reason:Reason
     }
-    private enum Known: Equatable, Sendable { case empty;case loaded(String) }
-    private var known:[Int:Known]=[:]
-    private var lastLoaded:Choice?
+    private var selected:Choice?
     public init() {}
-    public mutating func reset() { known=[:];lastLoaded=nil }
+    public mutating func reset() { selected=nil }
 
-    public mutating func choose(_ observations:[Observation],manual:Int?=nil,currentSessionVerified:Bool=false,recordedLastLoaded:Int?=nil) -> Choice? {
+    /// A load, even the most recent open DB row, never triggers automatic
+    /// recommendation. Once selected, a positively playing deck remains the
+    /// reference through overlapping playback. Switch only after the former
+    /// deck is positively stopped/ejected and the other is positively playing.
+    /// Unknown transport and ambiguous startup are not transitions.
+    public mutating func choose(_ observations:[Observation],manual:Int?=nil,currentSessionVerified:Bool=false,
+                                recordedLastLoaded:Int?=nil) -> Choice? {
         let valid=observations.filter { $0.number==1 || $0.number==2 }
         guard Set(valid.map(\.number)).count==valid.count else { return nil }
-        var changes:[Choice]=[]
-        for obs in valid {
-            if obs.emptyVerified,obs.identity==nil {
-                known[obs.number] = .empty
-                if lastLoaded?.number==obs.number { lastLoaded=nil }
-            } else if let id=obs.identity,!id.isEmpty,!obs.emptyVerified {
-                let value=Known.loaded(id)
-                if let old=known[obs.number],old != value {
-                    if case let .loaded(previous)=old,Self.sameDisplay(previous,id) {
-                        // Changing layout can reveal or clip the same text.
-                        // Never invent a load event from such a display change.
-                        if lastLoaded?.number==obs.number,lastLoaded?.identity==previous {
-                            lastLoaded = .init(number:obs.number,identity:id,reason:.lastLoaded)
-                        }
-                    } else {
-                        changes.append(.init(number:obs.number,identity:id,reason:.lastLoaded))
-                    }
-                }
-                known[obs.number]=value
-                if lastLoaded?.number==obs.number,lastLoaded?.identity != id { lastLoaded=nil }
-            }
-        }
-        // Two simultaneous observations cannot establish relative load order.
-        if changes.count==1 { lastLoaded=changes[0] }
-        else if changes.count>1 { lastLoaded=nil }
-
         let loaded=valid.filter { $0.identity?.isEmpty==false && !$0.emptyVerified }
         if let manual {
             guard let o=loaded.first(where:{$0.number==manual}),let id=o.identity else { return nil }
             return .init(number:o.number,identity:id,reason:.manual)
         }
-        let players=loaded.filter { $0.transport == .playing }
-        if players.count==1,let o=players.first,let id=o.identity,
-           valid.contains(where:{$0.number != o.number && ($0.transport == .stopped || $0.emptyVerified)}) {
-            return .init(number:o.number,identity:id,reason:.playing)
+        let players=loaded.filter {
+            $0.output != .silent && ($0.output == .audible || $0.transport == .playing)
         }
-        // An open current-session database snapshot can establish load
-        // sequence even when both decks were loaded before the observer
-        // started. This does not establish playback or mixer audibility.
-        if currentSessionVerified {
-            if let n=recordedLastLoaded,let o=loaded.first(where:{$0.number==n}),let id=o.identity {
-                return .init(number:n,identity:id,reason:.lastLoaded)
-            }
-        } else if let last=lastLoaded,loaded.contains(where:{$0.number==last.number && $0.identity==last.identity}) { return last }
-        // One loaded header and a positively observed empty opposite deck are
-        // enough for a pre-play reference, but not evidence of last load order.
-        if loaded.count==1,let only=loaded.first,let id=only.identity {
-            let otherEmpty=valid.contains(where:{$0.number != only.number && $0.emptyVerified})
-            return .init(number:only.number,identity:id,reason:otherEmpty ? .soleLoaded : .verifiedLoaded)
+        func choice(_ o:Observation)->Choice? {
+            guard let id=o.identity else { return nil }
+            return .init(number:o.number,identity:id,reason:o.output == .audible ? .audible : .playing)
         }
-        return nil
-    }
-
-    /// Solely suppress false load events when layouts show the same visible
-    /// prefix with an explicit ellipsis. The library worker still must
-    /// independently verify unique track identity before generating matches.
-    private static func sameDisplay(_ left:String,_ right:String)->Bool {
-        if left==right { return true }
-        let a=left.components(separatedBy:"|"),b=right.components(separatedBy:"|")
-        guard a.count==2,b.count==2 else { return false }
-        func normalize(_ value:String)->String {
-            value.precomposedStringWithCompatibilityMapping.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        if let previous=selected,
+           let sameDeck=players.first(where:{$0.number==previous.number}),
+           let stillPlaying=choice(sameDeck) {
+            // While the previous deck is positively outputting, or merely
+            // running with unknown mixer state, do not follow a cue/overlap.
+            selected=stillPlaying;return stillPlaying
         }
-        func visible(_ value:String)->(String,Bool) {
-            let text=normalize(value)
-            if text.hasSuffix("...") { return (String(text.dropLast(3)).trimmingCharacters(in:.whitespaces),true) }
-            if text.hasSuffix("…") { return (String(text.dropLast()).trimmingCharacters(in:.whitespaces),true) }
-            return (text,false)
-        }
-        func equivalent(_ x:String,_ y:String)->Bool {
-            let (p,px)=visible(x),(q,qx)=visible(y)
-            if p==q { return true }
-            if px,p.filter({$0.isLetter || $0.isNumber}).count>=8,q.hasPrefix(p) { return true }
-            if qx,q.filter({$0.isLetter || $0.isNumber}).count>=8,p.hasPrefix(q) { return true }
-            return false
-        }
-        return (normalize(a[0])==normalize(b[0]) && equivalent(a[1],b[1])) ||
-               (normalize(a[1])==normalize(b[1]) && equivalent(a[0],b[0]))
+        guard players.count==1,let candidate=players.first,let next=choice(candidate),
+              let opposite=valid.first(where:{$0.number != next.number}) else { return nil }
+        let outputHandoff=candidate.output == .audible && (opposite.output == .silent || opposite.emptyVerified || opposite.transport == .stopped)
+        // If output/fader visibility is unavailable, only positively stopped
+        // or ejected former transport permits a conservative handoff. This
+        // choice is explicitly labeled playing rather than audible.
+        let transportHandoff=candidate.transport == .playing && (opposite.emptyVerified || opposite.transport == .stopped)
+        guard outputHandoff || transportHandoff else { return nil }
+        selected=next;return next
     }
 }

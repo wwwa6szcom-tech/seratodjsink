@@ -262,3 +262,47 @@ class CategoriesTests(TestCase):
         self.assertEqual(unverified["current_session_played"],set())
         # Open session evidence is never treated as historic or dormant.
         self.assertNotIn(b,unverified["dormant"])
+
+
+    def test_cold_generation_budget_exceeds_old_2_5_second_cutoff(self):
+        a=self.asset("A");b=self.asset("B",added=NOW-DAY)
+        s=self.session(1);self.event("A",1,s);self.event("B",1,s+60,deck="2")
+        mem=CategoryMemory();clock=[100.]
+        build=mem._build_history
+        def cold_build(*args,**kwargs):
+            clock[0]+=3.
+            return build(*args,**kwargs)
+        # On a cold database, advancing past the previous 2.5 s limit must
+        # still permit a complete bounded first-generation result.
+        with patch("shadyflow.history_categories.time.monotonic",side_effect=lambda:clock[0]), \
+             patch.object(mem,"_build_history",side_effect=cold_build):
+            result=self.query(a,memory=mem,index_identity="cold")
+            self.assertEqual(result["state"],"ready")
+            self.assertEqual(result["habits"][b]["count"],1)
+            self.assertEqual(mem.build_count,1)
+
+    def test_interrupted_history_keeps_only_complete_date_metadata_and_reuses_it(self):
+        a=self.asset("A");b=self.asset("B",added=NOW-DAY)
+        s=self.session(1);self.event("A",1,s);self.event("B",1,s+60,deck="2")
+        mem=CategoryMemory()
+        with patch.object(mem,"_build_history",side_effect=TimeoutError):
+            partial=self.query(a,memory=mem,index_identity="cold")
+        self.assertEqual(partial["state"],"deadline")
+        self.assertEqual(set(partial["new"]),{b})
+        self.assertEqual(partial["habits"],{})
+        self.assertEqual(partial["dormant"],{})
+        self.assertEqual(mem.build_count,0)
+        self.assertEqual(mem.metadata_build_count,1)
+        # Retry the complete history independently; no re-read of asset rows.
+        with patch.object(mem,"_build_metadata",side_effect=AssertionError("asset metadata already verified")):
+            done=self.query(a,memory=mem,index_identity="cold")
+        self.assertEqual(done["state"],"ready")
+        self.assertEqual(done["habits"][b]["count"],1)
+        self.assertEqual(mem.build_count,1)
+        self.assertEqual(mem.metadata_build_count,1)
+
+    def test_explicit_deadline_stays_hard(self):
+        self.asset("A")
+        r=self.query(deadline_seconds=0)
+        self.assertEqual(r["state"],"deadline")
+        self.assertEqual(r["new"],{})

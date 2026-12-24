@@ -45,6 +45,47 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         XCTAssertEqual(recovered ?? -1,1.2,accuracy:0.001)
 
     }
+    func testSoftwareMixerOutputNeedsVerifiedRouteAndThreeFreshSamples() {
+        func samples(_ route:LiveMixerSample.Route,_ verified:Bool,_ signal:Bool,
+                     interval:Double=2)->[LiveMixerSample] {
+            (0..<3).map { .init(identity:"db:1",wallTime:Double($0)*interval,
+                                 route:route,softwareMixerVerified:verified,signalPresent:signal) }
+        }
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.closed,true,true)),.silent)
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.open,true,true)),.audible)
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.open,true,false)),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.unknown,true,true)),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.closed,false,true)),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.open,false,true)),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.output(samples(.open,true,true,interval:12)),.unknown)
+    }
+    func testMixerGeometryRequiresActualCalibrationAndDistinctSlider() {
+        let rail=CGRect(x:100,y:20,width:4,height:100)
+        let minimum=CGRect(x:92,y:114,width:20,height:8)
+        let maximum=CGRect(x:92,y:18,width:20,height:8)
+        let nearMinimum=CGRect(x:92,y:112.7,width:20,height:8)
+        func read(_ knob:CGRect,_ calibrated:Bool=true,_ ticks:Int=8)->LiveMixerGeometry.Position {
+            LiveMixerGeometry.position(rail:rail,knob:knob,axis:.vertical,minimum:118,maximum:22,
+                                       verifiedCalibration:calibrated,independentTickCount:ticks)
+        }
+        XCTAssertEqual(read(minimum),.minimum)
+        XCTAssertEqual(read(maximum),.maximum)
+        XCTAssertEqual(read(nearMinimum),.unknown)
+        XCTAssertEqual(read(minimum,false),.unknown)
+        XCTAssertEqual(read(minimum,true,2),.unknown)
+        XCTAssertEqual(read(minimum.offsetBy(dx:15,dy:0)),.unknown)
+        XCTAssertEqual(read(CGRect(x:92,y:65,width:20,height:8)),.interior)
+        XCTAssertEqual(LiveMixerGeometry.route(softwareMixerVerified:false,bothChannelsVerified:true,
+                                               channel:.minimum,crossfader:.closed),.unknown)
+        XCTAssertEqual(LiveMixerGeometry.route(softwareMixerVerified:true,bothChannelsVerified:false,
+                                               channel:.minimum,crossfader:.closed),.unknown)
+        XCTAssertEqual(LiveMixerGeometry.route(softwareMixerVerified:true,bothChannelsVerified:true,
+                                               channel:.minimum,crossfader:.unknown),.closed)
+        XCTAssertEqual(LiveMixerGeometry.route(softwareMixerVerified:true,bothChannelsVerified:true,
+                                               channel:.interior,crossfader:.unknown),.unknown)
+        XCTAssertEqual(LiveMixerGeometry.route(softwareMixerVerified:true,bothChannelsVerified:true,
+                                               channel:.interior,crossfader:.open),.open)
+    }
     func testModeAwareDualDeckGeometry() {
         XCTAssertEqual(LiveVisualLayout.identify(left:0.297,right:0.661,mode:.vertical),.vertical)
         XCTAssertEqual(LiveVisualLayout.identify(left:0.243,right:0.716,mode:.horizontal),.horizontal)
@@ -108,59 +149,51 @@ final class LiveReferenceTrackerTests:XCTestCase {
     private func deck(_ number:Int,_ id:String?=nil,_ state:LiveVisualTransport = .unknown,empty:Bool=false)->LiveReferenceTracker.Observation {
         .init(number:number,identity:id,emptyVerified:empty,transport:state)
     }
-    func testKnownLoadBeforePlaybackAndActualPlaybackPriority() {
+    func testCandidateChurnPausedAndOverlapOnlySwitchesAfterStop() {
         var t=LiveReferenceTracker()
         XCTAssertNil(t.choose([deck(1,empty:true),deck(2,empty:true)]))
-        let loaded=t.choose([deck(1,"A|Artist A",.stopped),deck(2,empty:true)])
-        XCTAssertEqual(loaded?.number,1)
-        XCTAssertEqual(loaded?.reason,.lastLoaded)
-        let second=t.choose([deck(1,"A|Artist A",.playing),deck(2,"B|Artist B",.stopped)])
-        XCTAssertEqual(second?.number,1)
-        XCTAssertEqual(second?.reason,.playing)
-        let both=t.choose([deck(1,"A|Artist A",.playing),deck(2,"B|Artist B",.playing)])
-        XCTAssertEqual(both?.number,2)
-        XCTAssertEqual(both?.reason,.lastLoaded)
+        XCTAssertNil(t.choose([deck(1,"A",.stopped),deck(2,empty:true)]))
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,empty:true)])?.number,1)
+        for id in ["B","C","D"] {
+            XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,id,.stopped)])?.number,1)
+            XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,id)])?.number,1)
+        }
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,"D",.playing)])?.number,1)
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,"D",.playing)])?.number,1)
+        // Missing transport does not prove old deck stopped.
+        XCTAssertNil(t.choose([deck(1,"A"),deck(2,"D",.playing)]))
+        XCTAssertEqual(t.choose([deck(1,"A",.stopped),deck(2,"D",.playing)])?.number,2)
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,"D",.playing)])?.number,2)
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,empty:true)])?.number,1)
     }
-    func testIndependentHeadersAndManualChoice() {
-        var t=LiveReferenceTracker()
-        let one=t.choose([deck(1,"A|Artist A"),deck(2)])
-        XCTAssertEqual(one?.number,1)
-        XCTAssertEqual(one?.reason,.verifiedLoaded)
-        XCTAssertNil(t.choose([deck(1,"A|Artist A"),deck(2,"B|Artist B")]))
-        XCTAssertEqual(t.choose([deck(1,"A|Artist A"),deck(2,"B|Artist B")],manual:2)?.reason,.manual)
-        XCTAssertNil(t.choose([deck(1,"A|Artist A"),deck(2)],manual:2))
-    }
-    func testUnreadableDoesNotInventEjectOrLoadAndLayoutClipDoesNotInventLoad() {
-        var t=LiveReferenceTracker()
-        _=t.choose([deck(1,empty:true),deck(2,empty:true)])
-        _=t.choose([deck(1,"A|Long Artist Name"),deck(2,empty:true)])
-        _=t.choose([deck(1,"A|Long Artist Name"),deck(2,"B|Other Artist")])
-        XCTAssertNil(t.choose([deck(1),deck(2)]))
-        let clipped=t.choose([deck(1,"A|Long Artist..."),deck(2,"B|Other Artist")])
-        XCTAssertEqual(clipped?.number,2)
-        XCTAssertEqual(clipped?.reason,.lastLoaded)
-        t.reset()
-        XCTAssertNil(t.choose([deck(1,"A|Long Artist..."),deck(2,"B|Other Artist")]))
-    }
-    func testCurrentSessionRecordedOrderWorksImmediatelyAndDoesNotInventPlayback() {
+    func testLoadedRowsNeverInventPlaybackEvenWithRecordedOrder() {
         var t=LiveReferenceTracker()
         let both=[deck(1,"db:old"),deck(2,"db:new")]
-        let loaded=t.choose(both,currentSessionVerified:true,recordedLastLoaded:2)
-        XCTAssertEqual(loaded?.number,2)
-        XCTAssertEqual(loaded?.reason,.lastLoaded)
-        // A verified actual playing transport still has priority.
-        let played=t.choose([deck(1,"db:old",.playing),deck(2,"db:new",.stopped)],
-                            currentSessionVerified:true,recordedLastLoaded:2)
-        XCTAssertEqual(played?.number,1)
-        XCTAssertEqual(played?.reason,.playing)
+        XCTAssertNil(t.choose(both,currentSessionVerified:true,recordedLastLoaded:2))
+        XCTAssertNil(t.choose([deck(1,"db:old"),deck(2,empty:true)],currentSessionVerified:true,recordedLastLoaded:1))
+        XCTAssertNil(t.choose([deck(1,"db:old",.playing),deck(2,"db:new")]))
+        XCTAssertNil(t.choose([deck(1,"db:old",.playing),deck(2,"db:new",.playing)]))
         XCTAssertEqual(t.choose(both,manual:1,currentSessionVerified:true,recordedLastLoaded:2)?.reason,.manual)
-        // Ejection removes the old row as a reference; empty on both means none.
-        XCTAssertNil(t.choose([deck(1,empty:true),deck(2,empty:true)],currentSessionVerified:true))
     }
-    func testSimultaneousLoadsHaveNoKnownOrder() {
+    func testUnknownTransportOrBothPausedWaitAndResetClearsEstablishedDeck() {
         var t=LiveReferenceTracker()
-        _=t.choose([deck(1,empty:true),deck(2,empty:true)])
-        XCTAssertNil(t.choose([deck(1,"A|Artist A"),deck(2,"B|Artist B")]))
-        XCTAssertNil(t.choose([deck(1,"A|Artist A",.playing),deck(2,"B|Artist B",.playing)]))
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,"B",.stopped)])?.number,1)
+        XCTAssertNil(t.choose([deck(1,"A"),deck(2,"B")]))
+        XCTAssertNil(t.choose([deck(1,"A",.stopped),deck(2,"B",.stopped)]))
+        XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,"B",.playing)])?.number,1)
+        t.reset()
+        XCTAssertNil(t.choose([deck(1,"A",.playing),deck(2,"B",.playing)]))
+    }
+    func testObservedSoftwareOutputCanHandoffWhileBothTransportsRun() {
+        var t=LiveReferenceTracker()
+        func mixer(_ n:Int,_ id:String,_ output:LiveVisualOutput)->LiveReferenceTracker.Observation {
+            .init(number:n,identity:id,emptyVerified:false,transport:.playing,output:output)
+        }
+        XCTAssertEqual(t.choose([mixer(1,"A",.audible),mixer(2,"B",.silent)])?.reason,.audible)
+        XCTAssertEqual(t.choose([mixer(1,"A",.audible),mixer(2,"B",.audible)])?.number,1)
+        XCTAssertEqual(t.choose([mixer(1,"A",.unknown),mixer(2,"B",.audible)])?.number,1)
+        XCTAssertNil(t.choose([mixer(1,"A",.silent),mixer(2,"B",.unknown)]))
+        XCTAssertEqual(t.choose([mixer(1,"A",.silent),mixer(2,"B",.audible)])?.number,2)
+        XCTAssertEqual(t.choose([mixer(1,"A",.audible),mixer(2,"B",.audible)])?.number,2)
     }
 }

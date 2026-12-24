@@ -264,10 +264,11 @@ struct NativeSkinPanel: View {
     @State private var exampleTracks = true
     @State private var sharedPlatter: SharedPlatter = .none
     @State private var importError: String?
-    private let panel = Color(themeHex: "#111216")
-    private let canvas = Color(themeHex: "#0B0C0E")
+    @Environment(\.colorScheme) private var scheme
+    private var panel: Color { scheme == .dark ? Color(themeHex: "#111216") : .white }
+    private var canvas: Color { scheme == .dark ? Color(themeHex: "#0B0C0E") : Color(themeHex: "#F5F5F7") }
     private let red = Color(themeHex: "#EF1744")
-    private let separator = Color.white.opacity(0.12)
+    private let separator = Color.primary.opacity(0.12)
 
     private enum SharedPlatter: String, CaseIterable {
         case none, left, right
@@ -681,7 +682,7 @@ struct NativeSkinPanel: View {
             Text(t("只备份本机实际加载的已验证引用缓存，不导入外部缓存、不修改签名应用或绕过 Qt 校验。初次建立原生引用仍需一次准备；其他未验证的主题色等不属于此还原范围。",
                    "Only snapshot locally active verified reference caches. No foreign cache import, app bundle changes or validation bypass. First-time reference preparation is still required; unverified accent and other assets are outside this restore scope."))
                 .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-        }.padding(10).background(Color.white.opacity(0.035),in:RoundedRectangle(cornerRadius:7))
+        }.padding(10).background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:7))
     }
 
     private func capability(_ title: String, _ available: Bool) -> some View {

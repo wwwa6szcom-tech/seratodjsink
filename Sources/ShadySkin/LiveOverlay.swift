@@ -6,7 +6,7 @@ import AppKit
 /// Serato and Stage Manager still needs on-device validation.
 final class LivePanel: NSPanel {
     init() {
-        super.init(contentRect:NSRect(x:0,y:0,width:360,height:320),
+        super.init(contentRect:NSRect(x:0,y:0,width:425,height:570),
                    styleMask:[.borderless,.nonactivatingPanel],
                    backing:.buffered,defer:false)
         isFloatingPanel=true
@@ -37,7 +37,7 @@ struct LiveOverlayView: View {
     @ObservedObject var model: LiveSessionModel
     let english: Bool
     private let red=Color(red:0.98,green:0.18,blue:0.26)
-    private let panel=Color(red:0.045,green:0.045,blue:0.055)
+    private var panel: Color { model.overlayDark ? Color(red:0.045,green:0.045,blue:0.055) : .white }
     private func t(_ zh:String,_ en:String)->String { english ? en : zh }
     private func brief(_ value:String)->String {
         let parts=value.components(separatedBy:" / ")
@@ -50,62 +50,84 @@ struct LiveOverlayView: View {
                 Button { model.collapsed=false } label: {
                     ZStack(alignment:.topTrailing) {
                         Circle().fill(panel.opacity(0.96))
-                        if let url=Bundle.main.url(forResource:"AppIcon",withExtension:"icns"),
-                           let icon=NSImage(contentsOf:url) {
-                            Image(nsImage:icon).resizable().aspectRatio(contentMode:.fit).padding(5).clipShape(Circle())
-                        } else { Text("NB").font(.system(size:20,weight:.black)).foregroundStyle(red).frame(maxWidth:.infinity,maxHeight:.infinity) }
+                        Text("NB").font(.system(size:20,weight:.black)).foregroundStyle(red).frame(maxWidth:.infinity,maxHeight:.infinity)
                         Circle().fill(model.referenceDeck != nil && !model.referenceStale ? Color.green : Color.orange).frame(width:8,height:8).padding(7)
                     }.overlay(Circle().strokeBorder(red,lineWidth:1.4)).frame(width:58,height:58)
                 }.buttonStyle(.plain).help(t("展开演出浮窗","Expand performance overlay"))
             } else { expanded }
-        }.preferredColorScheme(.dark).frame(maxWidth:.infinity,maxHeight:.infinity)
+        }.environment(\.colorScheme, model.overlayDark ? .dark : .light).frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 
     private var expanded: some View {
         VStack(alignment:.leading,spacing:6) {
             HStack(spacing:8) {
-                Image(systemName:"waveform").foregroundStyle(red)
+                Text("NB").font(.system(size:15,weight:.black)).foregroundStyle(red)
                 Text(t("DJ NB · 演出浮窗","DJ NB · Live")).font(.caption.weight(.bold))
                 Spacer()
+                iconButton(model.overlayDark ? "sun.max" : "moon",t("黑白外观切换","Toggle light or dark appearance")) { model.overlayDark.toggle() }
                 iconButton(model.pinned ? "pin.fill" : "pin",model.pinned ? t("取消置顶","Unpin") : t("置顶","Pin")) { model.pinned.toggle() }
                 iconButton("circle",t("切换为圆球显示（点击圆球展开）","Switch to circle mode (click to expand)")) { model.collapsed=true }
             }
             if let a=model.referenceDeck {
                 HStack(spacing:7) {
                     RoundedRectangle(cornerRadius:2).fill(model.referenceStale ? Color.orange : red).frame(width:3)
+                    LocalAlbumArtworkView(path:model.referenceGenre?.artworkFile,size:50)
                     VStack(alignment:.leading,spacing:3) {
                         Text("DECK \(a.number) · \(brief(model.referenceLabel))").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         Text(a.title).font(.caption.weight(.bold)).lineLimit(1)
                         Text(a.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        if let style=model.referenceGenre {
+                            SongGenreBadge(value:style.label(english),source:style.genreSource)
+                        }
                     }
                     Spacer(minLength:3)
                     Text((a.bpm.map{String(format:"%.0f BPM",$0)} ?? "—") + (a.key.isEmpty ? "" : " · "+a.key))
                         .font(.caption2.monospacedDigit()).foregroundStyle(.primary)
-                }.padding(7).background(Color.white.opacity(0.06),in:RoundedRectangle(cornerRadius:7))
+                }.padding(7).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:7))
             } else {
                 Text(brief(model.status)).font(.caption2).lineLimit(2).foregroundStyle(.secondary)
+            }
+            if let title=model.previousTrackTitle {
+                HStack(spacing:7) {
+                    LocalAlbumArtworkView(path:model.previousTrackArtwork,size:28)
+                    VStack(alignment:.leading,spacing:1) {
+                        Text(t("上一首","Previous")+(!model.previousTrackIsObserved ? t(" · Serato 记录"," · Serato record") : ""))
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(title+(model.previousTrackArtist.map { " · "+$0 } ?? ""))
+                            .font(.caption.weight(.medium)).lineLimit(1)
+                    }
+                    Spacer(minLength:0)
+                }.padding(.vertical,3)
             }
             HStack(spacing:5) {
                 referenceButton(nil,t("自动","Auto"))
                 referenceButton(1,"DECK 1")
                 referenceButton(2,"DECK 2")
                 Spacer(minLength:0)
+                Button { model.togglePlayedHistory() } label:{
+                    Label(model.showPlayedHistory ? t("返回推荐","Back") : t("本场已播","Played")+(model.sessionRecordedCount.map { " "+String($0) } ?? ""),systemImage:model.showPlayedHistory ? "chevron.backward" : "clock.arrow.circlepath")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal,6).padding(.vertical,4)
+                        .background(model.showPlayedHistory ? red.opacity(0.24) : Color.primary.opacity(0.08),in:RoundedRectangle(cornerRadius:4))
+                }.buttonStyle(.plain)
             }
             HStack(spacing:0) {
                 ForEach(LiveCategory.allCases) { category in
                     Button {
-                        model.selectedCategory=category
+                        model.showPlayedHistory=false;model.selectedCategory=category
                     } label: {
                         VStack(spacing:4) {
                             Text(category.label(english)).font(.caption2.weight(model.selectedCategory==category ? .semibold : .regular)).lineLimit(1)
-                                .foregroundStyle(model.selectedCategory==category ? Color.white : Color.secondary)
+                                .foregroundStyle(model.selectedCategory==category ? red : Color.secondary)
                             Rectangle().fill(model.selectedCategory==category ? red : .clear).frame(height:2)
                         }.frame(maxWidth:.infinity)
                     }.buttonStyle(.plain).help(category.explanation(english))
                 }
             }
             Divider()
-            if model.displayMatches.isEmpty {
+            if model.showPlayedHistory {
+                playedHistoryPanel
+            } else if model.displayMatches.isEmpty {
                 Text(brief(model.emptyCategoryText(english)))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -114,18 +136,27 @@ struct LiveOverlayView: View {
                     Text(t("推荐","Recommendations")+" · "+String(model.displayMatches.count))
                         .font(.caption2.weight(.semibold))
                     Spacer()
-                    Text(t("向下滚动查看更多","Scroll for more"))
-                        .font(.caption2).foregroundStyle(.secondary)
+                    Button { model.changeResultPage(-1) } label:{ Image(systemName:"chevron.left").font(.caption2.weight(.semibold)) }
+                        .buttonStyle(.plain).disabled(model.resultPage==0)
+                    Text("\(model.resultPage+1)/\(model.resultPageCount)").font(.caption2.monospacedDigit())
+                    Button { model.changeResultPage(1) } label:{ Image(systemName:"chevron.right").font(.caption2.weight(.semibold)) }
+                        .buttonStyle(.plain).disabled(model.resultPage+1>=model.resultPageCount)
                 }
                 ScrollView(.vertical,showsIndicators:true) {
                     LazyVStack(spacing:4) {
-                        ForEach(Array(model.displayMatches.enumerated()),id:\.offset){ index,track in
+                        ForEach(Array(model.visibleMatches.enumerated()),id:\.offset){ index,track in
                     HStack(spacing:5) {
-                        Text("\(index+1)").font(.caption2.weight(.semibold)).frame(width:15)
-                            .foregroundStyle(.secondary)
+                        LocalAlbumArtworkView(path:track.artworkFile,size:37)
                         VStack(alignment:.leading,spacing:2) {
                             Text(track.title).font(.caption.weight(.semibold)).lineLimit(1).help(track.title)
                             Text(track.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(track.artist)
+                            HStack(spacing:4) {
+                                SongGenreBadge(value:track.styleLabel(english),source:track.genreSource)
+                                if track.reason.hasPrefix("拓展推荐") {
+                                    Text(t("拓展","Explore")).font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                                        .help(track.reason)
+                                }
+                            }
                         }.frame(maxWidth:.infinity,alignment:.leading)
                         Text(track.bpm.map { String(format:"%.0f",$0)+" BPM" } ?? "—").font(.caption2.monospacedDigit())
                         Text(track.key.isEmpty ? "—" : track.key).font(.caption2.weight(.semibold)).foregroundStyle(red)
@@ -139,12 +170,12 @@ struct LiveOverlayView: View {
                         Button { model.copyAndSearch(track,fromOverlay:true) } label:{
                             Label(model.autoSearch ? t("复制并搜索","Find") : t("复制","Copy"),systemImage:model.autoSearch ? "magnifyingglass" : "doc.on.doc")
                                 .font(.caption2.weight(.semibold)).padding(.horizontal,6).padding(.vertical,5)
-                                .background(Color.white.opacity(0.09),in:RoundedRectangle(cornerRadius:4))
+                                .background(Color.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:4))
                         }.buttonStyle(.plain).disabled(model.referenceStale)
-                    }.padding(6).background(index==0 ? red.opacity(0.14) : Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:6))
+                    }.padding(7).background(index==0 && model.resultPage==0 ? red.opacity(0.14) : Color.primary.opacity(0.04),in:RoundedRectangle(cornerRadius:6))
                         }
                     }.padding(.trailing,3)
-                }.id((model.referenceDeck?.identity ?? "")+model.selectedCategory.rawValue).frame(maxHeight:.infinity)
+                }.id((model.referenceDeck?.identity ?? "")+model.selectedCategory.rawValue+"|"+String(model.resultPage)).frame(maxHeight:.infinity)
             }
             if !model.feedback.isEmpty {
                 Text(brief(model.feedback)).font(.caption2).foregroundStyle(.orange).lineLimit(2)
@@ -154,13 +185,47 @@ struct LiveOverlayView: View {
                 Text("\(Int(model.opacity*100))%").font(.caption2.monospacedDigit())
                 Slider(value:$model.opacity,in:0.3...1).tint(red)
                 if let count=model.sessionPlayedCount {
-                    Text(t("本场记录 ","Session ")+String(count)+t(" 首"," tracks")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                } else { Text(t("右上角切换","Mode: top right")).font(.caption2).foregroundStyle(.secondary) }
+                    Text(t("本场 ","Session ")+String(count)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Text(t("拖动调高","Resize")).font(.caption2).foregroundStyle(.secondary)
+                OverlayResizeGrip(currentHeight:model.overlayHeight) { value,finished in
+                    model.dragOverlayHeight(value,finished:finished)
+                }.frame(width:22,height:20)
+                    .help(t("拖拽调整浮窗高度","Drag to resize the overlay height"))
             }
         }
         .padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         .background(panel.opacity(0.95),in:RoundedRectangle(cornerRadius:12))
-        .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(red,lineWidth:1.2))
+        .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(Color.primary.opacity(0.18),lineWidth:1))
+    }
+
+    private var playedHistoryPanel:some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(t("本场已播（Serato 记录，最近 72 条）","Played this session (last 72 Serato records)"))
+                .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            if model.playedTracks.isEmpty {
+                Text(model.playedHistoryState=="ready" ? t("暂无已完成的播放记录","No completed plays yet") : t("等待核验当前演出记录","Waiting for verified session history"))
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else {
+                ScrollView(.vertical,showsIndicators:true) {
+                    LazyVStack(spacing:4) {
+                        ForEach(model.playedTracks) { track in
+                            HStack(spacing:7) {
+                                LocalAlbumArtworkView(path:track.artworkFile,size:33)
+                                VStack(alignment:.leading,spacing:2) {
+                                    Text(track.title).font(.caption.weight(.semibold)).lineLimit(1).help(track.title)
+                                    Text(track.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }.frame(maxWidth:.infinity,alignment:.leading)
+                                if let stamp=track.lastPlayedAt {
+                                    Text(Date(timeIntervalSince1970:stamp),format:.dateTime.hour().minute())
+                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }.padding(5).background(Color.primary.opacity(0.04),in:RoundedRectangle(cornerRadius:5))
+                        }
+                    }
+                }.frame(maxHeight:.infinity)
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
     }
 
     private func referenceButton(_ number:Int?,_ name:String)->some View {
@@ -168,8 +233,8 @@ struct LiveOverlayView: View {
         let enabled=number.map { deck in model.decks.contains(where:{$0.number==deck && $0.identity != nil && !$0.isStale}) } ?? true
         return Button { model.selectReferenceDeck(number) } label: {
             Text(name).font(.caption2.weight(.semibold)).padding(.horizontal,6).padding(.vertical,4)
-                .background(selected ? red.opacity(0.25) : Color.white.opacity(0.07),in:RoundedRectangle(cornerRadius:4))
-                .foregroundStyle(selected ? Color.white : Color.secondary)
+                .background(selected ? red.opacity(0.25) : Color.primary.opacity(0.07),in:RoundedRectangle(cornerRadius:4))
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
         }.buttonStyle(.plain).disabled(!enabled)
     }
 
@@ -177,5 +242,58 @@ struct LiveOverlayView: View {
         Button(action:action) {
             Image(systemName:icon).font(.system(size:12,weight:.semibold)).foregroundStyle(.secondary)
         }.buttonStyle(.plain).help(help)
+    }
+}
+
+
+/// A real non-activating AppKit drag grip: do not let the panel's movable
+/// background steal this drag. Global mouse coordinates remain stable as
+/// the panel grows downward, and no key/focus change is required.
+@MainActor
+private struct OverlayResizeGrip:NSViewRepresentable {
+    let currentHeight:CGFloat
+    let change:(CGFloat,Bool)->Void
+    func makeNSView(context:Context)->Grip {
+        let view=Grip()
+        view.height=currentHeight;view.change=change
+        return view
+    }
+    func updateNSView(_ view:Grip,context:Context) {
+        view.height=currentHeight;view.change=change
+    }
+    final class Grip:NSView {
+        var height:CGFloat=570
+        var change:((CGFloat,Bool)->Void)?
+        private var origin:CGFloat?
+        private var initialHeight:CGFloat=0
+        override var mouseDownCanMoveWindow:Bool { false }
+        override func acceptsFirstMouse(for event:NSEvent?)->Bool { true }
+        override func resetCursorRects() {
+            addCursorRect(bounds,cursor:.resizeUpDown)
+        }
+        override func draw(_ dirtyRect:NSRect) {
+            NSColor.secondaryLabelColor.setStroke()
+            let path=NSBezierPath()
+            path.lineWidth=1.1
+            for i in 0..<3 {
+                let n=CGFloat(i)*4
+                path.move(to:NSPoint(x:bounds.maxX-3-n,y:3))
+                path.line(to:NSPoint(x:bounds.maxX-3,y:3+n))
+            }
+            path.stroke()
+        }
+        override func mouseDown(with event:NSEvent) {
+            origin=NSEvent.mouseLocation.y
+            initialHeight=height
+        }
+        override func mouseDragged(with event:NSEvent) {
+            guard let origin else { return }
+            change?(initialHeight+origin-NSEvent.mouseLocation.y,false)
+        }
+        override func mouseUp(with event:NSEvent) {
+            guard let origin else { return }
+            change?(initialHeight+origin-NSEvent.mouseLocation.y,true)
+            self.origin=nil
+        }
     }
 }

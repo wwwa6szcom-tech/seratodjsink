@@ -8,16 +8,20 @@ from array import array
 EXTS = {".mp3", ".wav", ".aif", ".aiff", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".alac"}
 UNKNOWN = "待确认"
 GENRE_RULES = [
+    ("Brazilian Funk", r"\b(?:baile[ -]?funk|brazilian[ -]?funk|funk carioca|funk brasileiro|favela funk|mandel[aã]o)\b"),
+    ("Latin Trap", r"\b(?:latin[ -]?trap|trap latino|trap en espa[nñ]ol)\b"),
+    ("Afro House", r"\bafro[ -]?house\b"),
+    ("Commercial Hip-Hop", r"\b(?:commercial|mainstream|club|pop)[ -]?(?:hip[ -]?hop|rap)\b"),
     ("G-Funk", r"\bg[ -]?funk\b"), ("Boom Bap", r"\bboom[ -]?bap\b"),
     ("Trap", r"\btrap\b"), ("Drill", r"\bdrill\b"),
-    ("Jersey Club", r"\bjersey(?: club)?\b"), ("Baltimore Club", r"\bbaltimore club\b"),
+    ("Jersey Club", r"\bjersey(?:[ -]club)?\b"), ("Baltimore Club", r"\bbaltimore[ -]club\b"),
     ("Afrobeats", r"\bafro[ -]?beats?\b|\bafropop\b"),
-    ("Amapiano", r"\bamapiano\b"), ("Dancehall", r"\bdancehall\b"),
-    ("Reggaeton", r"\breggaet[oó]n\b"), ("Latin", r"\blatin\b|\bsalsa\b|\bbachata\b"),
+    ("Amapiano", r"\bamapiano\b"), ("Dancehall", r"\bdancehall\b|\bragga\b"),
+    ("Reggaeton", r"\breggaet[oó]n\b|\bdembow\b"), ("Latin", r"\blatin\b|\bsalsa\b|\bbachata\b|\bmerengue\b"),
     ("R&B", r"\br\s*&\s*b\b|\brnb\b|rhythm and blues|\bneo[ -]?soul\b"),
     ("Hip-Hop", r"\bhip[ -]?hop\b|\brap\b|\bnew[ -]?school\b|\bold[ -]?school\b|嘻哈"),
     ("UK Garage", r"\buk garage\b|\b2[ -]?step\b|\bukg\b"),
-    ("Drum & Bass", r"\bdrum (?:and|&) bass\b|\bdnb\b|\bd&b\b"),
+    ("Drum & Bass", r"\bdrum (?:and|&) bass\b|\bdnb\b|\bd&b\b|\bjungle\b"),
     ("Techno", r"\btechno\b"), ("House", r"\bhouse\b"),
     ("Dubstep", r"\bdubstep\b"), ("EDM", r"\bedm\b|\belectronic\b|\bdance music\b|\btrance\b"),
     ("Disco / Funk", r"\bdisco\b|\bfunk\b"), ("Reggae", r"\breggae\b"),
@@ -27,16 +31,31 @@ GENRE_RULES = [
 ]
 GENRES = [g for g,_ in GENRE_RULES] + [UNKNOWN]
 def classify_many(text: str) -> list[str]:
-    return [genre for genre, pattern in GENRE_RULES if re.search(pattern, text.replace("_"," ").casefold())]
+    value=unicodedata.normalize("NFKC",str(text or "")).replace("_"," ").casefold()
+    result=[genre for genre,pattern in GENRE_RULES if re.search(pattern,value)]
+    # Compound scene names must not accidentally become a different style.
+    if any(g in result for g in ("Brazilian Funk","G-Funk")) and "Disco / Funk" in result:
+        result.remove("Disco / Funk")
+    if "Afro House" in result and "House" in result:result.remove("House")
+    if "Commercial Hip-Hop" in result and "Pop" in result:result.remove("Pop")
+    return result
 
 def classify_text(text: str) -> str:
     return next(iter(classify_many(text)), UNKNOWN)
 
+# Related grooves, not simply a common umbrella like "dance music".
 FAMILIES = [
-    {"Hip-Hop","G-Funk","Boom Bap","Trap","Drill","R&B"},
-    {"Jersey Club","Baltimore Club","UK Garage","House","EDM"},
-    {"Afrobeats","Amapiano","Dancehall","Reggaeton","Latin","Reggae"},
-    {"House","EDM","Techno","Dubstep","Drum & Bass","UK Garage"},
+    {"Hip-Hop","Commercial Hip-Hop","G-Funk","Boom Bap","Trap","Drill","R&B","Latin Trap"},
+    {"Jersey Club","Baltimore Club","Commercial Hip-Hop"},
+    {"Jersey Club","Baltimore Club","UK Garage"},
+    {"Afrobeats","Amapiano","Afro House"},
+    {"Afrobeats","Dancehall","Reggaeton","Reggae"},
+    {"Reggaeton","Latin","Latin Trap","Brazilian Funk"},
+    {"Brazilian Funk","Jersey Club"},
+    {"Afro House","House","EDM"},
+    {"House","Techno"},
+    {"UK Garage","House"},
+    {"Drum & Bass","Dubstep"},
     {"R&B","Soul","Disco / Funk","Jazz","Pop"},
 ]
 MAJOR = "8B 3B 10B 5B 12B 7B 2B 9B 4B 11B 6B 1B".split()
@@ -85,6 +104,9 @@ class Track:
     audio_embedding: str = ""
     embedding_model: str = ""
     ai_error: str = ""
+    style_analysis_version: str = ""
+    style_model_genre: str = UNKNOWN
+    style_model_score: float = 0.0
     @property
     def label(self): return f"{self.artist} – {self.title}" if self.artist else self.title
 
@@ -225,19 +247,29 @@ class Store:
                 if model and decode_embedding(embedding):
                     tracks[p].embedding_model,tracks[p].audio_embedding=model,embedding
                 tracks[p].ai_error=error
+        styles=data.get("audio_style",{})
+        for p,value in (styles.items() if isinstance(styles,dict) else ()):
+            if p not in tracks or not isinstance(value,list) or len(value)!=3:continue
+            version,label,score=value
+            if isinstance(version,str) and label in GENRES and type(score) in (int,float) and math.isfinite(score) and 0<=score<=1:
+                tracks[p].style_analysis_version=version
+                tracks[p].style_model_genre=label
+                tracks[p].style_model_score=float(score)
         return tracks
     def save(self, tracks):
         self.folder.mkdir(parents=True,exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=self.folder,delete=False) as f:
             temporary=f.name
             try:
-                records=[]; ai={}
+                records=[]; ai={}; styles={}
                 for t in tracks.values():
                     d=asdict(t)
                     model=d.pop("embedding_model"); embedding=d.pop("audio_embedding"); error=d.pop("ai_error")
                     if (model and embedding) or error: ai[t.path]=[model,embedding,error]
+                    version=d.pop("style_analysis_version"); label=d.pop("style_model_genre"); score=d.pop("style_model_score")
+                    if version: styles[t.path]=[version,label,score]
                     records.append(d)
-                json.dump({"schema":1,"tracks":records,"audio_ai":ai},f,ensure_ascii=False,allow_nan=False)
+                json.dump({"schema":1,"tracks":records,"audio_ai":ai,"audio_style":styles},f,ensure_ascii=False,allow_nan=False)
                 f.flush(); os.fsync(f.fileno())
             except BaseException:
                 Path(temporary).unlink(missing_ok=True); raise

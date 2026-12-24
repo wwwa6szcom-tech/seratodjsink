@@ -11,6 +11,8 @@ struct LibraryImportReport: Decodable, Sendable {
     let suggestedRoots: [String]?
     let count: Int?
     let audioCount: Int?
+    let styleCheckedCount:Int?
+    let stylePendingCount:Int?
     let analyzedCount: Int?
     let analysisErrors: Int?
     let availableCount: Int?
@@ -25,6 +27,7 @@ struct LibraryImportReport: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case ok,state,message,roots,count
         case suggestedRoots="suggested_roots",audioCount="audio_count"
+        case styleCheckedCount="style_checked_count",stylePendingCount="style_pending_count"
         case analyzedCount="analyzed_count",analysisErrors="analysis_errors",offlineCount="offline_count",unresolvedCount="unresolved_count"
         case availableCount="available_count",unauthorizedCount="unauthorized_count"
         case fileUnavailableCount="file_unavailable_count",verifiedCount="verified_count"
@@ -114,7 +117,7 @@ struct LibraryConsentView: View {
             }.font(.caption).buttonStyle(.bordered)
             Text(t("这两项用于选曲状态识别和定位搜索框，窗口识别仅处理 Serato 图像。","These permissions support deck recognition and verified search. Visual recognition reads only the Serato window."))
                 .font(.caption2).foregroundStyle(.secondary)
-            Toggle(t("空闲时分批完成 AI 分析（可暂停）","Analyze AI features in batches when idle (pausable)"),isOn:$launcher.autoAnalyze)
+            Toggle(t("空闲时分批完成 AI 分析（可暂停）","Analyze AI features in batches when idle (pausable)"),isOn:Binding(get:{launcher.autoAnalyze},set:{enabled in if enabled { launcher.resumeAnalysis() } else { launcher.pauseAnalysis() }}))
             Text(launcher.libraryMessage).font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button(t("稍后","Later")) { dismiss() }

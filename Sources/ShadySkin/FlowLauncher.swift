@@ -16,6 +16,8 @@ final class FlowLauncher: ObservableObject {
     @Published private(set) var suggestedRoots:[String]=[]
     @Published private(set) var libraryMessage=""
     @Published private(set) var availabilityMessage=""
+    @Published private(set) var styleCheckedCount:Int?
+    @Published private(set) var stylePendingCount:Int?
     @Published private(set) var verificationRunning=false
     private var verifyGeneration=UUID()
     private var verifyPending=false
@@ -23,8 +25,11 @@ final class FlowLauncher: ObservableObject {
     private var lastAvailability:String?
     private var syncRequestPending=false
     private var syncRequestInFlight=false
-    @Published var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyze") as? Bool ?? false {
-        didSet { UserDefaults.standard.set(autoAnalyze,forKey:"DJNB.autoAnalyze") }
+    // Starting with the automatic-analysis revision, the default is ON.
+    // A deliberate pause made in this revision persists; legacy opt-in
+    // defaults no longer require a manual "Analyze AI" click.
+    @Published private(set) var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyzeEnabled.v2") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoAnalyze,forKey:"DJNB.autoAnalyzeEnabled.v2") }
     }
     private var bootstrapped=false
     private var refreshPending=false
@@ -49,6 +54,8 @@ final class FlowLauncher: ObservableObject {
             let report=try await Task.detached(priority:.utility) { try LibraryImportWorker.run(args,cancellation:cancellation) }.value
             if report.ok,let roots=report.roots { authorizedRoots=roots }
             if report.ok,let count=report.count { live.applyLibraryCounts(count,audioCount:report.audioCount ?? 0) }
+            if report.ok,let checked=report.styleCheckedCount { styleCheckedCount=max(0,checked) }
+            if report.ok,let pending=report.stylePendingCount { stylePendingCount=max(0,pending) }
             if let available=report.lastAvailableCount,let unavailable=report.lastFileUnavailableCount,
                let stamp=report.lastVerifiedAt {
                 let date=Date(timeIntervalSince1970:stamp)
@@ -79,8 +86,11 @@ final class FlowLauncher: ObservableObject {
             _=await libraryCommand(["inspect"])
             librarySheet=true
         } else {
-            await syncLibrary()
             if LiveAX.runningSerato() != nil {
+                live.setObservationEnabled(true)
+            }
+            await syncLibrary()
+            if LiveAX.runningSerato() != nil && !live.observing {
                 live.setObservationEnabled(true)
             }
         }
@@ -110,6 +120,7 @@ final class FlowLauncher: ObservableObject {
             for _ in 0..<12 {
                 guard refreshPending,!app.isTerminated else { return }
                 if LiveAX.runningSerato()?.app.processIdentifier==app.processIdentifier && !libraryBusy && !running {
+                    if !live.observing { live.setObservationEnabled(true) }
                     let ok=await syncLibrary(startIdleAnalysis:false)
                     if ok {
                         refreshPending=false
@@ -271,6 +282,16 @@ final class FlowLauncher: ObservableObject {
     func pauseAnalysis() {
         autoAnalyze=false
         analysisCancellation?.cancel()
+        libraryMessage="自动曲风及 AI 分析已暂停 / Automatic style and AI analysis paused"
+    }
+
+    func resumeAnalysis() {
+        autoAnalyze=true
+        if LiveAX.runningSerato() != nil || live.observing {
+            libraryMessage="自动分析已开启；Serato 退出后继续 / Automatic analysis will resume after Serato exits"
+        } else if !verificationRunning {
+            startAnalysis()
+        }
     }
 
     func launch(english: Bool) {
@@ -289,6 +310,7 @@ final class FlowLauncher: ObservableObject {
                     self.running=false; self.process=nil
                     self.live.setPreparationRunning(false)
                     if status != 0 { self.errorMessage="曲库准备程序退出（\(status)） / Library preparation exited" }
+                    if self.autoAnalyze && LiveAX.runningSerato()==nil { self.scheduleAvailabilityVerification() }
                 }
             }
             live.setPreparationRunning(true)
@@ -318,10 +340,12 @@ struct FlowModuleView: View {
 private struct LiveMainPage: View {
     @ObservedObject var model: LiveSessionModel
     @ObservedObject var launcher: FlowLauncher
+    @State private var confirmS11=false
     let english: Bool
     private let red=Color(red:0.96,green:0.16,blue:0.25)
-    private let panel=Color(red:0.08,green:0.08,blue:0.09)
-    private let stroke=Color.white.opacity(0.12)
+    @Environment(\.colorScheme) private var scheme
+    private var panel: Color { scheme == .dark ? Color(red:0.08,green:0.08,blue:0.09) : .white }
+    private let stroke=Color.primary.opacity(0.12)
     private func t(_ zh:String,_ en:String)->String { english ? en : zh }
     private func text(_ value:String)->String {
         let parts=value.components(separatedBy:" / ")
@@ -371,13 +395,33 @@ private struct LiveMainPage: View {
     }
 
     private var liveStatus: some View {
-        HStack(spacing:10) {
-            Circle().fill(model.referenceDeck==nil || model.referenceStale ? Color.orange : Color.green).frame(width:8,height:8)
-            Text(text(model.status)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            Spacer(minLength:8)
-            Toggle(t("屏幕备用识别（实验）","Visual fallback (experimental)"),isOn:Binding(get:{model.visualEnabled},set:{model.setVisualEnabled($0)}))
-                .toggleStyle(.switch).tint(red).font(.caption)
-                .help(t("仅在 AX 无法读取状态时，通过已授权的 Serato 窗口图像确认唱盘，不保存或上传截图。4.0.0 水平、垂直、扩展双唱盘布局；无法验证时暂停推荐。","Only with consent and only a Serato window; no screenshots are retained or sent. Experimental 4.0.0 horizontal, vertical and extended dual-deck layouts."))
+        VStack(alignment:.leading,spacing:6) {
+            HStack(spacing:10) {
+                Circle().fill(model.referenceDeck==nil || model.referenceStale ? Color.orange : Color.green).frame(width:8,height:8)
+                Text(text(model.status)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Spacer(minLength:8)
+                Toggle(t("播放状态识别（需授权）","Playback recognition"),isOn:Binding(get:{model.visualEnabled},set:{model.setVisualEnabled($0)}))
+                    .toggleStyle(.switch).tint(red).font(.caption)
+                    .help(t("经授权轻量读取 Serato 播放控件；不录音、不保存或上传截图。载入歌曲不触发推荐。","With consent, checks Serato transport controls only; no audio recording, stored or uploaded frames. Loading tracks does not trigger picks."))
+            }
+            HStack(spacing:8) {
+                Toggle(t("DJM-S11 推子跟随","DJM-S11 fader follow"),isOn:Binding(get:{model.s11Monitoring},set:{model.setS11Monitoring($0)}))
+                    .toggleStyle(.switch).tint(red).font(.caption)
+                    .help(t("只读官方 MIDI 推子消息，不会发送任何 MIDI 指令或改变设备设置。","Read-only official MIDI fader messages; never sends commands or modifies hardware."))
+                if model.s11Monitoring {
+                    Text(text(model.s11Status)).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer(minLength:4)
+                    Button(t("确认 S11 通道路由","Verify S11 routing")) { confirmS11=true }
+                        .buttonStyle(.bordered).font(.caption2).disabled(!model.s11Snapshot.connected)
+                }
+            }
+        }
+        .alert(t("确认当前 DJM-S11 接线与推子方向","Confirm live DJM-S11 routing"),isPresented:$confirmS11) {
+            Button(t("通道和交叉推子均标准","Standard channels and crossfader")) { model.confirmS11Routing(crossfader:true) }
+            Button(t("仅确认通道推子","Confirm channels only")) { model.confirmS11Routing(crossfader:false) }
+            Button(t("取消","Cancel"),role:.cancel) {}
+        } message: {
+            Text(t("确认当前 Deck 1→CH1、Deck 2→CH2，两个输入来自此 Serato USB，竖推子下拉静音且反向关闭。只有交叉推子启用、左/右标准分配且反向关闭时选择第一项（非 THRU/禁用）。正常操作推子后开始识别，不修改设备。","Confirm Deck 1→CH1 and Deck 2→CH2 from this Serato USB, normal vertical fader direction and reverse off. Choose the first option only for an enabled standard left/right crossfader assignment and reverse off (not THRU/disabled). Ordinary fader movement establishes readings; no hardware changes."))
         }
     }
 
@@ -402,7 +446,7 @@ private struct LiveMainPage: View {
                     Spacer()
                     Text("AI \(model.audioCount)").font(.caption.weight(.semibold)).foregroundStyle(red)
                 }
-                Text(t("直接读取 Serato 全库清单；歌曲资料立即用于规则推荐。AI 音频分析另行在非演出时进行。","Read the Serato library list directly. Metadata is ready for rule-based picks; AST audio analysis is separate."))
+                Text(t("自动同步曲库并补齐未完成的曲风及 AI 音频分析；Serato 运行时暂停深度分析，退出后续跑。","Automatically sync and analyze missing style/audio evidence. Deep analysis pauses while Serato runs and resumes after exit."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 Button { launcher.manageLibrary() } label: {
                     Label(t("授权 Serato 曲库","Authorize Serato library"),systemImage:"folder.badge.plus")
@@ -412,10 +456,17 @@ private struct LiveMainPage: View {
                     Button { launcher.requestSync() } label: {
                         Label(t("同步 Serato 清单","Sync Serato list"),systemImage:"arrow.clockwise")
                     }.buttonStyle(.bordered).font(.caption).disabled(launcher.libraryBusy)
-                    Button { launcher.analysisLoop ? launcher.pauseAnalysis() : launcher.startAnalysis() } label: {
-                        Text(launcher.analysisLoop ? t("暂停 AI","Pause AI") : t("分析 AI","Analyze AI"))
-                    }.buttonStyle(.bordered).font(.caption).disabled(model.observing)
+                    Button { launcher.autoAnalyze ? launcher.pauseAnalysis() : launcher.resumeAnalysis() } label: {
+                        Text(launcher.autoAnalyze ? t("暂停自动分析","Pause auto") : t("恢复自动分析","Resume auto"))
+                    }.buttonStyle(.bordered).font(.caption)
                 }
+                if let checked=launcher.styleCheckedCount,let pending=launcher.stylePendingCount {
+                    Text(t("曲风核验 ","Style checked ")+String(checked)+t(" 首 · 待核验 "," · Pending ")+String(pending))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Text(launcher.analysisLoop ? t("正在后台分析曲风及音频","Analyzing style and audio") :
+                     launcher.autoAnalyze ? t("自动分析已开启","Automatic analysis enabled") : t("自动分析已暂停","Automatic analysis paused"))
+                    .font(.caption2).foregroundStyle(.secondary)
                 if launcher.libraryBusy { ProgressView().controlSize(.small) }
                 if !launcher.libraryMessage.isEmpty {
                     Text(text(launcher.libraryMessage)).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
@@ -445,7 +496,7 @@ private struct LiveMainPage: View {
                     Text(t("当前基准","Reference")).font(.caption2).foregroundStyle(.secondary)
                     Text(ref.title).font(.caption.weight(.semibold)).lineLimit(2)
                     Text(ref.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.white.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
                 if let next=model.habitMatches.first {
                     Image(systemName:"arrow.down").foregroundStyle(red).font(.caption).frame(maxWidth:.infinity)
                     VStack(alignment:.leading,spacing:4) {
@@ -457,7 +508,7 @@ private struct LiveMainPage: View {
                         if let stamp=next.lastTransitionAt {
                             Text(t("最近：","Last: ")+DateFormatter.localizedString(from:Date(timeIntervalSince1970:stamp),dateStyle:.short,timeStyle:.none)).font(.caption2).foregroundStyle(.secondary)
                         }
-                    }.frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.white.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
                     Button(t("查看全部常接歌曲","View frequent transitions")) { model.selectedCategory = .habits }
                         .buttonStyle(.bordered).font(.caption)
                 } else {
@@ -502,7 +553,12 @@ private struct LiveMainPage: View {
                 Text(model.selectedCategory.explanation(english)).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:4)
-                Text(String(model.displayMatches.count)+t(" 首 · 滚动查看"," tracks · Scroll")).font(.caption2).foregroundStyle(.secondary)
+                Text(String(model.displayMatches.count)+t(" 首"," tracks")).font(.caption2).foregroundStyle(.secondary)
+                Button { model.changeResultPage(-1) } label:{ Image(systemName:"chevron.left") }
+                    .buttonStyle(.bordered).disabled(model.resultPage==0)
+                Text("\(model.resultPage+1)/\(model.resultPageCount)").font(.caption.monospacedDigit())
+                Button { model.changeResultPage(1) } label:{ Image(systemName:"chevron.right") }
+                    .buttonStyle(.bordered).disabled(model.resultPage+1>=model.resultPageCount)
             }
             HStack(spacing:7) {
                 Text("#").frame(width:24,alignment:.leading)
@@ -524,11 +580,11 @@ private struct LiveMainPage: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing:5) {
-                        ForEach(Array(model.displayMatches.enumerated()),id:\.offset){ index,match in
-                            matchRow(index:index,match:match)
+                        ForEach(Array(model.visibleMatches.enumerated()),id:\.offset){ index,match in
+                            matchRow(index:model.resultPageOffset+index,match:match)
                         }
                     }
-                }
+                }.id(model.selectedCategory.rawValue+"|"+String(model.resultPage))
             }
             HStack {
                 Image(systemName:"brain.head.profile").foregroundStyle(red)
@@ -544,6 +600,9 @@ private struct LiveMainPage: View {
     private var settings: some View {
         HStack(spacing:10) {
             Label(t("浮窗设置","Overlay"),systemImage:"gearshape").font(.caption.weight(.semibold))
+            Button { model.overlayDark.toggle() } label: {
+                Image(systemName: model.overlayDark ? "sun.max" : "moon").font(.caption)
+            }.buttonStyle(.bordered).help(t("浮窗独立黑白切换","Toggle overlay appearance independently"))
             Text(t("透明度","Opacity")).font(.caption)
             Slider(value:$model.opacity,in:0.3...1).frame(maxWidth:130).tint(red)
             Text("\(Int(model.opacity*100))%").font(.caption.monospacedDigit())
@@ -581,9 +640,12 @@ private struct LiveMainPage: View {
                 VStack(alignment:.leading,spacing:3) {
                     Text(deck.title.isEmpty ? t("等待确认歌曲","Waiting for track") : deck.title).font(.headline).lineLimit(1)
                     Text(deck.artist.isEmpty ? "—" : deck.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if active,let style=model.referenceGenre {
+                        SongGenreBadge(value:style.label(english),source:style.genreSource)
+                    }
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 Text(deck.bpm.map { String(format:"%.0f BPM",$0) } ?? "BPM —").font(.subheadline.monospacedDigit().weight(.semibold)).lineLimit(1)
-                Text(deck.key.isEmpty ? "—" : deck.key).font(.caption.weight(.semibold)).padding(5).background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:5))
+                Text(deck.key.isEmpty ? "—" : deck.key).font(.caption.weight(.semibold)).padding(5).background(Color.primary.opacity(0.08),in:RoundedRectangle(cornerRadius:5))
             }
         }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
         .background(panel,in:RoundedRectangle(cornerRadius:9))
@@ -596,6 +658,7 @@ private struct LiveMainPage: View {
             VStack(alignment:.leading,spacing:3) {
                 Text(match.title).font(.callout.weight(.semibold)).lineLimit(1).help(match.title)
                 Text(match.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(match.artist)
+                SongGenreBadge(value:match.styleLabel(english),source:match.genreSource)
             }.frame(maxWidth:.infinity,alignment:.leading)
             Text(match.bpm.map{String(format:"%.1f",$0)} ?? "—").font(.caption.monospacedDigit()).frame(width:47)
             Text(match.key.isEmpty ? "—" : match.key).font(.caption).frame(width:42)
@@ -613,7 +676,7 @@ private struct LiveMainPage: View {
             Button { model.copyAndSearch(match,fromOverlay:false) } label: {
                 Text(model.autoSearch ? t("复制并搜索","Copy & find") : t("复制","Copy")).font(.caption.weight(.medium))
             }.buttonStyle(.bordered).frame(width:90).disabled(model.referenceStale)
-        }.padding(8).background(index==0 ? red.opacity(0.12) : Color.white.opacity(0.03),in:RoundedRectangle(cornerRadius:7))
+        }.padding(8).background(index==0 ? red.opacity(0.12) : Color.primary.opacity(0.03),in:RoundedRectangle(cornerRadius:7))
             .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(index==0 ? red.opacity(0.7) : .clear))
     }
 }

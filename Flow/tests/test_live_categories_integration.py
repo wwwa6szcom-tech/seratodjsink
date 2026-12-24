@@ -1,4 +1,5 @@
-import sqlite3, tempfile, time, unittest
+import json, sqlite3, tempfile, time, unittest
+from unittest.mock import patch
 from pathlib import Path
 from shadyflow.core import Store,Track
 from shadyflow.library_import import Importer,atomic_json,path_signature
@@ -55,6 +56,19 @@ class CategoryIntegrationTests(unittest.TestCase):
             self.assertNotIn("Already Used",[m["title"] for m in r[category]])
             self.assertNotIn("Missing New",[m["title"] for m in r[category]])
             self.assertTrue(all("path" not in m for m in r[category]))
+            # Artwork paths exist only for authorized, positively verified
+            # recommendations; never expose missing/unapproved tracks.
+            self.assertTrue(all(Path(m["artwork_file"]).is_file() and Path(m["artwork_file"]).parent==self.music
+                                for m in r[category]))
+        self.assertEqual(r["reference"]["artwork_file"],self.tracks["Reference"].path)
+    def test_fast_pass_excludes_recorded_session_and_skips_global_history(self):
+        with patch("shadyflow.live.category_context",side_effect=AssertionError("fast pass must skip history join")):
+            r=response_for(self.store,"Reference","Fixture Artist",history_db=self.db,
+                reference_portable_id=self.tracks["Reference"].path,current_session_id=3,use_history=False)
+        self.assertEqual(r["state"],"ready")
+        self.assertNotIn("Already Used",[m["title"] for m in r["matches"]])
+        self.assertEqual(r["habits"],[])
+
     def test_toggle_cli_parser(self):
         args=parse_args(["--title=Reference","--artist=Fixture Artist","--include-played","--current-session-id=3"])
         self.assertTrue(args.include_played)
@@ -83,3 +97,66 @@ class CategoryIntegrationTests(unittest.TestCase):
         self.assertEqual(r["habits"],[])
         self.assertEqual([m["title"] for m in r["new_tracks"]],["Recently Added"])
         self.assertTrue(any(m["title"]=="Dormant" and m["score"]==0 for m in r["dormant"]))
+
+
+    def test_resident_browse_deadline_keeps_new_and_retry_reuses_asset_stage(self):
+        from shadyflow.live_server import SnapshotProvider,handle_request
+        from shadyflow.history_categories import CategoryMemory
+        provider=SnapshotProvider(self.store)
+        request=json.dumps({"id":1,"args":["--status","--browse-categories","--current-session-id=3"]})
+        with patch("shadyflow.live.default_db",return_value=self.db), \
+             patch.object(CategoryMemory,"_build_history",side_effect=TimeoutError):
+            first=handle_request(provider,request)["result"]
+        self.assertEqual(first["state"],"ready")
+        self.assertEqual(first["history_state"],"deadline")
+        self.assertEqual([m["title"] for m in first["new_tracks"]],["Recently Added"])
+        self.assertEqual(first["habits"],[])
+        self.assertEqual(first["dormant"],[])
+        self.assertEqual(provider.category_memory.metadata_build_count,1)
+        self.assertEqual(provider.category_memory.build_count,0)
+        with patch("shadyflow.live.default_db",return_value=self.db), \
+             patch.object(CategoryMemory,"_build_metadata",side_effect=AssertionError("metadata already cached")):
+            second=handle_request(provider,request)["result"]
+        self.assertEqual(second["history_state"],"ready")
+        self.assertTrue(any(m["title"]=="Dormant" for m in second["dormant"]))
+        self.assertEqual(provider.category_memory.build_count,1)
+        self.assertEqual(provider.category_memory.metadata_build_count,1)
+
+    def test_active_ai_still_returns_content_matches_without_second_history_scan_on_deadline(self):
+        from shadyflow.history_categories import CategoryMemory
+        with patch.object(CategoryMemory,"_build_history",side_effect=TimeoutError), \
+             patch("shadyflow.live.history_counts",side_effect=AssertionError("deadline must not cause second history query")):
+            r=response_for(self.store,"Reference","Fixture Artist",history_db=self.db,
+                reference_portable_id=self.tracks["Reference"].path,current_session_id=3)
+        self.assertEqual(r["state"],"ready")
+        self.assertEqual(r["history_state"],"deadline")
+        self.assertTrue(r["matches"])
+        self.assertEqual([m["title"] for m in r["new_tracks"]],["Recently Added"])
+        self.assertEqual(r["habits"],[])
+        self.assertEqual(r["dormant"],[])
+
+
+    def test_each_tab_can_return_seventy_two_verified_choices(self):
+        from shadyflow.live import MAX_RECOMMENDATIONS
+        tracks={t.path:t for t in self.tracks.values()}
+        extra=[]
+        for i in range(80):
+            path=self.music/f"Expanded {i:02}.mp3"
+            path.touch()
+            t=Track(str(path),f"Choice {i:02}",f"Artist {i:02}",100,"8A","House")
+            tracks[t.path]=t;extra.append(t.path)
+        self.store.save(tracks)
+        imp=Importer(self.store)
+        paths=sorted(tracks)
+        atomic_json(imp.snapshot,dict(paths=paths,signature=path_signature(paths),missing=0,unresolved=0))
+        context=dict(state="ready",habits={p:dict(count=2,last_transition_at=self.now-5000) for p in extra},
+                     new={p:dict(added_at=self.now-86400,source="serato_added") for p in extra},
+                     dormant={p:dict(play_count=8,last_played_at=self.now-50*86400,days_since_played=50) for p in extra})
+        with patch("shadyflow.live.category_context",return_value=context):
+            r=response_for(self.store,"Reference","Fixture Artist",history_db=self.db,
+                       reference_portable_id=self.tracks["Reference"].path,current_session_id=3)
+            browse=response_for(self.store,status_only=True,browse_categories=True,history_db=self.db)
+        for field in ("matches","habits","new_tracks","dormant"):
+            self.assertEqual(len(r[field]),MAX_RECOMMENDATIONS)
+        for field in ("new_tracks","dormant"):
+            self.assertEqual(len(browse[field]),MAX_RECOMMENDATIONS)

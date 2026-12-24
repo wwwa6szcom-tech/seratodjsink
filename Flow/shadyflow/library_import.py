@@ -247,8 +247,11 @@ class Importer:
                               last_file_unavailable_count=saved["file_unavailable_count"],
                               last_verified_at=saved["verified_at"])
         except (OSError,ValueError,KeyError,TypeError): pass
+        from .genre import STYLE_VERSION
+        analyzed=[t for t in indexed if t.mtime and t.embedding_model and decode_embedding(t.audio_embedding)]
+        style_checked=sum(t.style_analysis_version==STYLE_VERSION and not t.ai_error for t in analyzed)
         return dict(ok=True,state="ready" if indexed else "empty",message="",roots=list(map(str,roots)),count=len(indexed),
-                    audio_count=sum(bool(t.mtime and t.embedding_model and decode_embedding(t.audio_embedding)) for t in indexed),
+                    audio_count=len(analyzed),style_checked_count=style_checked,style_pending_count=len(indexed)-style_checked,
                     available_count=None,offline_count=info.get("missing",0),
                     unauthorized_count=len(tracks)-len(authorized),unresolved_count=info.get("unresolved",0),**previous,**kw)
     def inspect(self):
@@ -282,7 +285,12 @@ class Importer:
                 t.genre_tags=classify_many(str(hints["genre"])); t.genre=t.genre_tags[0];t.genre_source="Serato"
             if t!=prev: changed+=1;tracks[p]=t
         if changed: self.store.save(tracks)
-        atomic_json(self.snapshot,{"paths":sorted(rows),"signature":path_signature(rows),"unresolved":unresolved,"missing":missing})
+        snapshot={"paths":sorted(rows),"signature":path_signature(rows),"unresolved":unresolved,"missing":missing}
+        try: unchanged=json.loads(self.snapshot.read_text())==snapshot
+        except (OSError,ValueError,TypeError): unchanged=False
+        # Preserve the resident cache's generation when the exact Serato
+        # library is unchanged; a real change still gets an atomic snapshot.
+        if not unchanged: atomic_json(self.snapshot,snapshot)
         return self.status(tracks,roots,changed_count=changed,source_count=ns,source_errors=errors,serato_count=total)
     def verify(self):
         """Read the indexed exact paths only, without audio or directory scans.
@@ -317,8 +325,37 @@ class Importer:
                      verified_count=available+unavailable,verified_at=time.time(),file_births=births)
         atomic_json(self.availability,checked)
         return {**result,**{k:v for k,v in checked.items() if k not in ("signature","roots","file_births")}}
+    def analysis_priority(self,active):
+        """Offstage ordering only: analyze likely useful tracks first using
+        exact, already-indexed paths, Serato play counts and addition dates.
+        Never use this to assert playback or a genre, or resolve a basename.
+        """
+        if active is None:return {}
+        db=self.home/"Library/Application Support/Serato/Library/master.sqlite"
+        result={};con=None;deadline=time.monotonic()+0.5
+        try:
+            con=connect(db)
+            con.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
+            fields=columns(con,"asset")
+            if not {"portable_id","dj_play_count","time_added"}.issubset(fields):return {}
+            for raw,count,stamp in con.execute("SELECT substr(portable_id,1,4097),dj_play_count,time_added FROM asset LIMIT 100001"):
+                if time.monotonic()>deadline:break
+                if not isinstance(raw,str) or len(raw)>4096:continue
+                if raw.startswith(("Users/","Volumes/")): raw="/"+raw
+                if not raw.startswith("/"):continue
+                key=path_key(raw)
+                if key not in active:continue
+                count=count if type(count) is int and count>=0 else 0
+                stamp=stamp if type(stamp) in (int,float) and 946684800<=stamp<=time.time() else 0
+                result[key]=max(result.get(key,(0,0)),(count,stamp))
+        except (OSError,sqlite3.Error,ValueError):pass
+        finally:
+            if con:con.close()
+        return result
+
     def analyze(self,limit):
         from .audio import LocalGenreModel,bundled_model,analyze,analyze_ai
+        from .genre import style_analysis_complete
         if not 1<=limit<=100: raise ValueError("分析批次须为 1–100 首")
         roots=self.roots(); tracks=self.store.load()
         if not roots: return {**self.status(tracks,roots),"state":"authorization_required"}
@@ -326,20 +363,27 @@ class Importer:
         if not folder: return {**self.status(tracks,roots),"ok":False,"state":"model_unavailable","message":"完整本地 AI 模型不可用"}
         model=LocalGenreModel(folder)
         done=errors=0
-        # Failed AI tracks go after untouched ones; retry on later explicit passes.
+        # Process unfinished tracks first, prioritizing historically useful
+        # and recently added tracks, then inspect already checked fingerprints.
+        # Failed tracks go last; never loop on all-failure automatic batches.
         active=self.active_paths()
-        for t in sorted(tracks.values(),key=lambda t:(bool(t.ai_error),t.path)):
+        priority=self.analysis_priority(active)
+        def order(t):
+            count,stamp=priority.get(t.path,(0,0))
+            return (bool(t.ai_error),style_analysis_complete(t,model.identity),-count,-stamp,t.path)
+        for t in sorted(tracks.values(),key=order):
             if done>=limit: break
             if active is not None and t.path not in active: continue
             st=safe_stat(t.path,roots)
             if not st: continue
             same=(t.mtime,t.size)==(st.st_mtime_ns,st.st_size)
-            if same and same_audio_model(t,model.identity) and not t.ai_error: continue
+            if same and style_analysis_complete(t,model.identity): continue
             if done>=limit: break
             try:
                 if same and t.energy>=0: new=analyze_ai(t,model)
                 else:
                     hints={k:getattr(t,k) for k in FIELDS}
+                    if t.genre_source not in ("Serato","文件标签","手动确认"):hints["genre"]=""
                     new=analyze(t.path,t.source,hints,previous=t,model=model)
                 after=safe_stat(t.path,roots)
                 if not after or (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns)!=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns): continue

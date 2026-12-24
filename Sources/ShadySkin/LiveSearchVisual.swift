@@ -15,6 +15,8 @@ enum LiveSearchVisual {
         let image: CGImage
         let windowID: CGWindowID
         let field: SearchVisualEvidence.Field
+        let bounds: CGRect
+        let scope: SearchVisualEvidence.Scope
         let stamp: TimeInterval
     }
     private struct RGB {
@@ -45,22 +47,25 @@ enum LiveSearchVisual {
             let offset=(y*width+x)*4
             return .init(r:Int(bytes[offset]),g:Int(bytes[offset+1]),b:Int(bytes[offset+2]))
         }
-        /// The active All scope is a filled button. Do not hard-code blue:
-        /// custom Serato skins can make the confirmed button gray/red/etc.
-        /// An outline plus text on black cannot fill most interior pixels.
-        var scopeFilled:Bool {
-            guard width>=8,height>=8 else { return false }
-            var lit=0,total=0,filledRows=0
-            for y in 2..<(height-2) {
-                var row=0
-                for x in 2..<(width-2) {
-                    total+=1
-                    if at(x,y).scopeFill { lit+=1;row+=1 }
-                }
-                if Double(row)/Double(width-4)>0.75 { filledRows+=1 }
+        var scope:SearchVisualEvidence.Scope {
+            let light=(0..<(width*height)).map {
+                max(bytes[$0*4],max(bytes[$0*4+1],bytes[$0*4+2]))
             }
-            return total>0 && Double(lit)/Double(total)>0.62 &&
-                Double(filledRows)/Double(height-4)>0.48
+            return SearchVisualEvidence.scope(width:width,height:height,brightness:light)
+        }
+        func changed(from earlier:Pixels)->Bool {
+            guard width==earlier.width,height==earlier.height else { return false }
+            // Distinguish an unchanged inactive selection / printed glyphs
+            // from newly visible input feedback. A caret can be one pixel
+            // wide, but must change several pixels, not a compression speck.
+            var count=0
+            for i in stride(from:0,to:bytes.count,by:4) {
+                let difference=abs(Int(bytes[i])-Int(earlier.bytes[i])) +
+                    abs(Int(bytes[i+1])-Int(earlier.bytes[i+1])) +
+                    abs(Int(bytes[i+2])-Int(earlier.bytes[i+2]))
+                if difference>100 { count+=1;if count>=8 { return true } }
+            }
+            return false
         }
         /// Selection is a solid highlighted strip, not a string of white
         /// letters. Require a broad run on at least several adjacent rows.
@@ -140,14 +145,43 @@ enum LiveSearchVisual {
         return tokens
     }
 
-    private static func capture(_ pid:pid_t) async -> Frame? {
-        guard CGPreflightScreenCaptureAccess(),
+    /// Independent on-screen ownership check: the actual captured window
+    /// must be the first window at the target point. Refuse overlays, sheets,
+    /// competing Serato windows, moved/resized windows or a changed front app.
+    private static func windowStillVerified(_ frame:Frame,pid:pid_t,session:String,
+                                            at point:CGPoint?=nil)->Bool {
+        guard LiveAX.searchWindowStillVerified(pid:pid,session:session),
+              ProcessInfo.processInfo.systemUptime-frame.stamp<2,
+              let windows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]]
+        else { return false }
+        var found=false
+        for info in windows {
+            guard let rawBounds=info[kCGWindowBounds as String] as? [String:Any],
+                  let box=CGRect(dictionaryRepresentation:rawBounds as CFDictionary),
+                  let number=(info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let owner=(info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
+            if let point,box.contains(point),number != frame.windowID { return false }
+            if number==frame.windowID {
+                guard owner==pid,(info[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
+                      abs(box.minX-frame.bounds.minX)<2,abs(box.minY-frame.bounds.minY)<2,
+                      abs(box.width-frame.bounds.width)<2,abs(box.height-frame.bounds.height)<2,
+                      point.map({ box.contains($0) }) ?? true else { return false }
+                found=true;break
+            }
+        }
+        return found
+    }
+
+    private static func capture(_ pid:pid_t,session:String) async -> Frame? {
+        guard CGPreflightScreenCaptureAccess(),LiveAX.searchWindowStillVerified(pid:pid,session:session),
               let content=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true) else { return nil }
+        // Full-screen Serato can have an empty title. Require one large
+        // owned window, then authenticate via actual toolbar and window ID.
         let candidates=content.windows.filter {
-            $0.owningApplication?.processID==pid && $0.frame.width>=950 && $0.frame.height>=560 &&
-            (($0.title ?? "").lowercased().contains("serato dj pro"))
+            $0.owningApplication?.processID==pid && $0.frame.width>=950 && $0.frame.height>=560
         }
         guard candidates.count==1,let w=candidates.first else { return nil }
+        if let title=w.title,!title.isEmpty,!title.lowercased().contains("serato dj pro") { return nil }
         let filter=SCContentFilter(desktopIndependentWindow:w)
         let config=SCStreamConfiguration()
         let scale=min(2.0,2880.0/w.frame.width)
@@ -157,45 +191,110 @@ enum LiveSearchVisual {
         let stamp=ProcessInfo.processInfo.systemUptime
         let width=Double(image.width),height=Double(image.height)
         let crop=CGRect(x:width*0.53,y:height*0.27,width:width*0.47,height:height*0.57)
-        guard let field=SearchVisualEvidence.locate(read(image,rect:crop),width:width,height:height),
-              let badge=Pixels(image,rect:field.all.insetBy(dx:-field.glyphHeight*0.24,dy:-field.glyphHeight*0.25)),
-              badge.scopeFilled else { return nil }
-        return .init(image:image,windowID:w.windowID,field:field,stamp:stamp)
+        guard let field=SearchVisualEvidence.locate(read(image,rect:crop),width:width,height:height) else { return nil }
+        // Try several small inset expansions of the identified All label:
+        // the actual button edge varies with Retina scaling and themes.
+        let states=[0.24,0.40,0.56].compactMap { inset -> SearchVisualEvidence.Scope? in
+            Pixels(image,rect:field.all.insetBy(dx:-field.glyphHeight*inset,dy:-field.glyphHeight*inset))?.scope
+        }
+        // A positively outlined badge takes precedence over a smaller
+        // OCR glyph crop; its dark interior cannot authorize a paste.
+        let scope:SearchVisualEvidence.Scope = states.contains(.outlined) ? .outlined :
+            states.filter{$0 == .selected}.count>=2 ? .selected : .unknown
+        let frame=Frame(image:image,windowID:w.windowID,field:field,bounds:w.frame,scope:scope,stamp:stamp)
+        guard windowStillVerified(frame,pid:pid,session:session) else { return nil }
+        return frame
     }
 
-    /// Re-read distinct pixels on the exact Serato window. Only a positively
-    /// selected entry or empty insertion caret is accepted, not just a
-    /// visible search box or a guessed screen coordinate.
-    static func pasteVerified(query:String,pid:pid_t,session:String) async -> String {
-        let fallback="已复制歌名和艺人；无法验证 Serato 搜索框，请手动粘贴 / Copied title and artist; search focus unverified"
-        guard !query.isEmpty,query.count<=500,query.unicodeScalars.allSatisfy({!CharacterSet.controlCharacters.contains($0)}),
-              CGPreflightScreenCaptureAccess(),LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return fallback }
-        var verified:Frame?
-        for _ in 0..<2 {
-            if let frame=await capture(pid),
-               let pixels=Pixels(frame.image,rect:frame.field.input),
-               pixels.selection(glyph:frame.field.glyphHeight) || pixels.emptyCaret(glyph:frame.field.glyphHeight) {
-                verified=frame;break
-            }
-            try? await Task.sleep(nanoseconds:120_000_000)
+    private static func sameToolbar(_ a:Frame,_ b:Frame)->Bool {
+        a.windowID==b.windowID && a.bounds==b.bounds &&
+        abs(a.field.all.midX-b.field.all.midX)<=a.field.glyphHeight*0.55 &&
+        abs(a.field.all.midY-b.field.all.midY)<=a.field.glyphHeight*0.55 &&
+        abs(a.field.input.minX-b.field.input.minX)<=a.field.glyphHeight
+    }
+
+    private static func target(_ frame:Frame,_ local:CGPoint,pid:pid_t,session:String)->CGPoint? {
+        guard let point=SearchVisualEvidence.screenPoint(local,imageWidth:Double(frame.image.width),
+                imageHeight:Double(frame.image.height),window:frame.bounds),
+              windowStillVerified(frame,pid:pid,session:session,at:point) else { return nil }
+        return point
+    }
+
+    /// Mouse events only on freshly located and unobstructed toolbar
+    /// controls; send to exact owner PID, not a global input event.
+    private static func click(_ frame:Frame,local:CGPoint,pid:pid_t,session:String,count:Int=1)->Bool {
+        guard let point=target(frame,local,pid:pid,session:session),count==1 || count==2 else { return false }
+        for state in 1...count {
+            guard windowStillVerified(frame,pid:pid,session:session,at:point),
+                  let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:point,mouseButton:.left),
+                  let up=CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left)
+            else { return false }
+            down.setIntegerValueField(.mouseEventClickState,value:Int64(state))
+            up.setIntegerValueField(.mouseEventClickState,value:Int64(state))
+            down.postToPid(pid);up.postToPid(pid)
         }
-        guard let frame=verified,ProcessInfo.processInfo.systemUptime-frame.stamp<1.25,
-              LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return fallback }
-        // The clipboard already contains the exact full query. Never alter
-        // or overwrite anything the DJ copied after this explicit click.
-        let board=NSPasteboard.general
-        guard board.string(forType:.string)==query else { return fallback }
-        let before=board.changeCount
-        guard LiveAX.searchWindowStillVerified(pid:pid,session:session),
-              board.changeCount==before,board.string(forType:.string)==query,
-              let down=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:true),
-              let up=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:false) else { return fallback }
+        return true
+    }
+
+    private static func key(_ code:CGKeyCode,frame:Frame,pid:pid_t,session:String,point:CGPoint)->Bool {
+        guard windowStillVerified(frame,pid:pid,session:session,at:point),
+              let down=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:true),
+              let up=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:false) else { return false }
         down.flags = .maskCommand;up.flags = .maskCommand
         down.postToPid(pid);up.postToPid(pid)
+        return true
+    }
+
+    /// Only explicit user clicks reach here. Verify outline -> selected All
+    /// when needed, click the verified input, then obtain actual focus proof.
+    /// A failed check leaves the complete query on the user's clipboard.
+    static func pasteVerified(query:String,pid:pid_t,session:String) async -> String {
+        let fallback="已复制歌名和艺人；无法验证 Serato 搜索框，请手动粘贴 / Copied title and artist; search focus unverified"
+        let board=NSPasteboard.general
+        guard !query.isEmpty,query.count<=500,query.unicodeScalars.allSatisfy({!CharacterSet.controlCharacters.contains($0)}),
+              CGPreflightScreenCaptureAccess(),LiveAX.searchWindowStillVerified(pid:pid,session:session),
+              board.string(forType:.string)==query else { return fallback }
+        let clipboard=board.changeCount
+        func clipboardUnchanged()->Bool { board.changeCount==clipboard && board.string(forType:.string)==query }
+        guard var frame=await capture(pid,session:session),clipboardUnchanged() else { return fallback }
+        if frame.scope == .outlined {
+            let p=CGPoint(x:frame.field.all.midX,y:frame.field.all.midY)
+            guard click(frame,local:p,pid:pid,session:session) else { return fallback }
+            try? await Task.sleep(nanoseconds:150_000_000)
+            guard let selected=await capture(pid,session:session),sameToolbar(frame,selected),
+                  selected.scope == .selected,clipboardUnchanged() else { return fallback }
+            frame=selected
+        }
+        guard frame.scope == .selected else { return fallback }
+        // A double click near the start of the dynamically located edit can
+        // select an existing word. For an empty edit prove the caret instead.
+        let local=CGPoint(x:frame.field.input.minX+frame.field.glyphHeight*0.45,y:frame.field.input.midY)
+        guard let beforeFocus=Pixels(frame.image,rect:frame.field.input),
+              click(frame,local:local,pid:pid,session:session,count:2) else { return fallback }
+        try? await Task.sleep(nanoseconds:100_000_000)
+        var proof:Frame?
+        for _ in 0..<3 {
+            if let candidate=await capture(pid,session:session),sameToolbar(frame,candidate),
+               candidate.scope == .selected,let pixels=Pixels(candidate.image,rect:frame.field.input),
+               pixels.changed(from:beforeFocus),pixels.selection(glyph:candidate.field.glyphHeight) || pixels.emptyCaret(glyph:candidate.field.glyphHeight) {
+                proof=candidate;break
+            }
+            try? await Task.sleep(nanoseconds:110_000_000)
+        }
+        guard let focused=proof,clipboardUnchanged(),
+              let point=target(focused,local,pid:pid,session:session) else { return fallback }
+        // Only after actual input focus evidence: select the full previous
+        // query (not just the double-clicked word). Re-read the field before
+        // sending Cmd+V; an empty field remains a proven insertion caret.
+        guard key(0,frame:focused,pid:pid,session:session,point:point) else { return fallback }
+        try? await Task.sleep(nanoseconds:100_000_000)
+        guard let selected=await capture(pid,session:session),sameToolbar(focused,selected),
+              selected.scope == .selected,let pixels=Pixels(selected.image,rect:selected.field.input),
+              pixels.selection(glyph:selected.field.glyphHeight) || pixels.emptyCaret(glyph:selected.field.glyphHeight),
+              clipboardUnchanged(),let pastePoint=target(selected,local,pid:pid,session:session) else { return fallback }
+        guard key(9,frame:selected,pid:pid,session:session,point:pastePoint) else { return fallback }
         try? await Task.sleep(nanoseconds:450_000_000)
-        // Confirm actual query OCR on exact same Serato window; when too
-        // long/truncated or OCR uncertain report paste, not verified success.
-        if let next=await capture(pid),next.windowID==frame.windowID,
+        if let next=await capture(pid,session:session),sameToolbar(selected,next),next.scope == .selected,
            let cropped=next.image.cropping(to:next.field.input.integral) {
             let req=VNRecognizeTextRequest();req.recognitionLevel = .accurate
             req.recognitionLanguages=["en-US","zh-Hans"];req.usesLanguageCorrection=false
@@ -206,6 +305,6 @@ enum LiveSearchVisual {
                 }
             }
         }
-        return "已粘贴至 Serato 搜索框；搜索文字未能完整验证 / Pasted into Serato; query not fully verified"
+        return "已尝试粘贴至 Serato 全部搜索；文字未能完整验证 / Paste attempted; query not fully verified"
     }
 }

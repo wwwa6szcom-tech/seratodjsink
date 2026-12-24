@@ -29,7 +29,12 @@ MAX_ADJACENT_GAP = 120
 MAX_LOAD_INTERVAL = 15 * 60
 MAX_ASSETS = 100_000
 MAX_HISTORY_ROWS = 250_000
+# Warm queries should remain short; a first generation may need longer to
+# open a cold SQLite page cache and read ~137k historical rows. Reserve a
+# bounded presentation phase even when the history stage times out.
 MAX_QUERY_SECONDS = 2.5
+MAX_COLD_QUERY_SECONDS = 5.5
+PRESENTATION_RESERVE_SECONDS = .45
 DAY = 86_400
 # Epoch seconds explicitly observed in Serato 4.0.0. Dates before 2000,
 # millisecond-looking values and future timestamps are not silently converted.
@@ -55,11 +60,18 @@ def _result(state="ready"):
 
 
 def _contained_paths(tracks, roots):
-    roots=tuple(Path(r) for r in roots or ())
-    if not roots:return set()
-    return {path_key(p) for p in tracks if isinstance(p,str) and
-            Path(p).is_absolute() and ".." not in Path(p).parts and
-            any(inside(Path(p),r) for r in roots)}
+    # This is lexical authorization, not a filesystem walk. Avoid building
+    # each Path three times and constructing every ancestor for every track.
+    root_parts=tuple(Path(r).parts for r in roots or ())
+    if not root_parts:return set()
+    allowed=set()
+    for raw in tracks:
+        if not isinstance(raw,str) or "\x00" in raw:continue
+        p=Path(raw); parts=p.parts
+        if not p.is_absolute() or ".." in parts:continue
+        if any(parts[:len(root)]==root for root in root_parts):
+            allowed.add(path_key(p))
+    return allowed
 
 
 class _Resolver:
@@ -69,7 +81,7 @@ class _Resolver:
     def __call__(self, raw):
         # Absolute and central boot-volume-relative IDs only, using exactly
         # the importer's portable path semantics. No file stats or basename.
-        if not isinstance(raw,str) or not 0<len(raw)<=4096:return None
+        if not isinstance(raw,str) or not 0<len(raw)<=4096 or "\x00" in raw:return None
         if raw in self.cache:return self.cache[raw]
         # Fast exact comparison for the overwhelmingly common local portable
         # IDs; the existing strict importer resolves uncommon URI aliases.
@@ -77,6 +89,15 @@ class _Resolver:
         if quick.startswith(("Users/","Volumes/")):quick="/"+quick
         if quick in self.allowed:
             self.cache[raw]=quick;return quick
+        # A canonical absolute/central volume path not present in the exact
+        # authorized set cannot become authorized through the slower importer.
+        # Preserve its normal URI/Windows/separator normalization on uncommon
+        # noncanonical spellings. This avoids thousands of negative Path
+        # resolutions for known inaccessible/off-index assets in a large DB.
+        if (quick.startswith("/") and not quick.startswith("//") and "//" not in quick
+            and "\\" not in quick and "/./" not in quick and not quick.endswith("/.")
+            and "/../" not in quick and not quick.endswith("/..")):
+            self.cache[raw]=None;return None
         paths=portable_candidates(raw,self.db,[],self.home)
         keys={path_key(p) for p in paths}
         result=next(iter(keys)) if len(keys)==1 else None
@@ -130,10 +151,13 @@ class CategoryMemory:
     def __init__(self):
         self._key=None
         self._summary=None
+        self._metadata_key=None
+        self._metadata=None
         self._authorized_key=None
         self._allowed=None
         self._signature=None
         self.build_count=0 # testable diagnostics; contains no private paths
+        self.metadata_build_count=0
 
     def _authorized(self,tracks,roots,index_identity):
         roots_key=tuple(sorted(map(str,roots or ())))
@@ -192,7 +216,7 @@ class CategoryMemory:
             return actual if aid in (None,0) and actual in summary["by_path"] else None
         return linked
 
-    def _build(self,con,db,allowed,home,now,ac,hc,sc,active,check_budget):
+    def _build_metadata(self,con,db,allowed,home,now,ac,check_budget):
         resolver=_Resolver(db,allowed,home)
         expressions=["id","substr(portable_id,1,4097)",
                      "time_added" if "time_added" in ac else "NULL",
@@ -214,9 +238,18 @@ class CategoryMemory:
             entry=by_path.setdefault(path,dict(added_at=None,play_count=None))
             if added is not None:entry["added_at"]=max(entry["added_at"] or added,added)
             if count is not None:entry["play_count"]=max(entry["play_count"] if entry["play_count"] is not None else count,count)
-        summary=dict(by_id=by_id,by_path=by_path,resolver=resolver,last_play={},
-                     history_count=defaultdict(int),links=defaultdict(lambda:defaultdict(list)),
-                     state="ready")
+        check_budget()
+        return dict(by_id=by_id,by_path=by_path,resolver=resolver)
+
+    @staticmethod
+    def _empty_history(metadata,state):
+        return dict(**metadata,last_play={},history_count=defaultdict(int),
+                    links=defaultdict(lambda:defaultdict(list)),state=state)
+
+    def _build_history(self,con,metadata,now,hc,sc,active,check_budget):
+        # Work in separate containers. An interrupted historical scan can
+        # never publish partial last-play or directional counts.
+        summary=self._empty_history(metadata,"ready")
         required={"id","session_id","asset_id","portable_id","deck","played","start_time","end_time"}
         if not required.issubset(hc) or not {"id","start_time","end_time"}.issubset(sc):
             summary["state"]="history_unsupported";return summary
@@ -290,7 +323,7 @@ class CategoryMemory:
                 reference_portable_id=None, *, current_session_id=None,
                 birthtimes=None,file_births=None,now=None,home=None,new_days=NEW_DAYS,
                 dormant_days=DORMANT_DAYS,habit_lookback_days=HABIT_LOOKBACK_DAYS,
-                deadline_seconds=MAX_QUERY_SECONDS,include=("habits","new","dormant"),
+                deadline_seconds=None,include=("habits","new","dormant"),
                 index_identity=None,avoid_repeats=True):
         out=_result()
         now=time.time() if now is None else float(now)
@@ -300,7 +333,17 @@ class CategoryMemory:
         if not math.isfinite(now) or not 1<=new_days<=365 or not 1<=dormant_days<=3650 or not 1<=habit_lookback_days<=3650:
             return _result("invalid_request")
         include=set(include)
-        deadline=time.monotonic()+deadline_seconds
+        started=time.monotonic()
+        # Explicit caller/test budgets remain hard limits. Only the default
+        # extends when this process actually has to build a cold generation.
+        if deadline_seconds is not None:
+            if type(deadline_seconds) not in (int,float) or not math.isfinite(deadline_seconds) or deadline_seconds<0:
+                return _result("invalid_request")
+            limit=float(deadline_seconds)
+        else:
+            limit=MAX_COLD_QUERY_SECONDS if self._summary is None else MAX_QUERY_SECONDS
+        final_deadline=started+limit
+        deadline=final_deadline
         def check_budget():
             if time.monotonic()>deadline:raise TimeoutError("category deadline")
         con=None
@@ -324,11 +367,29 @@ class CategoryMemory:
             key=(str(Path(db)),disk.st_dev,disk.st_ino,str(home),signature,roots_key,index_identity,
                  asset_gen,tuple(sorted(active)),session_gen,supported)
             if self._key!=key or self._summary is None:
-                summary=self._build(con,db,allowed,home,now,ac,hc,sc,active,check_budget)
-                # Publish only complete successful summary; no partial cache
-                # becomes authoritative if a query deadline was exceeded.
-                self._summary=summary;self._key=key;self.build_count+=1
+                if deadline_seconds is None:
+                    limit=MAX_COLD_QUERY_SECONDS
+                    final_deadline=started+limit
+                # A small presentation reserve permits returning new-track
+                # metadata and current session counts even if history expires.
+                deadline=final_deadline-min(PRESENTATION_RESERVE_SECONDS,limit*.15)
+                if self._metadata_key!=key or self._metadata is None:
+                    metadata=self._build_metadata(con,db,allowed,home,now,ac,check_budget)
+                    self._metadata=metadata;self._metadata_key=key;self.metadata_build_count+=1
+                else:
+                    metadata=self._metadata
                 out["cache_hit"]=False
+                try:
+                    summary=self._build_history(con,metadata,now,hc,sc,active,check_budget)
+                except (TimeoutError,sqlite3.OperationalError) as exc:
+                    if not isinstance(exc,TimeoutError) and time.monotonic()<=deadline:
+                        raise
+                    # Only complete asset dates survive; no partial history
+                    # is presented as known or cached as a completed summary.
+                    summary=self._empty_history(metadata,"deadline")
+                else:
+                    self._summary=summary;self._key=key;self.build_count+=1
+                deadline=final_deadline
             else:
                 summary=self._summary;out["cache_hit"]=True
             out["state"]=summary["state"]
@@ -336,11 +397,20 @@ class CategoryMemory:
             resolver=summary["resolver"]
             if reference_portable_id is not None and resolver(reference_portable_id)!=current:
                 current=None
-            active_plays=self._current_played(con,summary,active,now,check_budget)
+            try:
+                active_plays=self._current_played(con,summary,active,now,check_budget)
+            except (TimeoutError,sqlite3.OperationalError) as exc:
+                if not isinstance(exc,TimeoutError) and time.monotonic()<=deadline:raise
+                # A complete history without today's repeat verification is
+                # not safe to report as ready under avoid_repeats.
+                return _result("deadline")
             current_plays=active_plays.get(verified_current,{})
             uncertain_recent={p for plays in active_plays.values() for p in plays}
             out["current_session_verified"]=verified_current is not None
             out["current_session_played"]=set(current_plays)
+            # Native status-only prewarming needs neither per-track output nor
+            # counts of unknown fields; the summary itself is complete.
+            if not include:return out
             if "habits" in include and current in summary["links"]:
                 for path,timestamps in summary["links"][current].items():
                     n=len(timestamps)-bisect_left(timestamps,habit_cutoff)
@@ -353,8 +423,9 @@ class CategoryMemory:
                 if added is None:out["unknowns"]["added_date"]+=1
                 if count is None:out["unknowns"]["play_count"]+=1
                 elif count==0:out["unknowns"]["count_zero"]+=1
-                if count==0 and last is not None:out["unknowns"]["conflicting_count"]+=1
-                if count is None or last is None:out["unknowns"]["last_play"]+=1
+                if summary["state"]=="ready":
+                    if count==0 and last is not None:out["unknowns"]["conflicting_count"]+=1
+                    if count is None or last is None:out["unknowns"]["last_play"]+=1
                 if path==current:continue
                 if "new" in include and added is not None and added>=cutoff and (not avoid_repeats or path not in current_plays):
                     out["new"][path]=dict(added_at=added,source="serato_added")

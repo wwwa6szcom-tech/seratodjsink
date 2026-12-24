@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ShadyCore
 
 /// A returned identity means its source exposed a title, artist, and transport
 /// evidence. An empty or unsupported deck is never inferred from history.
@@ -11,6 +12,7 @@ struct LiveDeck: Equatable, Sendable {
     let title: String
     let artist: String
     let transport: Transport
+    let output:LiveVisualOutput
     let bpm: Double?
     let key: String
     let fromVisual: Bool
@@ -23,14 +25,16 @@ struct LiveDeck: Equatable, Sendable {
     let portableID:String?
     let loadEventID:Int64?
     let loadedAt:Double?
+    let markedPlayed:Bool?
     init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,key:String="",
          fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false,
-         isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil) {
+         isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil,
+         output:LiveVisualOutput = .unknown,markedPlayed:Bool?=nil) {
         self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.key=key;self.fromVisual=fromVisual
         self.identityVerified=identityVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
         self.isEmptyVerified=isEmptyVerified;self.isStale=isStale
         self.isLoadedVerified=isLoadedVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
-        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt
+        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt;self.output=output;self.markedPlayed=markedPlayed
     }
     var displayIdentity:String? {
         guard identityVerified,!isEmptyVerified else { return nil }
@@ -44,12 +48,12 @@ struct LiveDeck: Equatable, Sendable {
     func staleCopy() -> Self {
         .init(number:number,title:title,artist:artist,transport:.unknown,bpm:bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true,
-              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt)
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,markedPlayed:markedPlayed)
     }
-    func withTransport(_ transport:Transport,bpm:Double?=nil)->Self {
+    func withTransport(_ transport:Transport,bpm:Double?=nil,output:LiveVisualOutput?=nil)->Self {
         .init(number:number,title:title,artist:artist,transport:transport,bpm:bpm ?? self.bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:isStale,
-              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt)
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,output:output ?? self.output,markedPlayed:markedPlayed)
     }
     static func unknown(_ number: Int) -> Self {
         .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil,identityVerified:false)
@@ -277,18 +281,15 @@ enum LiveAX {
     /// If the verified 4.0.0 window lacks the search field, its documented
     /// Ctrl+F shortcut may focus global library search (target exact PID only).
     /// Never type or paste blindly; re-verify field, All scope and focus first.
-    static let needsVisualSearch="已复制并尝试定位全部搜索；焦点未验证，请手动粘贴 / Copied; search focus unverified"
+    static let needsVisualSearch="已复制；需要画面验证全部搜索框 / Copied; search focus unverified"
 
+    /// Visual actions authenticate the exact front Serato PID and launch,
+    /// independently of Qt's incomplete focused/main AX attributes. The
+    /// caller additionally verifies CG window ID, bounds and topmost target.
     static func searchWindowStillVerified(pid:pid_t,session:String)->Bool {
         guard AXIsProcessTrusted(),let running=runningSerato(),running.version=="4.0.0",
               running.app.processIdentifier==pid,running.session==session,
               NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return false }
-        let app=AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app,0.12)
-        guard let win=window(app),role(win)=="AXWindow",string(win,kAXSubroleAttribute)=="AXStandardWindow",
-              let name=string(win,kAXTitleAttribute),normalize(name).contains("serato dj pro"),
-              let focused=element(app,kAXFocusedWindowAttribute),CFEqual(focused,win),
-              let main=element(app,kAXMainWindowAttribute),CFEqual(main,win) else { return false }
         return true
     }
 
@@ -307,36 +308,14 @@ enum LiveAX {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return "已复制；无法确认 Serato 前台 / Copied only" }
         let app=AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app,0.12)
-        guard let win=window(app) else { return "已复制；无可读 Serato 窗口 / Copied only" }
-        if let result=verifiedSearch(title,app:app,win:win,pid:pid) { return result }
-        guard running.version=="4.0.0", focusAllSearchShortcut(app:app,window:win,pid:pid) else {
+        if let win=window(app),let result=verifiedSearch(title,app:app,win:win,pid:pid) { return result }
+        // The optional explicit-click visual route authenticates its own
+        // frontmost owner and window. Qt can omit AXFocusedWindow altogether;
+        // this is not a reason to issue a blind shortcut or blind paste.
+        guard running.version=="4.0.0",searchWindowStillVerified(pid:pid,session:running.session) else {
             return "已复制；无法确认「全部」搜索框 / Copied only"
         }
-        // The documented shortcut is a navigation action, not proof that
-        // focus actually changed. Re-read the live accessible UI.
-        Thread.sleep(forTimeInterval:0.25)
-        if let current=window(app),let result=verifiedSearch(title,app:app,win:current,pid:pid) { return result }
         return needsVisualSearch
-    }
-
-    private static func focusAllSearchShortcut(app:AXUIElement,window win:AXUIElement,pid:pid_t)->Bool {
-        // See Serato 4.0 official library navigation/keyboard shortcut docs.
-        // A standard focused Serato main window is mandatory; never issue
-        // keys through a global event tap or another app.
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
-              role(win)=="AXWindow",string(win,kAXSubroleAttribute)=="AXStandardWindow",
-              let name=string(win,kAXTitleAttribute),normalize(name).contains("serato dj pro"),
-              let focused=element(app,kAXFocusedWindowAttribute),CFEqual(focused,win),
-              let main=element(app,kAXMainWindowAttribute),CFEqual(main,win),
-              let down=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:true),
-              let up=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:false)
-        else { return false }
-        down.flags = .maskControl
-        up.flags = .maskControl
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return false }
-        down.postToPid(pid)
-        up.postToPid(pid)
-        return true
     }
 
     /// Nil means no verified safe field was found/changed. A text-set

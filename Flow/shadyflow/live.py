@@ -18,12 +18,16 @@ import unicodedata
 from dataclasses import replace
 from .core import Store, positive_bpm, decode_embedding, path_key
 from .live_rank import rank_live, verified_live_matches
+from .genre import style_payload
 from .history_categories import category_context, birthtime_still_matches
+from .played_history import read_played_session
 from .serato import columns, connect, default_db, first, q, resolve_path
 from .library_import import Importer, safe_stat, inside, candidates as portable_candidates, volume_roots
 from pathlib import Path
 
-MODES = {"combined":"智能综合", "smooth":"平稳", "up":"升能", "down":"降能"}
+MAX_RECOMMENDATIONS=72
+CATEGORY_VERIFY_BUDGET=216
+MODES = {"combined":"智能综合", "smooth":"平稳", "up":"升能", "down":"降能", "cross":"跨风格"}
 # Read only a small recent sample and cap SQL work even for an unindexed or
 # damaged library. Read failures never prevent the content-based ranking.
 HISTORY_ROWS = 384
@@ -149,6 +153,11 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     total = len(tracks)
     base = {"ok":True, "count":total, "audio_count":audio, "reference":None, "matches":[],
             "habits":[],"new_tracks":[],"dormant":[],"session_played_count":None,"history_state":"not_requested"}
+    # Display-only recorded events are independent of AI matching and
+    # folder permission. Audio references still require positive safe_stat.
+    source_db=history_db if history_db is not None else default_db()
+    recorded=read_played_session(source_db,current_session_id)
+    base.update(recorded.payload(tracks,roots,verified,reference_portable_id=reference_portable_id))
     if status_only:
         # Optional browse requires real authorized tracks. It is independent
         # of the active Deck, so never label these results as AI matches.
@@ -170,15 +179,15 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
                         items=sorted(context.get(kind,{}).items(),key=lambda kv:(
                             -(60*min(365,kv[1]["days_since_played"])/365+
                               25*math.log1p(min(kv[1]["play_count"],100))/math.log1p(100)),kv[0]))
-                    for path,meta in items[:128]:
-                        if len(base[field])>=24:break
+                    for path,meta in items[:CATEGORY_VERIFY_BUDGET]:
+                        if len(base[field])>=MAX_RECOMMENDATIONS:break
                         t=tracks.get(path)
                         if t is None:continue
                         st=verified(t)
                         if not st or (t.mtime and (t.mtime!=st.st_mtime_ns or t.size!=st.st_size)):continue
                         row={"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
                              "title":t.title,"artist":t.artist,"bpm":t.bpm if positive_bpm(t.bpm) else None,
-                             "key":t.key,"genre":t.genre,"score":0,"audio_similarity":None}
+                             "key":t.key,**style_payload(t),"artwork_file":t.path if roots else None,"score":0,"audio_similarity":None}
                         if kind=="new":
                             if meta["source"]=="file_birthtime" and not birthtime_still_matches(meta,st):continue
                             row.update(added_at=meta["added_at"],added_source=meta["source"],
@@ -250,7 +259,10 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     # Serato BPM/key/genre remain usable immediately.
     if not current.mtime:
         current.audio_embedding=current.embedding_model=""
-    source_db=history_db if history_db is not None else default_db()
+    # Exact reference confirmation also excludes prior instances of that
+    # exact track when selecting the most recent previous event.
+    base.update(recorded.payload(tracks,roots,verified,current_path=current.path,
+                                 reference_portable_id=reference_portable_id))
     context={}
     if use_history and roots is not None:
         context=category_context(source_db,current.path,tracks,roots,
@@ -259,6 +271,10 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
             memory=getattr(snapshot_provider,"category_memory",None),
             index_identity=getattr(snapshot_provider,"signature",None))
     played=set(context.get("current_session_played",set()))
+    # The fast initial pass skips the all-history join but still excludes
+    # positively recorded, qualified current-session plays (when available).
+    if not use_history and recorded.state=="ready":
+        played.update(e.path for e in recorded.events if e.path and e.ended_at-e.started_at>=30)
     base["history_state"]=context.get("state","not_requested")
     if context.get("current_session_verified") is True:
         base["session_played_count"]=len(played)
@@ -269,19 +285,21 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     habits=context.get("habits",{})
     if use_history:
         history={p:min(3,meta["count"]) for p,meta in habits.items()}
-        if not history and context.get("state")!="ready":
+        # A cold-history deadline must not trigger a second SQL scan in
+        # the same request. Content ranking continues without historical bias.
+        if not history and context.get("state") not in ("ready","deadline"):
             history=history_counts(source_db,(t.path for t in candidates))
     else:history={}
     def verified_candidate(t):
         st=verified(t)
         return bool(st and (not t.mtime or (t.mtime==st.st_mtime_ns and t.size==st.st_size)))
-    ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history)
-    matches=verified_live_matches(ranked,verified_candidate,limit=24)
+    ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history,expanded=True)
+    matches=verified_live_matches(ranked,verified_candidate,limit=MAX_RECOMMENDATIONS,expanded=True)
     by_match={m.track.path:m for m,identity in ranked}
     def brief(t):
         return {"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
                 "title":t.title, "artist":t.artist, "bpm":t.bpm if positive_bpm(t.bpm) else None,
-                "key":t.key,"genre":t.genre}
+                "key":t.key,**style_payload(t),"artwork_file":t.path if roots else None}
     def fit_score(path):
         m=by_match.get(path)
         return m.score if m else 0
@@ -307,7 +325,7 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
         out=[];attempts=0
         for path,meta in items:
             if path in excluded or path==current.path or path not in tracks:continue
-            if len(out)>=24 or attempts>=128:break
+            if len(out)>=MAX_RECOMMENDATIONS or attempts>=CATEGORY_VERIFY_BUDGET:break
             attempts+=1
             track=tracks[path]
             if not verified_candidate(track):continue

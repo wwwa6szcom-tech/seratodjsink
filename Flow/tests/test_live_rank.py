@@ -153,3 +153,40 @@ class LiveRankingTests(TestCase):
         self.assertIn("显式 Edit 标签",result[0].reason)
         other=next(m for m in result if m.track.title==incidental.title)
         self.assertIn("风格待确认",other.reason)
+
+
+    def test_expanded_keeps_best_first_and_marks_broader_transitions(self):
+        ref=song("Reference","Ref",bpm=100)
+        strict=song("Exact",bpm=100,key="8A")
+        broad=song("Tempo transition",bpm=114,key="8A")
+        distant=song("Genre bridge",bpm=101,key="8A",genre="Rock")
+        extreme=song("Too distant",bpm=155,key="3A",genre="Rock",embedding=None)
+        ranked=rank_live(ref,[broad,distant,strict,extreme],expanded=True)
+        result=verified_live_matches(ranked,lambda t:True,limit=72,expanded=True)
+        names=[m.track.title for m in result]
+        self.assertEqual(names[0],"Exact")
+        for title in ("Tempo transition",):
+            m=next(m for m in result if m.track.title==title)
+            self.assertTrue(m.reason.startswith("拓展推荐"))
+            self.assertLessEqual(m.score,39)
+        self.assertNotIn("Too distant",names)
+        self.assertNotIn("Genre bridge",names)
+        explicit=rank_live(ref,[distant],expanded=True,mode="跨风格")
+        self.assertTrue(explicit)
+
+    def test_expanded_does_not_discard_secondary_choices_after_eight_good(self):
+        ref=song("Reference","Ref",bpm=100)
+        strict=[song(f"Strong {i}",artist=f"Artist {i}",bpm=100) for i in range(12)]
+        broad=[song(f"Broader {i}",artist=f"Other {i}",bpm=114) for i in range(75)]
+        result=verified_live_matches(rank_live(ref,strict+broad,expanded=True),lambda t:True,limit=72,expanded=True)
+        self.assertEqual(len(result),72)
+        self.assertTrue(all(not m.reason.startswith("拓展推荐") for m in result[:12]))
+        self.assertTrue(all(m.reason.startswith("拓展推荐") for m in result[12:]))
+
+
+    def test_genre_disagreement_not_overridden_by_bpm_and_similar_embedding(self):
+        ref=song("Reference", "DJ", genre="House", bpm=100)
+        wrong=song("Breakbeat", genre="Drum & Bass", bpm=100, genre_tags=["House"])
+        correct=song("Similar house", genre="Afro House", bpm=101)
+        result=verified_live_matches(rank_live(ref,[wrong,correct],expanded=True),lambda t:True,limit=72,expanded=True)
+        self.assertEqual([m.track.title for m in result],["Similar house"])

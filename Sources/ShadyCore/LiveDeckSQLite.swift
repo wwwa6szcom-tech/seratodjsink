@@ -14,8 +14,10 @@ public enum LiveDeckSQLite {
         public let portableID: String
         public let bpm: Double?
         public let key: String
+        /// Serato's per-load ever-played marker, never a live meter.
+        public let markedPlayed:Bool?
         fileprivate static func empty(_ n: Int) -> Self {
-            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil,key:"")
+            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil,key:"",markedPlayed:nil)
         }
     }
     public struct Snapshot: Equatable, Sendable {
@@ -62,12 +64,14 @@ public enum LiveDeckSQLite {
         do {
             try execute(db,"PRAGMA query_only=ON")
             try execute(db,"BEGIN")
+            var hasPlayedMarker=false
             for (table,required) in [
                 ("history_session",Set(["id","start_time","end_time"])),
                 ("history_entry",Set(["id","session_id","asset_id","deck","start_time","end_time","name","artist","portable_id","bpm","key"]))
             ] {
                 let fields=try query(db,"PRAGMA table_info(\(table))"){ text($0,1,limit:500).lowercased() }
                 guard required.isSubset(of:Set(fields)) else { return .unavailable("schema_unverified") }
+                if table=="history_entry" { hasPlayedMarker=fields.contains("played") }
             }
             struct Session {
                 let id:Int64?
@@ -83,7 +87,8 @@ public enum LiveDeckSQLite {
             guard start >= launchTime-2,start <= now+2 else { return .unavailable("session_stale") }
             let current=try query(db,"SELECT id FROM history_session WHERE end_time=-1 AND start_time>=? LIMIT 2",bind:{ sqlite3_bind_double($0,1,launchTime-2) }){ integer($0,0) }
             guard current.count==1,current[0]==sid else { return .unavailable("session_ambiguous") }
-            let rows=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key FROM history_entry WHERE session_id=? AND end_time=-1 LIMIT 3",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Row? in
+            let playedExpression=hasPlayedMarker ? "played" : "NULL"
+            let rows=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key,\(playedExpression) FROM history_entry WHERE session_id=? AND end_time=-1 LIMIT 3",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Row? in
                 let d:String
                 switch sqlite3_column_type(stmt,1) {
                 case SQLITE_INTEGER:d=String(sqlite3_column_int64(stmt,1))
@@ -95,7 +100,8 @@ public enum LiveDeckSQLite {
                 return .init(number:n,loaded:true,eventID:integer(stmt,0),loadedAt:number(stmt,2),
                              title:text(stmt,3,limit:500),artist:text(stmt,4,limit:500),
                              portableID:text(stmt,5,limit:4096,trim:false),
-                             bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil },key:text(stmt,7,limit:64))
+                             bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil },key:text(stmt,7,limit:64),
+                             markedPlayed:integer(stmt,8).flatMap { $0==0 ? false : $0==1 ? true : nil })
             }
             guard rows.count<=2 else { return .unavailable("decks_ambiguous") }
             var opened:[Int:Row]=[:]

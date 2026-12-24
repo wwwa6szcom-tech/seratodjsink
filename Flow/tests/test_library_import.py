@@ -133,12 +133,32 @@ class ImportTests(unittest.TestCase):
         class Model: identity="test-model"
         def fake_analyze(path,source,hints,previous,model):
             from dataclasses import replace
-            return replace(previous,mtime=Path(path).stat().st_mtime_ns,size=Path(path).stat().st_size,energy=.4,audio_embedding=pack_embedding([1,2]),embedding_model=model.identity)
+            return replace(previous,mtime=Path(path).stat().st_mtime_ns,size=Path(path).stat().st_size,energy=.4,audio_embedding=pack_embedding([1,2]),embedding_model=model.identity,style_analysis_version="style-v1")
         with patch("shadyflow.audio.bundled_model",return_value="fake"),patch("shadyflow.audio.LocalGenreModel",return_value=Model()),patch("shadyflow.audio.analyze",side_effect=fake_analyze) as analyze:
             result=self.imp.analyze(1);self.assertEqual(result["analyzed_count"],1);self.assertEqual(result["audio_count"],1)
             result=self.imp.analyze(1);self.assertEqual(result["audio_count"],2)
             result=self.imp.analyze(1);self.assertEqual(result["analyzed_count"],0)
             self.assertEqual(analyze.call_count,2)
+    def test_legacy_genre_analysis_backfill_abstention_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        a=self.track(self.music,"A.mp3")
+        self.make_db([(1,str(a),"A","X",100,"8A","")])
+        self.imp.authorize([str(self.music)]);self.imp.sync()
+        tracks=self.store.load();t=tracks[str(a)];st=a.stat()
+        t.mtime,t.size,t.energy=st.st_mtime_ns,st.st_size,.5
+        t.audio_embedding=pack_embedding([1,2]);t.embedding_model="test-model"
+        t.genre="Trap";t.genre_source="AI 预测 50%"
+        self.store.save(tracks)
+        model=SimpleNamespace(identity="test-model",analyze_content=Mock(return_value=("待确认",.3,pack_embedding([1,2]))))
+        with patch("shadyflow.audio.bundled_model",return_value="fake"),patch("shadyflow.audio.LocalGenreModel",return_value=model),patch("shadyflow.audio.metadata",return_value=({},30.)):
+            self.assertEqual(self.imp.analyze(1)["analyzed_count"],1)
+            migrated=self.store.load()[str(a)]
+            self.assertEqual(migrated.style_analysis_version,"style-v1")
+            self.assertEqual(migrated.genre,"待确认")
+            self.assertEqual(migrated.mtime,st.st_mtime_ns)
+            self.assertEqual(self.imp.analyze(1)["analyzed_count"],0)
+            model.analyze_content.assert_called_once()
     def test_batch_model_unavailable(self):
         self.imp.authorize([str(self.music)])
         with patch("shadyflow.audio.bundled_model",return_value=None):

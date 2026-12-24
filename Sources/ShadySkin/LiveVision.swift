@@ -29,11 +29,17 @@ actor LiveVisionObserver {
     private var lastLayout:LiveVisualLayout?
     private var headers:[Int:(identity:String,empty:Bool,count:Int,stamp:Double)]=[:]
     private var lastAnchor:LayoutAnchor?
+    private var databaseSessionID:Int64?
+    private var lastTransportAnchorAttempt:Double?
+    private var lastFrameSize:CGSize?
     private let contrastContext=CIContext(options:nil)
-    func reset() { samples=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil }
+    func reset() {
+        samples=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
+        databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil
+    }
 
     @available(macOS 14.0,*)
-    func observe() async -> LiveDeckReport {
+    func observe(database:LiveDeckReport?=nil) async -> LiveDeckReport {
         guard let running=LiveAX.runningSerato() else {
             reset();return .unavailable("未检测到 Serato / Serato unavailable")
         }
@@ -43,6 +49,13 @@ actor LiveVisionObserver {
         }
         guard CGPreflightScreenCaptureAccess(),running.version=="4.0.0" else {
             reset();return unavailable("屏幕识别仅支持已授权的 Serato 4.0.0 双唱盘布局 / Visual layout not supported")
+        }
+        let exactDatabase:LiveDeckReport? = database.flatMap { value in
+            value.databaseVerified && value.session==session ? value : nil
+        }
+        if database != nil && exactDatabase==nil { reset();return unavailable("当前唱盘会话待验证 / Deck session unverified") }
+        if databaseSessionID != exactDatabase?.databaseSessionID {
+            samples=[:];headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
         }
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -54,10 +67,15 @@ actor LiveVisionObserver {
             guard windows.count==1,let w=windows.first else {
                 reset();return unavailable("无法唯一确认 Serato 双唱盘窗口 / No unique Serato window")
             }
-            if lastWindow != w.windowID { reset(); lastWindow=w.windowID }
+            if lastWindow != w.windowID {
+                reset();lastWindow=w.windowID;databaseSessionID=exactDatabase?.databaseSessionID
+            }
             let filter=SCContentFilter(desktopIndependentWindow:w)
             let config=SCStreamConfiguration()
-            let scale=min(2.0,2880.0/w.frame.width)
+            // The exact DB path needs only the centered control glyphs,
+            // never title OCR. Keep the stock screenshot resolution for
+            // the legacy OCR path; transport uses a smaller 1920px frame.
+            let scale=min(2.0,(exactDatabase == nil ? 2880.0 : 1920.0)/w.frame.width)
             config.width=Int(w.frame.width*scale)
             config.height=Int(w.frame.height*scale)
             config.showsCursor=false
@@ -65,6 +83,12 @@ actor LiveVisionObserver {
             config.ignoreShadowsSingleWindow=true
             let image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
             let captureTime=ProcessInfo.processInfo.systemUptime
+            if let db=exactDatabase {
+                guard LiveAX.runningSerato()?.session==session else {
+                    reset();return unavailable("Serato 会话已变化 / Serato session changed")
+                }
+                return transportOnly(db,image:image,wallTime:captureTime)
+            }
             let request=VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.recognitionLanguages=["en-US","zh-Hans"]
@@ -116,6 +140,95 @@ actor LiveVisionObserver {
         } catch {
             samples=[:];headers=[:];lastAnchor=nil;return unavailable("屏幕读取未验证 / Visual observation unavailable")
         }
+    }
+
+    /// Exact DB row identities are authenticated by the caller immediately
+    /// before and after this capture. No title/duration OCR or inference from
+    /// load order: three recent samples of two positively identified control
+    /// glyphs and the current accent-relative color establish transport.
+    private func transportOnly(_ database:LiveDeckReport,image:CGImage,wallTime:Double)->LiveDeckReport {
+        let frame=CGSize(width:CGFloat(image.width),height:CGFloat(image.height))
+        if lastFrameSize != frame {
+            samples=[:];lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
+        }
+        func geometry(_ anchor:LayoutAnchor)->Bool {
+            let offsets=[0.0,-0.004,0.004,-0.008,0.008]
+            return [anchor.left,anchor.right].allSatisfy { sync in
+                offsets.contains { offset in
+                    glyphPair(image,x:sync.midX+CGFloat(anchor.mode.playOffset+offset),y:sync.midY,layout:anchor.mode)
+                }
+            }
+        }
+        var anchor=lastAnchor
+        // Every cached geometry is corroborated again in the actual frame.
+        // Layout changes cannot reuse previous control samples.
+        if let cached=anchor,!geometry(cached) {
+            anchor=nil;lastAnchor=nil;samples=[:]
+        }
+        if anchor==nil, lastTransportAnchorAttempt.map({ wallTime-$0>=8 }) ?? true {
+            lastTransportAnchorAttempt=wallTime
+            // One pixel-only calibration pass. Small mode/SYNC recognition
+            // is an infrequent fallback; never run full song-header OCR.
+            // A failed calibration yields waiting, not an invented play.
+            anchor=pixelLayout(image,words:[],allowOCR:false)
+            if anchor==nil { anchor=localizedLayout(image).0 }
+            if let found=anchor,!geometry(found) { anchor=nil }
+        }
+        guard let anchor else {
+            samples=[:]
+            return .init(decks:database.decks,status:"播放控件待验证 / Playback controls unverified",
+                         capability:false,session:database.session,databaseSessionID:database.databaseSessionID,
+                         lastLoadedNumber:database.lastLoadedNumber)
+        }
+        if lastLayout != anchor.mode { samples=[:];lastLayout=anchor.mode }
+        lastAnchor=anchor
+        let rows=database.decks.map { row -> LiveDeck in
+            if row.isEmptyVerified { samples[row.number]=nil;return row.withTransport(.stopped) }
+            guard row.isLoadedVerified,let identity=row.identity else {
+                samples[row.number]=nil;return row.withTransport(.unknown)
+            }
+            let sync=row.number==1 ? anchor.left : anchor.right
+            let state=controlState(image,sync:sync,logo:anchor.logo,number:row.number,layout:anchor.mode)
+            guard state.verified else { samples[row.number]=nil;return row.withTransport(.unknown) }
+            let sample=LiveVisualSample(identity:identity,empty:false,seconds:nil,wallTime:wallTime,
+                                        button:state.button,controlVerified:true)
+            var recent=samples[row.number] ?? []
+            if let old=recent.last,old.identity != identity || old.button != state.button ||
+                !(0.7...5.5).contains(wallTime-old.wallTime) { recent=[] }
+            recent.append(sample)
+            recent=Array(recent.suffix(3));samples[row.number]=recent
+            switch LivePlaybackEvidence.transport(recent) {
+            case .playing:return row.withTransport(.playing)
+            case .stopped:return row.withTransport(.stopped)
+            case .unknown:return row.withTransport(.unknown)
+            }
+        }
+        return .init(decks:rows,status:"Serato 实时播放控件 / Serato verified play controls",
+                     capability:rows.allSatisfy{$0.transport != .unknown},session:database.session,
+                     databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
+    }
+
+    private func glyphPair(_ image:CGImage,x:CGFloat,y:CGFloat,layout:LiveVisualLayout)->Bool {
+        let preceding=CGFloat(layout == .extended ? 0.027 : 0.024)
+        return LivePlaybackEvidence.playGlyph(pixelGrid(image,x:x,y:y,halfWidth:0.008,halfHeight:0.010,size:24),width:24,height:24) &&
+            [CGFloat(0),-0.003,0.003].contains { delta in
+                LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:x-preceding+delta,y:y,
+                    halfWidth:0.010,halfHeight:0.011,size:24),width:24,height:24)
+            }
+    }
+
+    private func controlState(_ image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout)
+        -> (button:LiveVisualSample.Button,verified:Bool) {
+        let playX=sync.midX+CGFloat(layout.playOffset)
+        let accentX:CGFloat=number==1 ? 0.014 : 0.985
+        let accentY=sync.midY+(logo.midY-sync.midY)*0.64
+        let values=Set([0.0,-0.004,0.004,-0.008,0.008].compactMap { offset -> LiveVisualSample.Button? in
+            let x=playX+CGFloat(offset)
+            guard glyphPair(image,x:x,y:sync.midY,layout:layout) else { return nil }
+            let button=buttonAt(image,x:x,y:sync.midY,accentX:accentX,accentY:accentY)
+            return button == .unknown ? nil : button
+        })
+        return values.count==1 ? (values.first ?? .unknown,true) : (.unknown,false)
     }
 
     private func consume(_ seen:Seen?, number:Int,wallTime:Double)->LiveDeck {
@@ -279,9 +392,9 @@ actor LiveVisionObserver {
     /// symmetric verified controls can recover mode when toolbar OCR fails.
     /// If only one side is readable, an explicit toolbar mode still permits
     /// that deck to be read without inventing the other.
-    private func pixelLayout(_ image:CGImage,words:[Word])->LayoutAnchor? {
+    private func pixelLayout(_ image:CGImage,words:[Word],allowOCR:Bool=true)->LayoutAnchor? {
         var markers=words.filter { (0.035...0.185).contains($0.rect.midX) && $0.rect.midY>0.90 }
-        if !markers.contains(where:{ modeLabel($0.content) != nil }) {
+        if allowOCR && !markers.contains(where:{ modeLabel($0.content) != nil }) {
             markers += localizedWords(image,rect:CGRect(x:0.035,y:0.905,width:0.15,height:0.092),languages:["zh-Hans","en-US"])
         }
         let modes=Set(markers.compactMap{ modeLabel($0.content) })

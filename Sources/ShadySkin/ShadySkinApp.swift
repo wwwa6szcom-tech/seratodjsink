@@ -11,7 +11,6 @@ struct ShadySkinApp: App {
         WindowGroup("DJ NB — 专业 DJ 工具集") {
             StudioView(model: model)
                 .frame(minWidth: 1100, minHeight: 690)
-                .preferredColorScheme(.dark)
         }
         .defaultSize(width: 1430, height: 840)
         .windowResizability(.contentMinSize)
@@ -27,13 +26,14 @@ struct StudioView: View {
     @ObservedObject var model: StudioModel
     @StateObject private var flowLauncher = FlowLauncher()
     @AppStorage("englishLanguage") private var english = false
+    @AppStorage("DJNB.interface.dark") private var darkInterface = false
     @State private var draft = SeratoSkinDraft()
     @State private var page: StudioPage = .home
     @State private var installedVersion: String?
-    private let panel = Color(themeHex: "#121316")
-    private let canvas = Color(themeHex: "#090A0C")
+    private var panel: Color { darkInterface ? Color(themeHex: "#121316") : .white }
+    private var canvas: Color { darkInterface ? Color(themeHex: "#090A0C") : Color(themeHex: "#F5F5F7") }
     private let red = Color(themeHex: "#EF1744")
-    private let separator = Color.white.opacity(0.12)
+    private var separator: Color { Color.primary.opacity(0.12) }
 
     private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
 
@@ -54,6 +54,8 @@ struct StudioView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(canvas)
+        .tint(red)
+        .preferredColorScheme(darkInterface ? .dark : .light)
         .task { refreshInstalledVersion(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
         .sheet(isPresented:$flowLauncher.librarySheet) { LibraryConsentView(launcher:flowLauncher,english:english) }
         .onChange(of: english) { value in flowLauncher.live.setLanguage(value) }
@@ -101,7 +103,7 @@ struct StudioView: View {
             Text("by：ACKARY")
                 .font(.system(size: 12, weight: .medium))
                 .tracking(1)
-                .foregroundStyle(Color.white.opacity(0.48))
+                .foregroundStyle(.secondary)
                 .fixedSize()
                 .accessibilityLabel("by ACKARY")
             Spacer(minLength: 2)
@@ -119,24 +121,25 @@ struct StudioView: View {
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(.secondary)
             }.help("GitHub")
+            Button { darkInterface.toggle() } label: {
+                Image(systemName: darkInterface ? "sun.max" : "moon")
+                    .font(.system(size: 18, weight: .medium)).foregroundStyle(Color.primary)
+            }.buttonStyle(.plain).help(t("切换软件黑白界面", "Toggle app appearance"))
             Button { page = .settings } label: {
                 Image(systemName: "gearshape").font(.system(size: 20))
-                    .foregroundStyle(page == .settings ? red : .white)
+                    .foregroundStyle(page == .settings ? red : Color.primary)
             }.buttonStyle(.plain).help(t("设置与兼容检测", "Settings and compatibility"))
         }
         .padding(.horizontal, 21)
         .frame(height: 66)
-        .background {
-            LinearGradient(colors: [Color(themeHex: "#101114"), Color(themeHex: "#241117"), Color(themeHex: "#101114")],
-                           startPoint: .leading, endPoint: .trailing)
-        }
+        .background(panel)
     }
 
     private func navTab(_ title: String, _ target: StudioPage) -> some View {
         Button { page = target } label: {
             VStack(spacing: 9) {
                 Text(title).font(.system(size: 17, weight: page == target ? .semibold : .medium))
-                    .foregroundStyle(page == target ? red : Color.white.opacity(0.86))
+                    .foregroundStyle(page == target ? red : Color.primary)
                     .fixedSize()
                 Capsule().fill(page == target ? red : .clear).frame(height: 3)
             }.padding(.horizontal, 4).padding(.top, 10)
@@ -261,6 +264,16 @@ struct StudioView: View {
                         Text("English").tag(true)
                     }.pickerStyle(.segmented).frame(maxWidth: 250)
                 }.padding(13).background(panel, in: RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(t("显示外观", "Appearance")).font(.headline)
+                    Picker(t("主界面", "Main window"), selection: $darkInterface) {
+                        Text(t("浅色", "Light")).tag(false)
+                        Text(t("深色", "Dark")).tag(true)
+                    }.pickerStyle(.segmented).frame(maxWidth: 340)
+                    OverlayAppearanceSetting(live: flowLauncher.live, english: english)
+                    Text(t("主界面和浮窗独立保存，不改变 Serato 皮肤。", "App and overlay appearance are saved separately and never change the Serato skin."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(13).background(panel, in: RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 11) {
                     Text(t("Serato 安装检测（只读）", "Serato installation inspection (read-only)")).font(.headline)
                     Text(t("4.0.0 是实机验证基线。安装检测不代表换肤或实时识别兼容，后续版本必须独立验证。",
@@ -302,7 +315,8 @@ private struct HomeLiveSummary: View {
     @ObservedObject var live: LiveSessionModel
     let english: Bool
     private let red = Color(themeHex: "#EF1744")
-    private let canvas = Color(themeHex: "#0B0C0E")
+    @Environment(\.colorScheme) private var scheme
+    private var canvas: Color { scheme == .dark ? Color(themeHex: "#0B0C0E") : Color(themeHex: "#F5F5F7") }
     private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
 
     var body: some View {
@@ -318,6 +332,9 @@ private struct HomeLiveSummary: View {
                             .font(.caption.weight(.semibold)).foregroundStyle(red)
                         Text(deck.title).font(.headline).lineLimit(1)
                         Text(deck.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let style=live.referenceGenre {
+                            SongGenreBadge(value:style.label(english),source:style.genreSource)
+                        }
                     } else {
                         Text(t("等待识别演出唱盘", "Waiting for playing deck")).font(.subheadline.weight(.semibold))
                         Text(t("进入 AI 推荐查看实时识别状态", "Open AI picks to view live discovery status"))
@@ -327,7 +344,7 @@ private struct HomeLiveSummary: View {
                 Spacer(minLength: 0)
             }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(canvas, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.12)))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12)))
             Text(t("下一首 · 智能接歌", "Next track · intelligent mixing")).font(.headline)
             if live.matches.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -343,6 +360,7 @@ private struct HomeLiveSummary: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(match.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                             Text(match.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            SongGenreBadge(value:match.styleLabel(english),source:match.genreSource)
                         }
                         Spacer(minLength: 4)
                         Text(match.bpm.map { String(format: "%.0f BPM", $0) } ?? "—")
@@ -414,5 +432,17 @@ private struct HomePerformanceControls: View {
                     .font(.headline).padding(6)
             }.buttonStyle(.borderedProminent).tint(red).disabled(live.preparationRunning && !live.overlayVisible)
         }
+    }
+}
+
+@MainActor
+private struct OverlayAppearanceSetting: View {
+    @ObservedObject var live: LiveSessionModel
+    let english: Bool
+    var body: some View {
+        Picker(english ? "Floating overlay" : "演出浮窗", selection: $live.overlayDark) {
+            Text(english ? "Light" : "浅色").tag(false)
+            Text(english ? "Dark" : "深色").tag(true)
+        }.pickerStyle(.segmented).frame(maxWidth: 340)
     }
 }
