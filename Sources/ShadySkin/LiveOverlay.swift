@@ -89,7 +89,16 @@ struct LiveOverlayView: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
-                ForEach(Array(model.matches.prefix(3).enumerated()),id:\.offset){ index,track in
+                HStack {
+                    Text(t("推荐","Recommendations")+" · "+String(model.matches.count))
+                        .font(.caption2.weight(.semibold))
+                    Spacer()
+                    Text(t("向下滚动查看更多","Scroll for more"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                ScrollView(.vertical,showsIndicators:true) {
+                    LazyVStack(spacing:4) {
+                        ForEach(Array(model.matches.enumerated()),id:\.offset){ index,track in
                     HStack(spacing:5) {
                         Text("\(index+1)").font(.caption2.weight(.semibold)).frame(width:15)
                             .foregroundStyle(.secondary)
@@ -105,12 +114,13 @@ struct LiveOverlayView: View {
                                 .background(Color.white.opacity(0.09),in:RoundedRectangle(cornerRadius:4))
                         }.buttonStyle(.plain).disabled(model.referenceStale)
                     }.padding(6).background(index==0 ? red.opacity(0.14) : Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:6))
-                }
+                        }
+                    }.padding(.trailing,3)
+                }.id(model.referenceDeck?.identity ?? "").frame(maxHeight:.infinity)
             }
             if !model.feedback.isEmpty {
                 Text(brief(model.feedback)).font(.caption2).foregroundStyle(.orange).lineLimit(2)
             }
-            Spacer(minLength:0)
             HStack(spacing:6) {
                 Text(t("透明度","Opacity")).font(.caption2)
                 Text("\(Int(model.opacity*100))%").font(.caption2.monospacedDigit())

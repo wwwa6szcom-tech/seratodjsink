@@ -153,8 +153,8 @@ enum LiveSearchVisual {
     /// Re-read distinct pixels on the exact Serato window. Only a positively
     /// selected entry or empty insertion caret is accepted, not just a
     /// visible search box or a guessed screen coordinate.
-    static func pasteVerified(title:String,query:String,pid:pid_t,session:String) async -> String {
-        let fallback="已复制歌名；无法验证 Serato 搜索框，请手动粘贴 / Copied title; search focus unverified"
+    static func pasteVerified(query:String,pid:pid_t,session:String) async -> String {
+        let fallback="已复制歌名和艺人；无法验证 Serato 搜索框，请手动粘贴 / Copied title and artist; search focus unverified"
         guard !query.isEmpty,query.count<=500,query.unicodeScalars.allSatisfy({!CharacterSet.controlCharacters.contains($0)}),
               CGPreflightScreenCaptureAccess(),LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return fallback }
         var verified:Frame?
@@ -168,30 +168,18 @@ enum LiveSearchVisual {
         }
         guard let frame=verified,ProcessInfo.processInfo.systemUptime-frame.stamp<1.25,
               LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return fallback }
-        // Clipboard must still be the title written by the explicit click.
-        // Never overwrite anything the DJ has since copied.
+        // The clipboard already contains the exact full query. Never alter
+        // or overwrite anything the DJ copied after this explicit click.
         let board=NSPasteboard.general
-        guard board.string(forType:.string)==title else { return fallback }
+        guard board.string(forType:.string)==query else { return fallback }
         let before=board.changeCount
         guard LiveAX.searchWindowStillVerified(pid:pid,session:session),
-              board.changeCount==before else { return fallback }
-        board.clearContents()
-        guard board.setString(query,forType:.string) else {
-            board.clearContents();_ = board.setString(title,forType:.string);return fallback
-        }
-        let temporary=board.changeCount
-        func restore() {
-            if board.changeCount==temporary,board.string(forType:.string)==query {
-                board.clearContents();_ = board.setString(title,forType:.string)
-            }
-        }
-        guard LiveAX.searchWindowStillVerified(pid:pid,session:session),
+              board.changeCount==before,board.string(forType:.string)==query,
               let down=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:true),
-              let up=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:false) else { restore();return fallback }
+              let up=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:false) else { return fallback }
         down.flags = .maskCommand;up.flags = .maskCommand
         down.postToPid(pid);up.postToPid(pid)
         try? await Task.sleep(nanoseconds:450_000_000)
-        restore()
         // Confirm actual query OCR on exact same Serato window; when too
         // long/truncated or OCR uncertain report paste, not verified success.
         if let next=await capture(pid),next.windowID==frame.windowID,
@@ -201,7 +189,7 @@ enum LiveSearchVisual {
             if (try? VNImageRequestHandler(cgImage:cropped,options:[:]).perform([req])) != nil {
                 let actual=(req.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:" ")
                 if LiveAX.normalize(actual)==LiveAX.normalize(query) {
-                    return "已复制歌名并搜索歌名+艺人 / Copied title; searched title + artist"
+                    return "已复制并搜索完整歌名和艺人 / Copied and searched full title and artist"
                 }
             }
         }

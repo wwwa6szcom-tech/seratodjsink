@@ -53,7 +53,7 @@ no Serato DB or music file writes.
 
 ## 0.3.4 physical file verification
 Metadata sync publishes the list immediately. A separate, lower-priority, read-only
-`--library-import verify` process checks the exact authorized indexed paths, without
+`--library-import verify` process checks the exact authorized indexed paths only when Serato is not running, without
 reading audio contents or walking folders. It returns available_count, verified_count
 and file_unavailable_count separately from Serato's own is_missing rows and unresolved
 volume-relative paths. A failed check means currently unavailable, not necessarily

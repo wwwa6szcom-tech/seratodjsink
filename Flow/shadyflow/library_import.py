@@ -1,10 +1,10 @@
 """Read-only library discovery and resumable local index for the native UI."""
 from __future__ import annotations
-import argparse, fcntl, json, os, sqlite3, stat, sys, tempfile
+import argparse, fcntl, hashlib, json, os, sqlite3, stat, sys, tempfile, time
 from pathlib import Path
 from dataclasses import replace
 from urllib.parse import urlparse, unquote
-from .core import Store, Track, EXTS, UNKNOWN, camelot, positive_bpm, classify_many, path_key, unpack_embedding, same_audio_model
+from .core import Store, Track, EXTS, UNKNOWN, camelot, positive_bpm, classify_many, path_key, decode_embedding, same_audio_model
 from .serato import connect, columns, first, q, records
 
 MAX_ROWS=500_000
@@ -174,11 +174,18 @@ def atomic_json(path,obj):
             os.replace(tmp,path)
         finally: tmp.unlink(missing_ok=True)
 
+def path_signature(paths):
+    digest=hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(os.fsencode(path));digest.update(b"\0")
+    return digest.hexdigest()
+
 class Importer:
     def __init__(self,store=None,home=None,volumes=None):
         self.store=store or Store()
         self.config=self.store.folder/"library_import.json"
         self.snapshot=self.store.folder/"serato_index.json"
+        self.availability=self.store.folder/"serato_availability.json"
         self.home=home; self.volumes=volumes
     def roots(self):
         if not self.config.exists(): return []
@@ -209,10 +216,20 @@ class Importer:
         authorized=[t for t in tracks.values() if any(inside(Path(t.path),r) for r in roots)]
         indexed=[t for t in authorized if active is None or t.path in active]
         info=json.loads(self.snapshot.read_text()) if self.snapshot.exists() else {}
+        previous={}
+        try:
+            saved=json.loads(self.availability.read_text())
+            if (info.get("signature") and saved.get("signature")==info["signature"]
+                and saved.get("roots")==sorted(map(str,roots))
+                and saved.get("verified_count")==len(indexed)):
+                previous=dict(last_available_count=saved["available_count"],
+                              last_file_unavailable_count=saved["file_unavailable_count"],
+                              last_verified_at=saved["verified_at"])
+        except (OSError,ValueError,KeyError,TypeError): pass
         return dict(ok=True,state="ready" if indexed else "empty",message="",roots=list(map(str,roots)),count=len(indexed),
-                    audio_count=sum(bool(t.embedding_model and unpack_embedding(t.audio_embedding)) for t in indexed),
+                    audio_count=sum(bool(t.mtime and t.embedding_model and decode_embedding(t.audio_embedding)) for t in indexed),
                     available_count=None,offline_count=info.get("missing",0),
-                    unauthorized_count=len(tracks)-len(authorized),unresolved_count=info.get("unresolved",0),**kw)
+                    unauthorized_count=len(tracks)-len(authorized),unresolved_count=info.get("unresolved",0),**previous,**kw)
     def inspect(self):
         rows,unresolved,errors,total,ns,missing=discover_rows(None,self.home,self.volumes)
         out=self.status(suggested_roots=suggest(rows,self.home,self.volumes),source_count=ns,serato_count=total,source_errors=errors)
@@ -244,7 +261,7 @@ class Importer:
                 t.genre_tags=classify_many(str(hints["genre"])); t.genre=t.genre_tags[0];t.genre_source="Serato"
             if t!=prev: changed+=1;tracks[p]=t
         if changed: self.store.save(tracks)
-        atomic_json(self.snapshot,{"paths":sorted(rows),"unresolved":unresolved,"missing":missing})
+        atomic_json(self.snapshot,{"paths":sorted(rows),"signature":path_signature(rows),"unresolved":unresolved,"missing":missing})
         return self.status(tracks,roots,changed_count=changed,source_count=ns,source_errors=errors,serato_count=total)
     def verify(self):
         """Read the indexed exact paths only, without audio or directory scans.
@@ -257,14 +274,21 @@ class Importer:
         if not roots or active is None:
             return {**result,"state":"authorization_required"}
         available=unavailable=0
-        import time
+        signature=path_signature(active)
         for i,p in enumerate(sorted(active)):
             if safe_stat(p,roots): available+=1
             else: unavailable+=1
             # Yield periodically during large libraries to keep live decks fluid.
             if i and i%128==0: time.sleep(0.015)
-        return {**result,"available_count":available,"file_unavailable_count":unavailable,
-                "verified_count":available+unavailable}
+        # A mount/sync/authorization change may race the independent check.
+        # Keep only last-checked counts for the exact same path list and roots.
+        if self.roots()!=roots or self.active_paths()!=active:
+            return {**result,"ok":False,"state":"verification_stale"}
+        checked=dict(signature=signature,roots=sorted(map(str,roots)),
+                     available_count=available,file_unavailable_count=unavailable,
+                     verified_count=available+unavailable,verified_at=time.time())
+        atomic_json(self.availability,checked)
+        return {**result,**{k:v for k,v in checked.items() if k not in ("signature","roots")}}
     def analyze(self,limit):
         from .audio import LocalGenreModel,bundled_model,analyze,analyze_ai
         if not 1<=limit<=100: raise ValueError("分析批次须为 1–100 首")

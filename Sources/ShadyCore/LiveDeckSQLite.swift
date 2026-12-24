@@ -1,0 +1,158 @@
+import Foundation
+import CSQLite
+
+/// Current opened rows only, never a playback-history prediction. Caller must
+/// independently verify the running 4.0.0 process and window before and after.
+public enum LiveDeckSQLite {
+    public struct Row: Equatable, Sendable {
+        public let number: Int
+        public let loaded: Bool
+        public let eventID: Int64?
+        public let loadedAt: Double?
+        public let title: String
+        public let artist: String
+        public let portableID: String
+        public let bpm: Double?
+        fileprivate static func empty(_ n: Int) -> Self {
+            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil)
+        }
+    }
+    public struct Snapshot: Equatable, Sendable {
+        public let ok: Bool
+        public let state: String
+        public let sessionID: Int64?
+        public let lastLoaded: Int?
+        public let decks: [Row]
+        fileprivate static func unavailable(_ state: String) -> Self {
+            .init(ok:false,state:state,sessionID:nil,lastLoaded:nil,decks:[])
+        }
+    }
+    private enum ReadError: Error { case failure }
+    private final class Deadline {
+        let date = ProcessInfo.processInfo.systemUptime + 0.45
+    }
+
+    public static var defaultURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Serato/Library/master.sqlite")
+    }
+    public static func read(url: URL = defaultURL, launchTime: Double,
+                            now: Double = Date().timeIntervalSince1970) -> Snapshot {
+        guard launchTime.isFinite, now.isFinite, launchTime > 0, launchTime <= now+2 else {
+            return .unavailable("launch_unverified")
+        }
+        guard url.isFileURL else { return .unavailable("database_unavailable") }
+        var handle: OpaquePointer?
+        // No immutable=1: Serato commits new deck events into live WAL.
+        // No OPEN_CREATE, no PRAGMA journal changes and no write transactions.
+        let result = sqlite3_open_v2(url.path,&handle,SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,nil)
+        defer { if let handle { sqlite3_close(handle) } }
+        guard result == SQLITE_OK, let db=handle else { return .unavailable("database_unavailable") }
+        let deadline=Deadline()
+        sqlite3_busy_timeout(db, 150)
+        sqlite3_progress_handler(db,500,{ context in
+            guard let context else { return 1 }
+            let budget=Unmanaged<Deadline>.fromOpaque(context).takeUnretainedValue()
+            return ProcessInfo.processInfo.systemUptime > budget.date ? 1 : 0
+        },Unmanaged.passUnretained(deadline).toOpaque())
+        defer {
+            sqlite3_progress_handler(db,0,nil,nil)
+            withExtendedLifetime(deadline) {}
+        }
+        do {
+            try execute(db,"PRAGMA query_only=ON")
+            try execute(db,"BEGIN")
+            for (table,required) in [
+                ("history_session",Set(["id","start_time","end_time"])),
+                ("history_entry",Set(["id","session_id","asset_id","deck","start_time","end_time","name","artist","portable_id","bpm","key"]))
+            ] {
+                let fields=try query(db,"PRAGMA table_info(\(table))"){ text($0,1,limit:500).lowercased() }
+                guard required.isSubset(of:Set(fields)) else { return .unavailable("schema_unverified") }
+            }
+            struct Session {
+                let id:Int64?
+                let start:Double?
+                let end:Double?
+            }
+            let sessions=try query(db,"SELECT id,start_time,end_time FROM history_session ORDER BY id DESC LIMIT 1"){
+                Session(id:integer($0,0),start:number($0,1),end:number($0,2))
+            }
+            guard let session=sessions.first else { return .unavailable("no_current_session") }
+            guard let sid=session.id, let start=session.start, let end=session.end else { return .unavailable("session_unverified") }
+            guard end == -1 else { return .unavailable("session_closed") }
+            guard start >= launchTime-2,start <= now+2 else { return .unavailable("session_stale") }
+            let current=try query(db,"SELECT id FROM history_session WHERE end_time=-1 AND start_time>=? LIMIT 2",bind:{ sqlite3_bind_double($0,1,launchTime-2) }){ integer($0,0) }
+            guard current.count==1,current[0]==sid else { return .unavailable("session_ambiguous") }
+            let rows=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key FROM history_entry WHERE session_id=? AND end_time=-1 LIMIT 3",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Row? in
+                let d:String
+                switch sqlite3_column_type(stmt,1) {
+                case SQLITE_INTEGER:d=String(sqlite3_column_int64(stmt,1))
+                case SQLITE_TEXT:d=text(stmt,1,limit:1,trim:false)
+                default:return nil
+                }
+                guard d=="1" || d=="2",let n=Int(d) else { return nil }
+                let tempo=number(stmt,6)
+                return .init(number:n,loaded:true,eventID:integer(stmt,0),loadedAt:number(stmt,2),
+                             title:text(stmt,3,limit:500),artist:text(stmt,4,limit:500),
+                             portableID:text(stmt,5,limit:4096,trim:false),
+                             bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil })
+            }
+            guard rows.count<=2 else { return .unavailable("decks_ambiguous") }
+            var opened:[Int:Row]=[:]
+            var ids=Set<Int64>()
+            for row in rows {
+                guard let row else { return .unavailable("deck_unverified") }
+                guard opened[row.number]==nil else { return .unavailable("decks_ambiguous") }
+                guard let id=row.eventID,ids.insert(id).inserted,let at=row.loadedAt,
+                      at>=start-2,at<=now+2 else { return .unavailable("load_unverified") }
+                opened[row.number]=row
+            }
+            let latest=opened.values.max { a,b in
+                if a.loadedAt != b.loadedAt { return (a.loadedAt ?? 0)<(b.loadedAt ?? 0) }
+                return (a.eventID ?? 0)<(b.eventID ?? 0)
+            }?.number
+            return .init(ok:true,state:"current_loaded_state",sessionID:sid,lastLoaded:latest,
+                         decks:[opened[1] ?? .empty(1),opened[2] ?? .empty(2)])
+        } catch { return .unavailable("database_unavailable") }
+    }
+    private static func execute(_ db:OpaquePointer,_ sql:String) throws {
+        guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else { throw ReadError.failure }
+    }
+    private static func query<T>(_ db:OpaquePointer,_ sql:String,
+                                 bind:((OpaquePointer)->Int32)?=nil,
+                                 row:(OpaquePointer)->T) throws -> [T] {
+        var prepared:OpaquePointer?
+        defer { if let prepared { sqlite3_finalize(prepared) } }
+        guard sqlite3_prepare_v2(db,sql,-1,&prepared,nil)==SQLITE_OK,let stmt=prepared else { throw ReadError.failure }
+        if let bind,bind(stmt) != SQLITE_OK { throw ReadError.failure }
+        var output:[T]=[]
+        var code=sqlite3_step(stmt)
+        while code==SQLITE_ROW {
+            output.append(row(stmt))
+            code=sqlite3_step(stmt)
+        }
+        guard code==SQLITE_DONE else { throw ReadError.failure }
+        return output
+    }
+    private static func integer(_ stmt:OpaquePointer,_ i:Int32)->Int64? {
+        guard sqlite3_column_type(stmt,i)==SQLITE_INTEGER else { return nil }
+        let value=sqlite3_column_int64(stmt,i)
+        return value>=0 ? value : nil
+    }
+    private static func number(_ stmt:OpaquePointer,_ i:Int32)->Double? {
+        let value:Double?
+        switch sqlite3_column_type(stmt,i) {
+        case SQLITE_INTEGER,SQLITE_FLOAT: value=sqlite3_column_double(stmt,i)
+        case SQLITE_TEXT: value=Double(text(stmt,i,limit:128))
+        default: value=nil
+        }
+        guard let value,value.isFinite else { return nil }
+        return value
+    }
+    private static func text(_ stmt:OpaquePointer,_ i:Int32,limit:Int,trim:Bool=true)->String {
+        guard sqlite3_column_type(stmt,i)==SQLITE_TEXT,let raw=sqlite3_column_text(stmt,i) else { return "" }
+        let bytes=Int(sqlite3_column_bytes(stmt,i))
+        guard bytes<=limit*4,let value=String(bytes:UnsafeBufferPointer(start:raw,count:bytes),encoding:.utf8),
+              value.unicodeScalars.count<=limit,!value.contains("\0") else { return "" }
+        return trim ? value.trimmingCharacters(in:.whitespacesAndNewlines) : value
+    }
+}

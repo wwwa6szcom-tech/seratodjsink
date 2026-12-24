@@ -49,6 +49,8 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(verified["unresolved_count"],1)
         self.assertEqual(self.imp.status()["count"],2)
         self.assertIsNone(self.imp.status()["available_count"]) # no stale availability claim
+        self.assertEqual(self.imp.status()["last_available_count"],1)
+        self.assertEqual(self.imp.status()["last_file_unavailable_count"],1)
         b.touch()
         self.assertEqual(self.imp.verify()["available_count"],2)
     def test_reject_escape_and_unapproved(self):

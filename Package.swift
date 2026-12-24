@@ -6,8 +6,9 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [.executable(name: "DJ-NB", targets: ["ShadySkin"])],
     targets: [
-        .target(name: "ShadyCore"),
+        .systemLibrary(name: "CSQLite"),
+        .target(name: "ShadyCore", dependencies: ["CSQLite"]),
         .executableTarget(name: "ShadySkin", dependencies: ["ShadyCore"]),
-        .testTarget(name: "ShadyCoreTests", dependencies: ["ShadyCore"])
+        .testTarget(name: "ShadyCoreTests", dependencies: ["ShadyCore", "CSQLite"])
     ]
 )

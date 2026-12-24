@@ -35,34 +35,6 @@ private struct LiveLibraryReport: Decodable, Sendable {
     }
 }
 
-/// Lightweight on-demand response from the bundled read-only SQLite
-/// helper. No AST or audio libraries are imported on this command.
-private struct LiveLoadedRow:Decodable {
-    let number:Int
-    let loaded:Bool
-    let eventID:Int64?
-    let loadedAt:Double?
-    let title:String
-    let artist:String
-    let portableID:String
-    let bpm:Double?
-    enum CodingKeys:String,CodingKey {
-        case number,loaded,title,artist,bpm
-        case eventID="event_id",loadedAt="loaded_at",portableID="portable_id"
-    }
-}
-private struct LiveLoadedSnapshot:Decodable {
-    let ok:Bool
-    let state:String
-    let sessionID:Int64?
-    let lastLoaded:Int?
-    let decks:[LiveLoadedRow]
-    enum CodingKeys:String,CodingKey {
-        case ok,state,decks
-        case sessionID="session_id",lastLoaded="last_loaded"
-    }
-}
-
 enum LiveMode: String, CaseIterable, Identifiable, Sendable {
     case combined,smooth,up,down
     var id: String { rawValue }
@@ -103,6 +75,13 @@ enum LiveWorker {
         env["PYTHONDONTWRITEBYTECODE"]="1"
         env["HF_HUB_OFFLINE"]="1"
         env["TRANSFORMERS_OFFLINE"]="1"
+        if arguments.first=="--live-recommend" {
+            // Small, bounded vector operations on a single worker during DJ
+            // playback; don't let BLAS reserve every core on Apple Silicon.
+            for key in ["OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","VECLIB_MAXIMUM_THREADS","NUMEXPR_NUM_THREADS"] {
+                env[key]="1"
+            }
+        }
         process.environment=env
         return process
     }
@@ -114,46 +93,28 @@ enum LiveWorker {
               let launch=running.app.launchDate?.timeIntervalSince1970,
               LiveAX.hasOwnedMainWindow(running) else { return nil }
         let token=running.session
-        do {
-            let process=try child(arguments:["--live-decks","--launch-time=\(launch)"])
-            let stdout=Pipe()
-            process.standardOutput=stdout;process.standardError=FileHandle.nullDevice
-            try process.run()
-            try? stdout.fileHandleForWriting.close()
-            let timeout=DispatchWorkItem {
-                if process.isRunning {
-                    process.terminate()
-                    Thread.sleep(forTimeInterval:0.25)
-                    if process.isRunning { kill(process.processIdentifier,SIGKILL) }
-                }
-            }
-            DispatchQueue.global().asyncAfter(deadline:.now()+4,execute:timeout)
-            defer { timeout.cancel() }
-            let data=stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard data.count<=32_000,let current=LiveAX.runningSerato(),current.session==token,
-                  LiveAX.hasOwnedMainWindow(current) else { return nil }
-            let payload=try JSONDecoder().decode(LiveLoadedSnapshot.self,from:data)
-            guard payload.ok,let sid=payload.sessionID else {
-                let invalid=["session_closed","session_stale","session_ambiguous","no_current_session","session_unverified","decks_ambiguous","deck_unverified","load_unverified"].contains(payload.state)
-                if invalid { return .init(decks:[.unknown(1),.unknown(2)],status:"当前曲库会话未确认 / Current session unverified",capability:false,session:token,databaseInvalidated:true) }
-                return nil
-            }
-            guard payload.decks.count==2,Set(payload.decks.map(\.number))==Set([1,2]) else { return nil }
-            if let latest=payload.lastLoaded, !payload.decks.contains(where:{$0.number==latest && $0.loaded}) { return nil }
-            if payload.decks.contains(where:{$0.loaded && ($0.eventID==nil || $0.loadedAt==nil)}) { return nil }
-            let decks=payload.decks.sorted{$0.number<$1.number}.map { row in
-                LiveDeck(number:row.number,title:row.title,artist:row.artist,
-                    transport:row.loaded ? .unknown : .stopped,bpm:row.bpm,
-                    identityVerified:row.loaded && !row.title.isEmpty && (!row.artist.isEmpty || !row.portableID.isEmpty),
-                    isEmptyVerified:!row.loaded,isLoadedVerified:row.loaded,
-                    portableID:row.loaded && !row.portableID.isEmpty ? row.portableID : nil,
-                    loadEventID:row.eventID,loadedAt:row.loadedAt)
-            }
-            return .init(decks:decks,status:"Serato 当前会话 · 实时载入状态 / Serato current loaded decks",
-                         capability:decks.allSatisfy{$0.transport != .unknown},session:token,
-                         databaseSessionID:sid,lastLoadedNumber:payload.lastLoaded)
-        } catch { return nil }
+        let payload=LiveDeckSQLite.read(launchTime:launch)
+        guard let current=LiveAX.runningSerato(),current.session==token,
+              LiveAX.hasOwnedMainWindow(current) else { return nil }
+        guard payload.ok,let sid=payload.sessionID else {
+            let invalid=["session_closed","session_stale","session_ambiguous","no_current_session","session_unverified","decks_ambiguous","deck_unverified","load_unverified"].contains(payload.state)
+            if invalid { return .init(decks:[.unknown(1),.unknown(2)],status:"当前曲库会话未确认 / Current session unverified",capability:false,session:token,databaseInvalidated:true) }
+            return nil
+        }
+        guard payload.decks.count==2,Set(payload.decks.map(\.number))==Set([1,2]) else { return nil }
+        if let latest=payload.lastLoaded, !payload.decks.contains(where:{$0.number==latest && $0.loaded}) { return nil }
+        if payload.decks.contains(where:{$0.loaded && ($0.eventID==nil || $0.loadedAt==nil)}) { return nil }
+        let decks=payload.decks.sorted{$0.number<$1.number}.map { row in
+            LiveDeck(number:row.number,title:row.title,artist:row.artist,
+                transport:row.loaded ? .unknown : .stopped,bpm:row.bpm,
+                identityVerified:row.loaded && !row.title.isEmpty && (!row.artist.isEmpty || !row.portableID.isEmpty),
+                isEmptyVerified:!row.loaded,isLoadedVerified:row.loaded,
+                portableID:row.loaded && !row.portableID.isEmpty ? row.portableID : nil,
+                loadEventID:row.eventID,loadedAt:row.loadedAt)
+        }
+        return .init(decks:decks,status:"Serato 当前会话 · 实时载入状态 / Serato current loaded decks",
+                     capability:decks.allSatisfy{$0.transport != .unknown},session:token,
+                     databaseSessionID:sid,lastLoadedNumber:payload.lastLoaded)
     }
 
     fileprivate static func query(_ deck: LiveDeck?, mode: LiveMode) throws -> LiveLibraryReport {
@@ -226,6 +187,7 @@ final class LiveSessionModel: ObservableObject {
     private let vision=LiveVisionObserver()
     private var timer: Timer?
     private var pollInFlight=false
+    private var lastFallbackProbe:Date?
     private var visualPollInFlight=false
     private var visualCache:(report:LiveDeckReport,signature:String,date:Date)?
     private var databaseSessionID:Int64?
@@ -295,6 +257,9 @@ final class LiveSessionModel: ObservableObject {
 
     func refreshLibrary() {
         guard !preparationRunning else { return }
+        // The direct importer already sends authoritative counts; status-only
+        // re-reads are unnecessary when a usable index is present.
+        if referenceDeck==nil && libraryCount>0 { return }
         queryCurrent(force:true)
     }
 
@@ -343,6 +308,7 @@ final class LiveSessionModel: ObservableObject {
         }
         if enabled == observing { if enabled { poll() }; return }
         generation=UUID()
+        lastFallbackProbe=nil
         observing=enabled
         timer?.invalidate(); timer=nil
         if enabled {
@@ -350,9 +316,10 @@ final class LiveSessionModel: ObservableObject {
             poll()
             // No audio inference in these polls; only read-only accessibility
             // observations or opt-in bounded screenshots.
-            timer=Timer.scheduledTimer(withTimeInterval:1.7,repeats:true) { [weak self] _ in
+            timer=Timer.scheduledTimer(withTimeInterval:2.0,repeats:true) { [weak self] _ in
                 Task { @MainActor in self?.poll() }
             }
+            timer?.tolerance=0.25
         } else {
             decks=[.unknown(1),.unknown(2)]
             clearReferenceState()
@@ -367,11 +334,15 @@ final class LiveSessionModel: ObservableObject {
         guard observing,!pollInFlight else { return }
         let token=generation
         pollInFlight=true
+        let fallbackDue=lastFallbackProbe.map { Date().timeIntervalSince($0)>=8 } ?? true
         ax.async { [weak self] in
-            // Current loaded metadata is queried FIRST, independent of the
-            // visible skin/layout or Screen Recording permission.
+            // A verified current DB read already authenticates the process
+            // before and after the transaction. Avoid continuous AX traversal
+            // of Serato's UI and OCR of its windows during a performance.
             let database=LiveWorker.loadedDecks()
-            let semantic=LiveAX.observe()
+            let currentSession=database?.session ?? LiveAX.runningSerato()?.session
+            let needsFallback=database == nil && fallbackDue && currentSession != nil
+            let semantic=needsFallback ? LiveAX.observe() : nil
             Task { @MainActor in
                 guard let self else { return }
                 self.pollInFlight=false
@@ -379,22 +350,39 @@ final class LiveSessionModel: ObservableObject {
                     if self.observing { self.poll() }
                     return
                 }
-                var base=semantic
-                if let database,database.databaseVerified,database.session==semantic.session {
-                    base=self.mergeDatabase(database,evidence:semantic)
-                    if let signature=base.databaseSignature,let cached=self.visualCache,
-                       cached.signature==signature,Date().timeIntervalSince(cached.date)<=4 {
-                        base=self.mergeDatabase(base,evidence:cached.report)
+                if let database,database.databaseVerified {
+                    if let last=self.lastReport,last.databaseVerified,
+                       last.session==database.session,last.databaseSessionID==database.databaseSessionID,
+                       last.decks==database.decks,last.lastLoadedNumber==database.lastLoadedNumber,
+                       !self.referenceStale,self.retryAfter==nil {
+                        // A quiet read refreshes freshness, not the UI or the
+                        // ranking process. Keep the stale timeout accurate.
+                        let now=Date()
+                        for value in database.decks where value.knownHeader {
+                            self.knownDecks[value.number]=(value,now)
+                        }
+                        if self.referenceDeck != nil { self.lastReferenceAt=now }
+                        return
                     }
-                } else if let database,database.databaseInvalidated,database.session==semantic.session {
-                    base = .init(decks:semantic.decks,status:database.status,capability:semantic.capability,
-                               session:semantic.session,databaseInvalidated:true)
+                    self.consume(database)
+                    return
                 }
-                self.consume(base)
-                // OCR can take much longer than one poll. It is never on the
-                // critical path for DB-loaded state or recommendation updates.
-                if self.visualEnabled,!base.capability,#available(macOS 14.0,*) {
-                    self.startVisual(base,token:token)
+                if needsFallback { self.lastFallbackProbe=Date() }
+                // Definitive invalidation must not be hidden by fallback
+                // throttling or retain a previous DB track as fresh.
+                if let database,database.databaseInvalidated {
+                    self.consume(database)
+                    return
+                }
+                guard let semantic else {
+                    if currentSession != self.sessionToken || self.lastReport?.databaseVerified == true {
+                        self.consume(.unavailable("等待确认 Serato 唱盘 / Waiting for verified Serato decks",session:currentSession))
+                    }
+                    return
+                }
+                self.consume(semantic)
+                if self.visualEnabled,!semantic.capability,#available(macOS 14.0,*) {
+                    self.startVisual(semantic,token:token)
                 }
             }
         }
@@ -580,7 +568,7 @@ final class LiveSessionModel: ObservableObject {
         let wasStale=referenceStale
         referenceDeck=a;referenceStale=false;lastReferenceAt=now
         referenceLabel=referenceText(picked.reason)
-        let bpm=a.bpm.map { String(format:"%.1f",$0) } ?? ""
+        let bpm=a.bpm.map { String(format:"%.0f",$0) } ?? ""
         let identity="\(a.number)|\(a.identity ?? "")|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
         if latestIdentity != identity {
             latestIdentity=identity
@@ -618,7 +606,7 @@ final class LiveSessionModel: ObservableObject {
                 self.queryInFlight=false
                 if self.queryGeneration==token && !self.preparationRunning {
                     switch result {
-                    case .failure: self.recommendationStatus="本地分析服务不可用，请检查完整安装包 / Local engine unavailable"; self.matches=[]; self.retryAfter=Date().addingTimeInterval(12)
+                    case .failure: self.recommendationStatus="本地分析服务不可用，请检查完整安装包 / Local engine unavailable"; self.matches=[]; self.retryAfter=Date().addingTimeInterval(30)
                     case .success(let report):
                         self.libraryCount=report.count
                         self.audioCount=report.audioCount
@@ -627,7 +615,7 @@ final class LiveSessionModel: ObservableObject {
                             self.matches=report.ok ? report.matches : []
                             self.recommendationStatus=self.describe(report.state)
                             if ["not_indexed","cache_error","stale_reference"].contains(report.state) {
-                                self.retryAfter=Date().addingTimeInterval(15)
+                                self.retryAfter=Date().addingTimeInterval(30)
                             }
                         } else if report.count==0 {
                             self.recommendationStatus="本地曲库为空，请先准备音乐 / Local library is empty"
@@ -659,18 +647,20 @@ final class LiveSessionModel: ObservableObject {
         guard !searchInFlight else {
             feedback="正在验证上一条搜索，请稍候 / Verifying previous search";return
         }
+        // Preserve the complete recommendation metadata, not a truncated UI
+        // label. All-library search uses the same text that remains copied.
+        let query=[track.title,track.artist].map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}
+            .filter{!$0.isEmpty}.joined(separator:" ")
+        guard !query.isEmpty else { feedback="曲目资料为空 / Track metadata empty";return }
         let board=NSPasteboard.general
         board.clearContents()
-        guard board.setString(track.title,forType:.string) else {
+        guard board.setString(query,forType:.string) else {
             feedback="复制失败 / Copy failed"; return
         }
-        if !autoSearch { feedback="已复制歌名 / Title copied"; return }
-        // The user can manually paste the title if AX cannot be verified;
-        // an automatically verified search uses title + artist for precision.
-        let query=[track.title,track.artist].filter{!$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}.joined(separator:" ")
-        feedback="已复制歌名，验证 Serato 搜索框 / Copied title; checking search field"
+        if !autoSearch { feedback="已复制完整歌名和艺人 / Copied full title and artist"; return }
+        feedback="已复制完整歌名和艺人，验证 Serato 搜索框 / Copied title and artist; checking search field"
         searchInFlight=true
-        let useVisual=searchVisualEnabled,title=track.title
+        let useVisual=searchVisualEnabled
         ax.async { [weak self] in
             let running=LiveAX.runningSerato()
             let message=LiveAX.search(query,allowActivate:!fromOverlay)
@@ -678,13 +668,13 @@ final class LiveSessionModel: ObservableObject {
                 if #available(macOS 14.0,*),useVisual {
                     let pid=running.app.processIdentifier,session=running.session
                     Task {
-                        let outcome=await LiveSearchVisual.pasteVerified(title:title,query:query,pid:pid,session:session)
+                        let outcome=await LiveSearchVisual.pasteVerified(query:query,pid:pid,session:session)
                         await MainActor.run { self?.feedback=outcome;self?.searchInFlight=false }
                     }
                     return
                 }
                 Task { @MainActor in
-                    self?.feedback="已复制歌名；开启「搜索画面验证」即可兼容 Serato 搜索框 / Copied title; enable visual search verification"
+                    self?.feedback="已复制歌名和艺人；开启「搜索画面验证」兼容 Serato 搜索框 / Copied title and artist; enable visual search verification"
                     self?.searchInFlight=false
                 }
                 return

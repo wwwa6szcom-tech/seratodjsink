@@ -51,7 +51,7 @@ class LiveBridgeTests(unittest.TestCase):
         from shadyflow.library_import import safe_stat
         with patch("shadyflow.live.safe_stat",wraps=safe_stat) as check:
             r=response_for(self.store,"Song","Artist",use_history=False)
-            self.assertLessEqual(check.call_count,129)
+            self.assertLessEqual(check.call_count,385)
         self.assertEqual(r["state"],"ready")
         self.assertEqual(r["matches"][0]["title"],"Match")
         self.assertIsNone(r["matches"][0]["audio_similarity"])
@@ -61,7 +61,8 @@ class LiveBridgeTests(unittest.TestCase):
         self.save(a,b)
         self.assertEqual(response_for(self.store,'Song','Artist')['state'],'ambiguous')
         r=response_for(self.store,'Song','Artist',reference_portable_id=a.path,use_history=False)
-        self.assertEqual(r["state"],"ready")
+        self.assertEqual(r["state"],"no_candidates")
+        self.assertEqual(r["reference"]["title"],"Song")
         self.assertEqual(response_for(self.store,'Other','Artist',reference_portable_id=a.path)["state"],"identity_unverified")
     def test_exact_portable_id_with_missing_artist(self):
         a=self.track('a.mp3','Untaged Cut','')
@@ -108,7 +109,8 @@ class LiveBridgeTests(unittest.TestCase):
         a={m['title']:m for m in aided['matches']}
         self.assertEqual(aided['matches'][0]['title'],'Never Played')
         self.assertEqual(a['Never Played']['score'],p['Never Played']['score'])
-        self.assertEqual(a['Poor Match']['score'],p['Poor Match']['score'])
+        self.assertNotIn('Poor Match',p)
+        self.assertNotIn('Poor Match',a)
         self.assertGreater(a['Frequent']['score'],p['Frequent']['score'])
         self.assertLessEqual(a['Frequent']['score']-p['Frequent']['score'],3)
         self.assertIn("历史播放偏好",a['Frequent']['reason'])

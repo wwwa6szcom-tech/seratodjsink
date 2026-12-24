@@ -15,7 +15,8 @@ import sys
 import time
 import unicodedata
 from dataclasses import replace
-from .core import Store, positive_bpm, recommend, unpack_embedding, path_key
+from .core import Store, positive_bpm, decode_embedding, path_key
+from .live_rank import rank_live, verified_live_matches
 from .serato import columns, connect, default_db, first, q, resolve_path
 from .library_import import Importer, safe_stat, inside, candidates as portable_candidates, volume_roots
 from pathlib import Path
@@ -121,7 +122,7 @@ def _available(t):
     return os.path.isfile(t.path)
 
 def _valid_embedding(track):
-    return bool(track.embedding_model and unpack_embedding(track.audio_embedding))
+    return bool(track.mtime and track.embedding_model and decode_embedding(track.audio_embedding))
 
 def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None):
     tracks = store.load()
@@ -131,7 +132,8 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     if paths is not None:
         tracks={p:t for p,t in tracks.items() if p in paths and any(inside(Path(p),r) for r in roots)}
     def verified(t):
-        return safe_stat(t.path,roots if roots is not None else [Path("/")])
+        try:return safe_stat(t.path,roots if roots is not None else [Path("/")])
+        except (OSError,ValueError,TypeError):return None
     total = len(tracks)
     audio = sum(_valid_embedding(t) for t in tracks.values())
     base = {"ok":True, "count":total, "audio_count":audio, "reference":None, "matches":[]}
@@ -202,18 +204,14 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     candidates=[t for t in tracks.values() if t.path!=current.path]
     history=history_counts(history_db if history_db is not None else default_db(),
                            (t.path for t in candidates)) if use_history else {}
-    # Rank without touching thousands of files. Verify only a bounded shortlist;
-    # rerank verified choices so missing files and stale vectors never appear.
-    preliminary=recommend(current,candidates,limit=128,mode=MODES.get(mode,"智能综合"),use_ai=True,history_counts=history,check_files=False)
-    checked=[]
-    for match in preliminary:
-        t=match.track
+    # Rank the full indexed library in memory. Verify real local fingerprints
+    # for a bounded, diverse shortlist, trying alternatives when files are
+    # missing. Metadata-only rows can never present a stale cached AI score.
+    def verified_candidate(t):
         st=verified(t)
-        if not st:continue
-        if t.mtime and (t.mtime!=st.st_mtime_ns or t.size!=st.st_size):continue
-        if not t.mtime:t=replace(t,audio_embedding="",embedding_model="")
-        checked.append(t)
-    matches=recommend(current,checked,limit=16,mode=MODES.get(mode,"智能综合"),use_ai=True,history_counts=history,check_files=False)
+        return bool(st and (not t.mtime or (t.mtime==st.st_mtime_ns and t.size==st.st_size)))
+    ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history)
+    matches=verified_live_matches(ranked,verified_candidate,limit=24)
     def brief(t):
         return {"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
                 "title":t.title, "artist":t.artist, "bpm":t.bpm if positive_bpm(t.bpm) else None,
@@ -234,6 +232,10 @@ def main(argv=None):
     p.add_argument("--allow-ellipsized-ocr",action="store_true",help="Allow unique explicitly truncated verified OCR identity")
     p.add_argument("--reference-portable-id",default=None,help="Exact local path from confirmed Serato deck asset")
     args=p.parse_args(argv)
+    # The local worker is lower priority than the DJ's audio application.
+    # No process priority change in imported helpers, tests or other tools.
+    try: os.nice(5)
+    except (AttributeError,OSError): pass
     try:
         result=response_for(Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr,reference_portable_id=args.reference_portable_id)
     except Exception:

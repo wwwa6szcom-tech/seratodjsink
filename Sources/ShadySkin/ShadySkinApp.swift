@@ -63,8 +63,11 @@ struct StudioView: View {
                 flowLauncher.seratoLaunched(app)
             }
         }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { note in
             refreshInstalledVersion()
+            if let app=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                flowLauncher.seratoTerminated(app)
+            }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
             if !flowLauncher.authorizedRoots.isEmpty {

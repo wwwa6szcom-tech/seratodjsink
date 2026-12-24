@@ -292,12 +292,12 @@ enum LiveAX {
     }
 
     static func search(_ title: String, allowActivate: Bool) -> String {
-        guard !title.isEmpty,title.count<=500 else { return "已复制歌名；搜索内容无法安全确认 / Copied title only" }
-        guard AXIsProcessTrusted() else { return "已复制歌名；辅助功能未授权 / Copied title; Accessibility unavailable" }
-        guard let running=runningSerato() else { return "已复制歌名；Serato 未确认 / Copied title only" }
+        guard !title.isEmpty,title.count<=500 else { return "已复制歌名和艺人；搜索内容无法安全确认 / Copied title and artist only" }
+        guard AXIsProcessTrusted() else { return "已复制歌名和艺人；辅助功能未授权 / Copied title and artist; Accessibility unavailable" }
+        guard let running=runningSerato() else { return "已复制歌名和艺人；Serato 未确认 / Copied title and artist only" }
         let pid=running.app.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            guard allowActivate else { return "已复制歌名；Serato 不在前台 / Copied only" }
+            guard allowActivate else { return "已复制歌名和艺人；Serato 不在前台 / Copied only" }
             _=running.app.activate(options: [])
             for _ in 0..<6 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
                 Thread.sleep(forTimeInterval:0.1)
@@ -383,6 +383,6 @@ enum LiveAX {
         guard AXUIElementSetAttributeValue(f,kAXValueAttribute as CFString,title as CFString) == .success,
               string(f,kAXValueAttribute) == title
         else { return "已复制；搜索结果未验证，请检查 / Search not confirmed" }
-        return "已复制歌名并搜索歌名+艺人 / Copied title; searched title + artist"
+        return "已复制并搜索完整歌名和艺人 / Copied and searched full title and artist"
     }
 }

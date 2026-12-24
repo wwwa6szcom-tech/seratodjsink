@@ -129,11 +129,16 @@ def pack_embedding(values):
     raw=array("b",[max(-127,min(127,round(127*(x/scale)))) for x in vals]).tobytes()
     return base64.b64encode(raw).decode("ascii")
 
-def unpack_embedding(encoded):
+def decode_embedding(encoded):
     if not isinstance(encoded,str) or not 4 <= len(encoded) <= 2732: return None
     try: raw=base64.b64decode(encoded,validate=True)
     except (binascii.Error, ValueError, TypeError): return None
-    if not 2 <= len(raw) <= 2048: return None
+    if not 2 <= len(raw) <= 2048 or raw.count(0)==len(raw): return None
+    return raw
+
+def unpack_embedding(encoded):
+    raw=decode_embedding(encoded)
+    if raw is None:return None
     vector=array("b",raw); norm=math.sqrt(sum(x*x for x in vector))
     return (vector,norm) if norm>0. else None
 
@@ -217,7 +222,7 @@ class Store:
             if p not in tracks or not isinstance(value,list) or len(value)!=3: continue
             model,embedding,error=value
             if isinstance(model,str) and isinstance(embedding,str) and isinstance(error,str):
-                if model and unpack_embedding(embedding):
+                if model and decode_embedding(embedding):
                     tracks[p].embedding_model,tracks[p].audio_embedding=model,embedding
                 tracks[p].ai_error=error
         return tracks

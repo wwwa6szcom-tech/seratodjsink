@@ -19,6 +19,8 @@ final class FlowLauncher: ObservableObject {
     @Published private(set) var verificationRunning=false
     private var verifyGeneration=UUID()
     private var verifyPending=false
+    private var verifyCancellation:LibraryImportCancellation?
+    private var lastAvailability:String?
     private var syncRequestPending=false
     private var syncRequestInFlight=false
     @Published var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyze") as? Bool ?? false {
@@ -47,6 +49,12 @@ final class FlowLauncher: ObservableObject {
             let report=try await Task.detached(priority:.utility) { try LibraryImportWorker.run(args,cancellation:cancellation) }.value
             if report.ok,let roots=report.roots { authorizedRoots=roots }
             if report.ok,let count=report.count { live.applyLibraryCounts(count,audioCount:report.audioCount ?? 0) }
+            if let available=report.lastAvailableCount,let unavailable=report.lastFileUnavailableCount,
+               let stamp=report.lastVerifiedAt {
+                let date=Date(timeIntervalSince1970:stamp)
+                let time=DateFormatter.localizedString(from:date,dateStyle:.short,timeStyle:.short)
+                lastAvailability="上次核验 \(time)：可用 \(available)，暂不可访问 \(unavailable) / Last checked \(time): \(available) available, \(unavailable) unavailable"
+            } else if args.first=="sync" { lastAvailability=nil }
             if let suggestions=report.suggestedRoots { suggestedRoots=suggestions }
             if let message=report.message,!message.isEmpty { libraryMessage=message }
             else if report.ok,let count=report.count {
@@ -85,6 +93,12 @@ final class FlowLauncher: ObservableObject {
         let name=(app.bundleURL?.lastPathComponent ?? app.localizedName ?? "").lowercased()
         guard name.contains("serato dj pro") else { return }
         analysisCancellation?.cancel()
+        if verificationRunning {
+            verifyGeneration=UUID();verifyPending=true;verifyCancellation?.cancel()
+        }
+        if !authorizedRoots.isEmpty {
+            availabilityMessage=lastAvailability ?? "演出优先：退出 Serato 后核对歌曲文件 / Performance first: verify files after Serato exits"
+        }
         guard !authorizedRoots.isEmpty else { return }
         refreshPending=true
         guard !seratoRefreshInFlight else { return }
@@ -106,6 +120,19 @@ final class FlowLauncher: ObservableObject {
                 try? await Task.sleep(nanoseconds:1_000_000_000)
             }
             refreshPending=false
+        }
+    }
+
+    func seratoTerminated(_ app:NSRunningApplication) {
+        let name=(app.bundleURL?.lastPathComponent ?? app.localizedName ?? "").lowercased()
+        guard name.contains("serato dj pro"),!authorizedRoots.isEmpty else { return }
+        // Resume only after actual process exit. Do not restart the verifier
+        // while a new Serato process is launching.
+        Task {
+            try? await Task.sleep(nanoseconds:700_000_000)
+            guard LiveAX.runningSerato()==nil else { return }
+            if live.observing { live.setObservationEnabled(false) }
+            scheduleAvailabilityVerification()
         }
     }
 
@@ -179,31 +206,46 @@ final class FlowLauncher: ObservableObject {
         guard !running,!libraryBusy else { return false }
         libraryMessage="正在直接读取 Serato 歌曲列表 / Reading Serato list directly"
         guard let result=await libraryCommand(["sync"]),result.ok else { return false }
-        live.refreshLibrary()
+        // Counts were already published by libraryCommand, so do not
+        // spawn a second status-only worker on each application startup.
+        if live.referenceDeck != nil { live.refreshLibrary() }
         scheduleAvailabilityVerification()
-        if startIdleAnalysis && autoAnalyze && LiveAX.runningSerato() == nil { startAnalysis() }
+        if startIdleAnalysis && autoAnalyze && LiveAX.runningSerato() == nil && !verificationRunning { startAnalysis() }
         return true
     }
 
     private func scheduleAvailabilityVerification() {
         verifyGeneration=UUID()
         verifyPending=true
-        availabilityMessage="正在后台核对歌曲文件，不影响即时推荐 / Verifying files in background; recommendations ready"
+        if LiveAX.runningSerato() != nil {
+            availabilityMessage=lastAvailability ?? "演出优先：退出 Serato 后核对歌曲文件 / Performance first: verify files after Serato exits"
+            verifyCancellation?.cancel()
+            return
+        }
+        availabilityMessage="正在后台核对歌曲文件 / Verifying files in background"
         guard !verificationRunning else { return }
         verificationRunning=true
         Task {
-            defer { verificationRunning=false }
-            while verifyPending {
+            defer {
+                verificationRunning=false;verifyCancellation=nil
+                if autoAnalyze && !live.observing && LiveAX.runningSerato()==nil { startAnalysis() }
+            }
+            while verifyPending && LiveAX.runningSerato()==nil {
                 verifyPending=false
                 let generation=verifyGeneration
+                let cancellation=LibraryImportCancellation()
+                verifyCancellation=cancellation
                 let result=try? await Task.detached(priority:.background) {
-                    try LibraryImportWorker.run(["verify"])
+                    try LibraryImportWorker.run(["verify"],cancellation:cancellation)
                 }.value
-                guard generation==verifyGeneration else { continue }
+                verifyCancellation=nil
+                guard generation==verifyGeneration,LiveAX.runningSerato()==nil else { continue }
                 if let result=result,result.ok,let available=result.availableCount,
                    let unavailable=result.fileUnavailableCount,let verified=result.verifiedCount,
                    let indexed=result.count,verified==indexed {
                     availabilityMessage="实际可用 \(available) 首 · 文件暂不可访问 \(unavailable) 首 / \(available) files available · \(unavailable) currently unavailable"
+                    let time=DateFormatter.localizedString(from:Date(),dateStyle:.short,timeStyle:.short)
+                    lastAvailability="上次核验 \(time)：可用 \(available)，暂不可访问 \(unavailable) / Last checked \(time): \(available) available, \(unavailable) unavailable"
                 } else {
                     availabilityMessage="文件完整性未确认；推荐时仍检查实际文件 / File availability unconfirmed; picks still verify files"
                 }
@@ -212,12 +254,12 @@ final class FlowLauncher: ObservableObject {
     }
 
     func startAnalysis() {
-        guard !analysisLoop,!libraryBusy,!running,!authorizedRoots.isEmpty,!live.observing else { return }
+        guard !analysisLoop,!libraryBusy,!running,!verificationRunning,!authorizedRoots.isEmpty,!live.observing,LiveAX.runningSerato()==nil else { return }
         autoAnalyze=true
         analysisLoop=true
         Task {
             defer { analysisLoop=false; live.refreshLibrary() }
-            while autoAnalyze && !live.observing && !running {
+            while autoAnalyze && !live.observing && !running && LiveAX.runningSerato()==nil {
                 guard let result=await libraryCommand(["analyze","--limit","12"]),result.ok else { return }
                 live.refreshLibrary()
                 guard let analyzed=result.analyzedCount, analyzed>0, analyzed>(result.analysisErrors ?? 0) else { return }
