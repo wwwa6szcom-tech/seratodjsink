@@ -280,11 +280,23 @@ public enum SearchVisualEvidence {
                         let r=diameter*rf
                         var ringHits=0
                         for k in 0..<16 {
-                            let angle=Double(k)*Double.pi/8
-                            let found=[-1.5,0.0,1.5].contains { dr in
-                                component(Int((cx+cos(angle)*(r+dr)).rounded()),Int((cy+sin(angle)*(r+dr)).rounded()))
+                            let angle: Double = Double(k) * Double.pi / 8.0
+                            let cosine: Double = cos(angle)
+                            let sine: Double = sin(angle)
+                            let offsets: [Double] = [-1.5, 0.0, 1.5]
+                            var found = false
+                            for dr in offsets {
+                                let radialDistance: Double = r + dr
+                                let dx: Double = cosine * radialDistance
+                                let dy: Double = sine * radialDistance
+                                let px: Int = Int((cx + dx).rounded())
+                                let py: Int = Int((cy + dy).rounded())
+                                if component(px, py) {
+                                    found = true
+                                    break
+                                }
                             }
-                            if found { ringHits+=1 }
+                            if found { ringHits += 1 }
                         }
                         guard ringHits>=13 else { continue }
                         var centerCount=0,centerLit=0
@@ -298,14 +310,27 @@ public enum SearchVisualEvidence {
                         // in one diagonal sector. A bare circle may match a
                         // slightly off-center template, but its outliers
                         // would be distributed around the rim, not a handle.
-                        let far=queue.map { (Double($0%width)-cx,Double($0/width)-cy) }
-                            .filter { hypot($0.0,$0.1)>r*1.28 }
-                        let handle=far.filter { pair in
-                            let dx=pair.0,dy=pair.1
-                            return dx>0 && sign*dy>0 && abs(dx-sign*dy)<=0.42*(abs(dx)+abs(dy))
+                        var farCount = 0
+                        var handleCount = 0
+                        var maximumHandleDistance: Double = 0
+                        let farThreshold: Double = r * 1.28
+                        for index in queue {
+                            let dx: Double = Double(index % width) - cx
+                            let dy: Double = Double(index / width) - cy
+                            let distance: Double = hypot(dx, dy)
+                            guard distance > farThreshold else { continue }
+                            farCount += 1
+                            let signedDY: Double = sign * dy
+                            let directionalError: Double = abs(dx - signedDY)
+                            let tolerance: Double = 0.42 * (abs(dx) + abs(dy))
+                            if dx > 0 && signedDY > 0 && directionalError <= tolerance {
+                                handleCount += 1
+                                maximumHandleDistance = max(maximumHandleDistance, distance)
+                            }
                         }
-                        if handle.count>=3,Double(handle.count)/Double(far.count)>=0.83,
-                           (handle.map{hypot($0.0,$0.1)}.max() ?? 0)>=r*1.46 { matched=true }
+                        if handleCount >= 3, farCount > 0,
+                           Double(handleCount) / Double(farCount) >= 0.83,
+                           maximumHandleDistance >= r * 1.46 { matched = true }
                     }
                 }}
             }
