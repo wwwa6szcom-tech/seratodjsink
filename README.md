@@ -1,11 +1,11 @@
-# DJ NB 0.3.11 · 功能测试版 · by：ACKARY
+# DJ NB 0.3.12 · 功能测试版 · by：ACKARY
 
 **0.3.11 实机回归测试重点：** 根据真实外接混音器演出发现的试听、回 Cue、循环、变速、重复载入与曲风分段问题，改进播放基准与选曲上下文。外接混音器实际主输出仍需硬件验收；原生独立换肤初始化尚未解决，保留已有安全备份与还原。
 
 为 macOS / Serato DJ Pro 用户开发的免费、开源、本地优先 DJ 工作台，默认简体中文、支持英文。MIT。
 本分支为待构建并待实机验收的开发版本，不是已经发布的正式演出工具。
 
-[English](README_EN.md) · [本版验收清单](docs/LIVE_0311_ACCEPTANCE.md) · [原生能力说明](docs/NATIVE_SKIN_CAPABILITIES.md) · [AI 原理及限制](docs/AI_CONTENT_RECOMMENDATION.md)
+[English](README_EN.md) · [本版验收清单](docs/LIVE_0312_ACCEPTANCE.md) · [原生能力说明](docs/NATIVE_SKIN_CAPABILITIES.md) · [AI 原理及限制](docs/AI_CONTENT_RECOMMENDATION.md)
 
 ## SKIN · 原生换肤（已准备引用限定）
 

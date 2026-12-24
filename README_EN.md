@@ -1,10 +1,10 @@
-# DJ NB 0.3.11 · Feature Test · by: ACKARY
+# DJ NB 0.3.12 · Feature Test · by: ACKARY
 
 **0.3.11 hardware regression candidate:** improves reference selection and recommendation context after a real external-mixer session showed cue audition, looping, tempo changes, duplicate loads and genre segments. Actual external mixer output still needs hardware qualification. Independent native skin initialization is not implemented; existing guarded backups/restoration remain available.
 
 A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 
-[简体中文](README.md) · [Test plan](docs/LIVE_0311_ACCEPTANCE.md) · [Native adapter capabilities](docs/NATIVE_SKIN_CAPABILITIES.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
+[简体中文](README.md) · [Test plan](docs/LIVE_0312_ACCEPTANCE.md) · [Native adapter capabilities](docs/NATIVE_SKIN_CAPABILITIES.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
 
 ## SKIN
 

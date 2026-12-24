@@ -31,6 +31,7 @@ struct LiveDeck: Equatable, Sendable {
     let markedPlayed:Bool?
     let device:String?
     var s11Recorded:Bool { device.map(DJMS11MixerEvidence.isExactModel) ?? false }
+    var offlineRecorded:Bool { device?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()=="offline" }
     init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,key:String="",
          fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false,
          isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil,

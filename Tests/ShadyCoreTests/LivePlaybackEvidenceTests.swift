@@ -49,6 +49,31 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         let empty=(0..<3).map { LiveVisualSample(identity:"",empty:true,seconds:nil,wallTime:Double($0)*1.5,button:.inactive) }
         XCTAssertEqual(LivePlaybackEvidence.transport(empty),.stopped)
     }
+    func testOfflinePlayControlsIndependentOfClockAndTheme() {
+        let dark=Array(repeating:LiveVisualRGB(16,18,20),count:100)
+        let teal=Array(repeating:LiveVisualRGB(65,165,143),count:100)
+        let blue=Array(repeating:LiveVisualRGB(15,108,180),count:100)
+        XCTAssertEqual(LivePlaybackEvidence.offlineButtonColor(interior:dark,previous:dark,geometryVerified:true),.inactive)
+        for fill in [teal,blue] {
+            XCTAssertEqual(LivePlaybackEvidence.offlineButtonColor(interior:fill,previous:dark,geometryVerified:true),.active)
+            XCTAssertEqual(LivePlaybackEvidence.offlineButtonColor(interior:fill,previous:dark,geometryVerified:false),.unknown)
+            XCTAssertEqual(LivePlaybackEvidence.offlineButtonColor(interior:fill,previous:fill,geometryVerified:true),.unknown)
+        }
+        XCTAssertEqual(LivePlaybackEvidence.offlineButtonColor(interior:Array(teal.prefix(50))+Array(dark.prefix(50)),previous:dark,geometryVerified:true),.unknown)
+        func frame(_ t:Double,_ button:LiveVisualSample.Button,_ id:String="db:X",verified:Bool=true)->LiveVisualSample {
+            .init(identity:id,empty:false,seconds:nil,wallTime:t,button:button,controlVerified:verified)
+        }
+        let play=[frame(1,.active),frame(2.5,.active)]
+        let pause=[frame(1,.inactive),frame(2.5,.inactive)]
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport(play,signal:.unknown),.playing)
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport(pause,signal:.quiet),.stopped)
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport(pause,signal:.present),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport([play[0]],signal:.present),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport([play[0],frame(2.5,.active,"db:Y")],signal:.present),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport([play[0],frame(2.5,.active,verified:false)],signal:.present),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.offlineTransport([play[0],frame(2.5,.inactive)],signal:.quiet),.unknown)
+    }
+
     func testRelativeAccentSupportsRedBlueAndPurpleButNotWallpaper() {
         let blue=LiveVisualRGB(16,116,191),red=LiveVisualRGB(223,35,50),purple=LiveVisualRGB(150,55,190)
         let gray=LiveVisualRGB(24,24,24),white=LiveVisualRGB(235,235,235)
@@ -95,6 +120,23 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         let quiet=LiveReferenceTracker.Observation(number:1,identity:"old",emptyVerified:false,transport:.unknown,channelSignal:.quiet)
         XCTAssertEqual(tracker.choose([quiet,active])?.number,2)
     }
+    func testSingleVerifiedDeckTwoCoherentClocksNotMereLoad() {
+        let bounds=LiveTrackClockEvidence.locate([
+            .init(seconds:84.0,rect:CGRect(x:0.393,y:0.804,width:0.054,height:0.018)),
+            .init(seconds:61.0,rect:CGRect(x:0.393,y:0.783,width:0.054,height:0.018))],deck:1)!
+        func frame(_ time:Double,_ elapsed:Double,_ remaining:Double,_ id:String="db:1")->LiveTrackClockEvidence.Sample {
+            let pair=LiveTrackClockEvidence.Pair(elapsed:elapsed,remaining:remaining,bounds:bounds.bounds)
+            return .init(identity:id,pair:pair,wallTime:time)
+        }
+        let a=frame(1,84.0,61.0),b=frame(4,87.0,58.0)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([a,b],signal:.unknown,oppositeEmptyVerified:true),.playing)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([a,b],signal:.unknown),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([a,frame(4,84.0,61.0)],signal:.quiet,oppositeEmptyVerified:true),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([a,frame(4,84.0,61.0),frame(7,84.0,61.0)],signal:.quiet,oppositeEmptyVerified:true),.stopped)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([a,frame(4,87.0,58.0,"db:2")],signal:.unknown,oppositeEmptyVerified:true),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([a,frame(4,3,142.0)],signal:.unknown,oppositeEmptyVerified:true),.unknown)
+    }
+
     func testDVSPositionProofWithDarkOrUnobservedPlayButton() {
         func sample(_ elapsed:Double,_ remaining:Double,_ time:Double,_ id:String="db:11")->LiveTrackClockEvidence.Sample {
             let tokens:[LiveTrackClockEvidence.Token]=[
@@ -293,6 +335,27 @@ final class LiveReferenceTrackerTests:XCTestCase {
         XCTAssertEqual(t.choose([deck(1,"A",.stopped),deck(2,"D",.playing)])?.number,2)
         XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,"D",.playing)])?.number,2)
         XCTAssertEqual(t.choose([deck(1,"A",.playing),deck(2,empty:true)])?.number,1)
+    }
+    func testExactOfflineReferenceSurvivesClockDropoutsAndOnlyHandoffSwitches() {
+        var t=LiveReferenceTracker()
+        XCTAssertNil(t.choose([deck(1,"db:A"),deck(2,empty:true)],currentSessionVerified:true))
+        XCTAssertEqual(t.choose([deck(1,"db:A",.playing),deck(2,empty:true)],currentSessionVerified:true)?.reason,.playing)
+        for _ in 0..<4 {
+            let retained=t.choose([deck(1,"db:A"),deck(2,empty:true)],currentSessionVerified:true)
+            XCTAssertEqual(retained?.identity,"db:A")
+            XCTAssertEqual(retained?.reason,.retainedReference)
+        }
+        // Loading, or even cueing, the opposite side without proof the
+        // original stopped cannot cause an automatic handoff.
+        XCTAssertEqual(t.choose([deck(1,"db:A"),deck(2,"db:B")],currentSessionVerified:true)?.identity,"db:A")
+        XCTAssertEqual(t.choose([deck(1,"db:A"),deck(2,"db:B",.playing)],currentSessionVerified:true)?.reason,.retainedReference)
+        XCTAssertEqual(t.choose([deck(1,"db:A",.stopped),deck(2,"db:B",.playing)],currentSessionVerified:true)?.identity,"db:B")
+        XCTAssertEqual(t.choose([deck(1,"db:C"),deck(2,"db:B")],currentSessionVerified:true)?.identity,"db:B")
+        // Replacing the reference with another load cannot inherit evidence.
+        XCTAssertNil(t.choose([deck(1,"db:C"),deck(2,"db:D")],currentSessionVerified:true))
+        XCTAssertNil(t.choose([deck(1,"db:C"),deck(2,"db:B")],currentSessionVerified:true))
+        t.reset()
+        XCTAssertNil(t.choose([deck(1,"db:A"),deck(2,empty:true)],currentSessionVerified:true))
     }
     func testLoadedRowsNeverInventPlaybackEvenWithRecordedOrder() {
         var t=LiveReferenceTracker()

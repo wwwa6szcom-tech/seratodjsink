@@ -245,8 +245,11 @@ public enum LiveTrackClockEvidence {
         mode(left:left.bounds,right:right.bounds)
     }
     public static func transport(_ samples:[Sample],signal:LiveChannelSignal,
-                                 otherFrameMoving:Bool=false)->LiveVisualTransport {
-        let count=signal == .present ? 2 : 3
+                                 otherFrameMoving:Bool=false,oppositeEmptyVerified:Bool=false)->LiveVisualTransport {
+        // With only one positively loaded deck, two complementary moving
+        // platter clocks are sufficient to select that deck; a loaded title
+        // alone is never enough. Still require three samples to declare stop.
+        let count=(signal == .present || oppositeEmptyVerified) ? 2 : 3
         guard samples.count>=count else { return .unknown }
         let recent=Array(samples.suffix(count))
         guard let first=recent.first,!first.identity.isEmpty,
@@ -265,8 +268,15 @@ public enum LiveTrackClockEvidence {
         // Static capture alone is not a stopped deck: require three
         // coherent frames, plus a quiet positively identified meter or
         // an independently advancing opposite deck in those fresh frames.
-        if recent.count>=3,signal != .present,(signal == .quiet || otherFrameMoving),
-           steps.allSatisfy({abs($0.1)<=0.16 && abs($0.2)<=0.16}) { return .stopped }
+        if samples.count>=3,signal != .present,(signal == .quiet || otherFrameMoving) {
+            let stationary=Array(samples.suffix(3))
+            guard stationary.allSatisfy({$0.identity==first.identity && $0.wallTime.isFinite &&
+                abs($0.pair.x-first.pair.x)<=0.022 && abs($0.pair.y-first.pair.y)<=0.024}) else { return .unknown }
+            let staticSteps=zip(stationary,stationary.dropFirst()).map { a,b in
+                (b.wallTime-a.wallTime,b.pair.elapsed-a.pair.elapsed,a.pair.remaining-b.pair.remaining)
+            }
+            if staticSteps.allSatisfy({(0.45...5.5).contains($0.0) && abs($0.1)<=0.16 && abs($0.2)<=0.16}) { return .stopped }
+        }
         return .unknown
     }
 }
@@ -473,6 +483,42 @@ extension LivePlaybackEvidence {
         return .active
     }
 
+    /// Serato's software-only (current verified Offline session) Play
+    /// control is a direct transport toggle. The adjacent Previous glyph and
+    /// dark body must be independently localized first. A custom theme's
+    /// uniform chromatic Play fill can be valid even if its numbered accent
+    /// swatch is occluded. Never apply this relaxed color rule to DVS/hardware.
+    public static func offlineButtonColor(interior:[LiveVisualRGB],previous:[LiveVisualRGB],
+                                           geometryVerified:Bool)->LiveVisualSample.Button {
+        guard geometryVerified,interior.count>=20,previous.count>=20,
+              Double(previous.filter(\.dark).count)/Double(previous.count)>=0.75 else { return .unknown }
+        if Double(interior.filter(\.dark).count)/Double(interior.count)>=0.80 { return .inactive }
+        let colors=interior.filter(\.chromatic)
+        guard colors.contains(where:{ dominant in
+            Double(interior.filter{$0.matches(dominant)}.count)/Double(interior.count)>=0.72
+        }) else { return .unknown }
+        return .active
+    }
+
+    /// Two fresh, independently identified, same-load software transport
+    /// controls establish transport even when the spinning platter occludes
+    /// OCR. A conflicting positive meter prevents declaring a running deck
+    /// stopped. This is not a hardware master-output measurement.
+    public static func offlineTransport(_ samples:[LiveVisualSample],
+                                        signal:LiveChannelSignal)->LiveVisualTransport {
+        guard samples.count>=2 else { return .unknown }
+        let pair=Array(samples.suffix(2))
+        let a=pair[0],b=pair[1]
+        guard !a.identity.isEmpty,a.identity==b.identity,!a.empty,!b.empty,
+              a.controlVerified,b.controlVerified,a.button==b.button,
+              a.wallTime.isFinite,b.wallTime.isFinite,(0.45...5.5).contains(b.wallTime-a.wallTime) else { return .unknown }
+        switch b.button {
+        case .active:return .playing
+        case .inactive:return signal == .present ? .unknown : .stopped
+        case .unknown:return .unknown
+        }
+    }
+
     /// Alternate geometry evidence from a whole rectangular button with
     /// surrounding background. It measures a localized uniform body, the
     /// contrasting edges, and an adaptive foreground glyph rather than
@@ -627,7 +673,7 @@ extension LivePlaybackEvidence {
 /// Missing observations are never treated as ejections or load events.
 public struct LiveReferenceTracker: Sendable {
     public enum Reason: String, Equatable, Sendable {
-        case playing, audible, channelSignal, recordedPlay, lastLoaded, soleLoaded, verifiedLoaded, manual
+        case playing, audible, channelSignal, recordedPlay, retainedReference, lastLoaded, soleLoaded, verifiedLoaded, manual
     }
     public struct Observation: Equatable, Sendable {
         public let number:Int
@@ -779,12 +825,25 @@ public struct LiveReferenceTracker: Sendable {
         if let old=players.first(where:same),let c=transportChoice(old) {
             selected=c;return c
         }
-        guard players.count==1,let candidate=players.first,let next=transportChoice(candidate),
-              let other=opposite(candidate) else { return nil }
-        let outputHandoff=candidate.output == .audible && distinctlyClosed(other)
-        let transportHandoff=candidate.transport == .playing &&
-            (other.emptyVerified || other.transport == .stopped || other.channelSignal == .quiet)
-        guard outputHandoff || transportHandoff else { return nil }
-        selected=next;return next
+        if players.count==1,let candidate=players.first,let next=transportChoice(candidate),
+           let other=opposite(candidate) {
+            let outputHandoff=candidate.output == .audible && distinctlyClosed(other)
+            let transportHandoff=candidate.transport == .playing &&
+                (other.emptyVerified || other.transport == .stopped || other.channelSignal == .quiet)
+            if outputHandoff || transportHandoff { selected=next;return next }
+        }
+        // One failed frame is not a new deck, pause, or ejection. Keep the
+        // last confirmed musical reference usable if the current database
+        // proves the same exact load event remains in that slot. This is not
+        // a claim that the deck is still playing; the UI exposes the distinct
+        // retained-reference reason. Only positive handoff evidence above
+        // can take over. Never bootstrap from a loaded title or old session.
+        if currentSessionVerified,let old=loaded.first(where:{same($0) &&
+            $0.transport == .unknown && $0.output != .silent && $0.channelSignal != .quiet}),
+           let c=pick(old,.retainedReference) {
+            selected=c;return c
+        }
+        if currentSessionVerified { selected=nil }
+        return nil
     }
 }

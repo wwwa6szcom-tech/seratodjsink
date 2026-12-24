@@ -833,6 +833,14 @@ final class LiveSessionModel: ObservableObject {
                 feedback="该唱盘歌曲尚未确认 / Deck identity not verified";return
             }
         }
+        if number==nil,manualDeck != nil {
+            // A manual selection has never been automatically established.
+            // Do not keep its stale recommendations or inherit its reference
+            // after the user returns to Auto.
+            tracker.reset();referenceDeck=nil;referenceStale=false;lastReferenceAt=nil
+            lastReferenceReason=nil;latestIdentity=nil;queryGeneration=UUID();queryPending=false
+            referenceTempo=nil;referenceTempoIdentity=nil;clearMatches()
+        }
         manualDeck=number
         if let lastReport { consume(lastReport) }
     }
@@ -845,6 +853,7 @@ final class LiveSessionModel: ObservableObject {
             "S11 推子与播放证据（主输出推断） / S11 fader + play evidence" :
             "软件混音通路已确认 / Mixer route verified"
         case .recordedPlay:return "Serato 播放记录推断 · 主输出未验证 / Serato played marker; provisional reference"
+        case .retainedReference:return "最近确认的播放唱盘 · 短时信号待核验 / Last verified reference; checking live signal"
         case .lastLoaded:return "最后载入 / Last loaded"
         case .soleLoaded:return "已载入（待播放） / Loaded (before playback)"
         case .verifiedLoaded:return "已确认载入 · 另一唱盘待确认 / Verified loaded deck"

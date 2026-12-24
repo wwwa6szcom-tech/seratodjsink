@@ -25,6 +25,7 @@ actor LiveVisionObserver {
         let rect:CGRect
     }
     private var samples:[Int:[LiveVisualSample]]=[:]
+    private var offlineSamples:[Int:[LiveVisualSample]]=[:]
     private var lastWindow:CGWindowID?
     private var lastLayout:LiveVisualLayout?
     private var headers:[Int:(identity:String,empty:Bool,count:Int,stamp:Double)]=[:]
@@ -108,7 +109,7 @@ actor LiveVisionObserver {
     }
     private let contrastContext=CIContext(options:nil)
     func reset() {
-        samples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
+        samples=[:];offlineSamples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
         databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil;transportCaptureWidth=1920;transportDiagnostic="";lastAnchorDiagnostic="";raster=nil
     }
 
@@ -129,7 +130,7 @@ actor LiveVisionObserver {
         }
         if database != nil && exactDatabase==nil { reset();return unavailable("当前唱盘会话待验证 / Deck session unverified") }
         if databaseSessionID != exactDatabase?.databaseSessionID {
-            samples=[:];meterState=[:];clockSamples=[:];clockBounds=[:];clockMode=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
+            samples=[:];offlineSamples=[:];meterState=[:];clockSamples=[:];clockBounds=[:];clockMode=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
         }
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -238,8 +239,20 @@ actor LiveVisionObserver {
     private func transportOnly(_ database:LiveDeckReport,image:CGImage,wallTime:Double)->LiveDeckReport {
         let frame=CGSize(width:CGFloat(image.width),height:CGFloat(image.height))
         if lastFrameSize != frame {
-            samples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
+            samples=[:];offlineSamples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
         }
+        // Software-only playback uses the actual Play/Pause controls, not
+        // a DVS platter-clock requirement. A direct visual reading is cheap
+        // and independent of rotating/pointer-occluded clock text.
+        var offlineReport:LiveDeckReport?
+        if database.decks.contains(where:{$0.isLoadedVerified}) &&
+            database.decks.allSatisfy({$0.isEmptyVerified || ($0.isLoadedVerified && $0.offlineRecorded)}) {
+            if let observed=offlineControls(database,image:image,wallTime:wallTime) {
+                let confirmed=observed.decks.allSatisfy{$0.isEmptyVerified || $0.transport != .unknown}
+                if confirmed { return observed }
+                offlineReport=observed
+            }
+        } else { offlineSamples=[:] }
         // Read the actual dual channel LED meters independently of button
         // glyphs. The two-frame result is separate from transport and cannot
         // claim an external mixer's master output is audible.
@@ -247,8 +260,17 @@ actor LiveVisionObserver {
         // while both software Play controls remain dark. This is the
         // primary independent observation, not a load marker or skin hue.
         observeTrackClocks(database,image:image,wallTime:wallTime)
-        let metered=channelSignals(database,wallTime:wallTime,modeHint:clockMode)
-        let positioned=applyLiveTempos(positionTransport(metered,wallTime:wallTime),image:image,wallTime:wallTime)
+        // A direct-control pass has already sampled the meters at this exact
+        // timestamp. Re-reading them would reset the consecutive-frame count.
+        let metered=offlineReport?.decks ?? channelSignals(database,wallTime:wallTime,modeHint:clockMode)
+        let moving=positionTransport(metered,wallTime:wallTime).map { row -> LiveDeck in
+            guard let control=offlineReport?.decks.first(where:{$0.number==row.number}),
+                  control.transport != .unknown else { return row }
+            // Positive same-frame clock/control conflict is uncertain.
+            if row.transport != .unknown,row.transport != control.transport { return row.withTransport(.unknown) }
+            return row.withTransport(control.transport)
+        }
+        let positioned=applyLiveTempos(moving,image:image,wallTime:wallTime)
         let meterConfirmed=positioned.allSatisfy{$0.isEmptyVerified || $0.channelSignal != .unknown}
         let positionConfirmed=positioned.allSatisfy{$0.isEmptyVerified || $0.transport != .unknown}
         let clockDetail=positioned.map { row in
@@ -272,7 +294,8 @@ actor LiveVisionObserver {
         // pairs on every loaded deck are already accumulating. This keeps
         // the capture interval fresh and avoids the old failure loop where
         // repeated localization could starve the three-frame proof.
-        if clockGeometryProven,!clockSamples.isEmpty,
+        if clockGeometryProven,!clockSamples.isEmpty,meterConfirmed,
+           positioned.contains(where:{$0.channelSignal == .present}),
            positioned.allSatisfy({$0.isEmptyVerified || clockBounds[$0.number] != nil}) {
             return .init(decks:positioned,status:"实时位置核验中 · \(clockDetail) / Verifying live deck position",
                          capability:meterConfirmed,session:database.session,databaseSessionID:database.databaseSessionID,
@@ -363,6 +386,68 @@ actor LiveVisionObserver {
         return .init(decks:rows,status:"\(anchor.mode.chinese) · \(details)",
                      capability:rows.allSatisfy{$0.transport != .unknown || $0.channelSignal != .unknown},session:database.session,
                      databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
+    }
+
+    private func offlineControls(_ database:LiveDeckReport,image:CGImage,wallTime:Double)->LiveDeckReport? {
+        func geometry(_ anchor:LayoutAnchor)->Bool {
+            let parts=[(1,anchor.left),(2,anchor.right)]
+            return parts.allSatisfy { number,sync in
+                if database.decks.contains(where:{$0.number==number && $0.isEmptyVerified}) { return true }
+                return [CGFloat(0),-0.004,0.004,-0.008,0.008].contains { offset in
+                    glyphPair(image,x:sync.midX+CGFloat(anchor.mode.playOffset)+offset,y:sync.midY,layout:anchor.mode)
+                }
+            }
+        }
+        var anchor=lastAnchor
+        if let cached=anchor,!geometry(cached) { anchor=nil;lastAnchor=nil;offlineSamples=[:] }
+        if anchor==nil,lastTransportAnchorAttempt.map({wallTime-$0>=2}) ?? true {
+            lastTransportAnchorAttempt=wallTime
+            anchor=calibratedTransportLayout(image,database:database)
+            if anchor==nil { anchor=localizedLayout(image).0 }
+            if let a=anchor,!geometry(a) { anchor=nil }
+            if anchor==nil,transportCaptureWidth<2880 { transportCaptureWidth=2880 }
+        }
+        guard let anchor else { return nil }
+        if lastLayout != anchor.mode { offlineSamples=[:];lastLayout=anchor.mode }
+        lastAnchor=anchor
+        let metered=channelSignals(database,wallTime:wallTime,modeHint:anchor.mode)
+        let observed=metered.map { row -> LiveDeck in
+            if row.isEmptyVerified { offlineSamples[row.number]=nil;return row.withTransport(.stopped) }
+            guard row.offlineRecorded,row.isLoadedVerified,let identity=row.identity else { offlineSamples[row.number]=nil;return row }
+            let sync=row.number==1 ? anchor.left:anchor.right
+            let state=controlState(image,sync:sync,logo:anchor.logo,number:row.number,layout:anchor.mode,offline:true)
+            guard state.verified,state.button != .unknown else {
+                // Do not interpret an unreadable control as inactive.
+                if let old=offlineSamples[row.number]?.last,old.identity != identity || wallTime-old.wallTime>5.5 {
+                    offlineSamples[row.number]=nil
+                }
+                return row
+            }
+            var recent=offlineSamples[row.number] ?? []
+            if let last=recent.last,last.identity != identity || last.button != state.button ||
+                !(0.45...5.5).contains(wallTime-last.wallTime) { recent=[] }
+            recent.append(.init(identity:identity,empty:false,seconds:nil,wallTime:wallTime,button:state.button,controlVerified:true))
+            recent=Array(recent.suffix(2));offlineSamples[row.number]=recent
+            switch LivePlaybackEvidence.offlineTransport(recent,signal:row.channelSignal) {
+            case .playing:return row.withTransport(.playing)
+            case .stopped:return row.withTransport(.stopped)
+            case .unknown:return row
+            }
+        }
+        // Once direct controls are confirmed, use small clock crops only
+        // periodically for tempo/position corroboration rather than demanding
+        // three OCR-readable frames every time a pointer covers the digits.
+        if observed.allSatisfy({$0.isEmptyVerified || $0.transport != .unknown}) {
+            if tempoProbeAt.map({wallTime-$0>=3}) ?? true { observeTrackClocks(database,image:image,wallTime:wallTime) }
+            let timed=applyLiveTempos(observed,image:image,wallTime:wallTime)
+            let details=timed.map { "D\($0.number) "+($0.isEmptyVerified ? "空盘" : $0.transport == .playing ? "播放" : "暂停") }.joined(separator:" · ")
+            return .init(decks:timed,status:"离线播放控件已确认 · "+details+" / Offline transport verified",capability:true,
+                         session:database.session,databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
+        }
+        // Keep valid one-deck evidence even while the other side is still
+        // gathering samples. The normal clock path can independently refine it.
+        return .init(decks:observed,status:"离线播放控件核验中 / Verifying offline transport",capability:false,
+                     session:database.session,databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
     }
 
     private func observeTrackClocks(_ database:LiveDeckReport,image:CGImage,wallTime:Double) {
@@ -495,7 +580,8 @@ actor LiveVisionObserver {
             if deck.isEmptyVerified { states[deck.number] = .stopped;continue }
             let recent=clockSamples[deck.number] ?? []
             states[deck.number]=recent.last.map { wallTime-$0.wallTime<=0.01 } == true ?
-                LiveTrackClockEvidence.transport(recent,signal:deck.channelSignal) : .unknown
+                LiveTrackClockEvidence.transport(recent,signal:deck.channelSignal,
+                    oppositeEmptyVerified:decks.contains(where:{$0.number != deck.number && $0.isEmptyVerified})) : .unknown
         }
         // Static paired clocks are only a positive stopped observation
         // if the same captures show the opposite deck actually advancing,
@@ -504,7 +590,8 @@ actor LiveVisionObserver {
             let opposite=deck.number==1 ? 2 : 1
             let recent=clockSamples[deck.number] ?? []
             states[deck.number]=recent.last.map { wallTime-$0.wallTime<=0.01 } == true ?
-                LiveTrackClockEvidence.transport(recent,signal:deck.channelSignal,otherFrameMoving:states[opposite] == .playing) : .unknown
+                LiveTrackClockEvidence.transport(recent,signal:deck.channelSignal,otherFrameMoving:states[opposite] == .playing,
+                    oppositeEmptyVerified:decks.contains(where:{$0.number==opposite && $0.isEmptyVerified})) : .unknown
         }
         return decks.map { deck in
             switch states[deck.number] ?? .unknown {
@@ -686,7 +773,7 @@ actor LiveVisionObserver {
         return clocks.count==1 ? clocks[0] : nil
     }
 
-    private func controlState(_ image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout)
+    private func controlState(_ image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout,offline:Bool=false)
         -> (button:LiveVisualSample.Button,verified:Bool) {
         let playX=sync.midX+CGFloat(layout.playOffset)
         let accentX:CGFloat=number==1 ? 0.014 : 0.985
@@ -706,7 +793,9 @@ actor LiveVisionObserver {
             }
             func states(_ accent:[LiveVisualRGB])->Set<LiveVisualSample.Button> {
                 Set(previousCandidates.map {
-                    LivePlaybackEvidence.pairedButtonColor(interior:control,accent:accent,previous:$0)
+                    let regular=LivePlaybackEvidence.pairedButtonColor(interior:control,accent:accent,previous:$0)
+                    return regular != .unknown || !offline ? regular :
+                        LivePlaybackEvidence.offlineButtonColor(interior:control,previous:$0,geometryVerified:true)
                 }.filter{$0 != .unknown})
             }
             let nominal=pixelsAt(image,x:accentX,y:accentY,halfWidth:0.006,halfHeight:0.009)
