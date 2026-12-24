@@ -279,7 +279,7 @@ public struct LiveReferenceTracker: Sendable {
             guard let o=loaded.first(where:{$0.number==manual}),let id=o.identity else { return nil }
             return .init(number:o.number,identity:id,reason:.manual)
         }
-        let players=loaded.filter { $0.transport==.playing }
+        let players=loaded.filter { $0.transport == .playing }
         if players.count==1,let o=players.first,let id=o.identity,
            valid.contains(where:{$0.number != o.number && ($0.transport == .stopped || $0.emptyVerified)}) {
             return .init(number:o.number,identity:id,reason:.playing)
