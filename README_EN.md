@@ -1,4 +1,4 @@
-# DJ NB 0.3.6 · Feature Test · by: ACKARY
+# DJ NB 0.3.7 · Feature Test · by: ACKARY
 
 A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 
@@ -28,4 +28,4 @@ bash scripts/build-dmg.sh full
 
 MIT. No Serato software, proprietary third-party theme engine or third-party images are distributed. Not affiliated with Serato.
 
-0.3.6 adds visible evidence-aware genre tags, staged initial matching before history enrichment, independent light/dark appearances, local artwork, a resizable overlay, played-session records and an opt-in DJM-S11 MIDI route monitor. Physical output and live latency still require on-device qualification.
+0.3.7 adds visible evidence-aware genre tags, staged initial matching before history enrichment, independent light/dark appearances, local artwork, a resizable overlay, played-session records and an opt-in DJM-S11 MIDI route monitor. Physical output and live latency still require on-device qualification.

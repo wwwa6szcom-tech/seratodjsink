@@ -230,6 +230,29 @@ extension LivePlaybackEvidence {
         return Double(matching)/Double(interior.count) >= 0.72 ? .active : .unknown
     }
 
+    /// For a positively localized Play + Previous pair only. On stock
+    /// Serato 4.0.0 an active button is a uniform saturated blue rectangle
+    /// and the Previous button remains dark. The small numbered accent tab
+    /// is often partially occluded by its digit or a resize; do not require
+    /// an exact tab sample when this independently corroborated stock
+    /// signature is present. Non-stock colors still require the relative
+    /// accent evidence above; never use hue or VU alone as transport.
+    public static func pairedButtonColor(interior:[LiveVisualRGB],accent:[LiveVisualRGB],
+                                         previous:[LiveVisualRGB])->LiveVisualSample.Button {
+        guard previous.count>=20,
+              Double(previous.filter(\.dark).count)/Double(previous.count)>=0.80 else { return .unknown }
+        let relative=buttonColor(interior:interior,accent:accent)
+        if relative != .unknown { return relative }
+        guard interior.count>=20 else { return .unknown }
+        func stockBlue(_ p:LiveVisualRGB)->Bool {
+            p.r<=65 && p.g>=75 && p.b>=110 && p.b-p.g>=10 && p.g-p.r>=35
+        }
+        guard let reference=interior.first(where:{ stockBlue($0) }),
+              Double(interior.filter({stockBlue($0) && $0.matches(reference)}).count)/Double(interior.count)>=0.84
+        else { return .unknown }
+        return .active
+    }
+
     /// The white/grey, right-pointing triangle distinguishes Play from
     /// adjacent cue pads, previous-track controls, and colored backgrounds.
     /// Operates on an isolated, centered icon crop; only a compact triangular

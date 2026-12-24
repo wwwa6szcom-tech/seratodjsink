@@ -598,6 +598,7 @@ private struct LiveMainPage: View {
     }
 
     private var settings: some View {
+        VStack(alignment:.leading,spacing:8) {
         HStack(spacing:10) {
             Label(t("浮窗设置","Overlay"),systemImage:"gearshape").font(.caption.weight(.semibold))
             Button { model.overlayDark.toggle() } label: {
@@ -614,6 +615,23 @@ private struct LiveMainPage: View {
                 .toggleStyle(.switch).tint(red).font(.caption)
                 .help(t("仅在点击复制并搜索时读取 Serato 搜索栏，确认焦点才粘贴。不保存、不上传画面，无需开启唱盘屏幕识别。","Reads the Serato search toolbar only on Copy & Search, pastes only after focus is verified. No images are saved or uploaded; deck visual recognition is not required."))
             Spacer(minLength:0)
+        }
+        HStack(spacing:10) {
+            Text(t("浮窗宽度","Width")).font(.caption)
+            Slider(value:Binding(get:{Double(model.overlayWidth)},set:{
+                model.setOverlaySize(width:CGFloat($0),height:model.overlayHeight)
+            }),in:360...720).frame(maxWidth:130).tint(red)
+            Text("\(Int(model.overlayWidth))").font(.caption.monospacedDigit())
+            Divider().frame(height:22)
+            Text(t("浮窗高度","Height")).font(.caption)
+            Slider(value:Binding(get:{Double(model.overlayHeight)},set:{
+                model.setOverlaySize(width:model.overlayWidth,height:CGFloat($0))
+            }),in:390...900).frame(maxWidth:130).tint(red)
+            Text("\(Int(model.overlayHeight))").font(.caption.monospacedDigit())
+            Button(t("默认大小","Reset size")) { model.setOverlaySize(width:425,height:570) }
+                .buttonStyle(.bordered).font(.caption)
+            Spacer(minLength:0)
+        }
         }.padding(10).background(panel,in:RoundedRectangle(cornerRadius:8))
     }
 

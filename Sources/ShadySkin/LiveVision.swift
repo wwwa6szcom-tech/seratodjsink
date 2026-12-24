@@ -32,10 +32,11 @@ actor LiveVisionObserver {
     private var databaseSessionID:Int64?
     private var lastTransportAnchorAttempt:Double?
     private var lastFrameSize:CGSize?
+    private var transportCaptureWidth=1920.0
     private let contrastContext=CIContext(options:nil)
     func reset() {
         samples=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
-        databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil
+        databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil;transportCaptureWidth=1920
     }
 
     @available(macOS 14.0,*)
@@ -73,9 +74,10 @@ actor LiveVisionObserver {
             let filter=SCContentFilter(desktopIndependentWindow:w)
             let config=SCStreamConfiguration()
             // The exact DB path needs only the centered control glyphs,
-            // never title OCR. Keep the stock screenshot resolution for
-            // the legacy OCR path; transport uses a smaller 1920px frame.
-            let scale=min(2.0,(exactDatabase == nil ? 2880.0 : 1920.0)/w.frame.width)
+            // never title OCR. Try 1920px first. If the actual control
+            // shapes cannot be verified at that scale, switch to the
+            // native calibration resolution for subsequent captures.
+            let scale=min(2.0,(exactDatabase == nil ? 2880.0 : transportCaptureWidth)/w.frame.width)
             config.width=Int(w.frame.width*scale)
             config.height=Int(w.frame.height*scale)
             config.showsCursor=false
@@ -153,8 +155,10 @@ actor LiveVisionObserver {
         }
         func geometry(_ anchor:LayoutAnchor)->Bool {
             let offsets=[0.0,-0.004,0.004,-0.008,0.008]
-            return [anchor.left,anchor.right].allSatisfy { sync in
-                offsets.contains { offset in
+            let parts=[(1,anchor.left),(2,anchor.right)]
+            return parts.allSatisfy { number,sync in
+                if database.decks.contains(where:{$0.number==number && $0.isEmptyVerified}) { return true }
+                return offsets.contains { offset in
                     glyphPair(image,x:sync.midX+CGFloat(anchor.mode.playOffset+offset),y:sync.midY,layout:anchor.mode)
                 }
             }
@@ -170,9 +174,11 @@ actor LiveVisionObserver {
             // One pixel-only calibration pass. Small mode/SYNC recognition
             // is an infrequent fallback; never run full song-header OCR.
             // A failed calibration yields waiting, not an invented play.
-            anchor=pixelLayout(image,words:[],allowOCR:false)
+            anchor=calibratedTransportLayout(image)
+            if anchor==nil { anchor=pixelLayout(image,words:[],allowOCR:false) }
             if anchor==nil { anchor=localizedLayout(image).0 }
             if let found=anchor,!geometry(found) { anchor=nil }
+            if anchor==nil,transportCaptureWidth<2880 { transportCaptureWidth=2880 }
         }
         guard let anchor else {
             samples=[:]
@@ -203,9 +209,45 @@ actor LiveVisionObserver {
             case .unknown:return row.withTransport(.unknown)
             }
         }
-        return .init(decks:rows,status:"Serato 实时播放控件 / Serato verified play controls",
+        let details=rows.map { row -> String in
+            let n=samples[row.number]?.count ?? 0
+            let label=row.transport == .playing ? "播放" : row.transport == .stopped ? "停止" : "待验证"
+            return "D\(row.number) \(label) \(n)/3"
+        }.joined(separator:" · ")
+        return .init(decks:rows,status:"\(anchor.mode.chinese) · \(details)",
                      capability:rows.allSatisfy{$0.transport != .unknown},session:database.session,
                      databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
+    }
+
+    /// Fast first pass at the two observed normalized windowed/fullscreen
+    /// transport rows. All candidate positions still require a *pair* of
+    /// actual Play + Previous glyphs on both decks, so coordinate estimates
+    /// alone never authorize transport. Ambiguous layouts fail closed.
+    private func calibratedTransportLayout(_ image:CGImage)->LayoutAnchor? {
+        var candidates:[LayoutAnchor]=[]
+        for mode in LiveVisualLayout.allCases {
+            let centers=mode.syncCenters
+            let left=CGFloat(centers.left+mode.playOffset),right=CGFloat(centers.right+mode.playOffset)
+            var found:LayoutAnchor?
+            for y in [CGFloat(0.842),0.880,0.838,0.846,0.876,0.884] {
+                func verified(_ x:CGFloat)->CGFloat? {
+                    [CGFloat(0),-0.003,0.003,-0.006,0.006].lazy.map { x+$0 }.first {
+                        glyphPair(image,x:$0,y:y,layout:mode)
+                    }
+                }
+                if let a=verified(left),let b=verified(right) {
+                    let top=min(CGFloat(0.984),y+CGFloat(y>0.865 ? 0.088 : 0.105))
+                    func proxy(_ play:CGFloat)->CGRect {
+                        CGRect(x:play-CGFloat(mode.playOffset)-0.008,y:y-0.004,width:0.016,height:0.008)
+                    }
+                    found=LayoutAnchor(left:proxy(a),right:proxy(b),
+                                       logo:CGRect(x:0.49,y:top-0.001,width:0.02,height:0.002),mode:mode)
+                    break
+                }
+            }
+            if let found { candidates.append(found) }
+        }
+        return candidates.count==1 ? candidates[0] : nil
     }
 
     private func glyphPair(_ image:CGImage,x:CGFloat,y:CGFloat,layout:LiveVisualLayout)->Bool {
@@ -225,8 +267,35 @@ actor LiveVisionObserver {
         let values=Set([0.0,-0.004,0.004,-0.008,0.008].compactMap { offset -> LiveVisualSample.Button? in
             let x=playX+CGFloat(offset)
             guard glyphPair(image,x:x,y:sync.midY,layout:layout) else { return nil }
-            let button=buttonAt(image,x:x,y:sync.midY,accentX:accentX,accentY:accentY)
-            return button == .unknown ? nil : button
+            // Uniform side-band fill on the real Play button, corroborated
+            // by the adjacent dark Previous control. Probe a few nearby
+            // deck-number tab centers to tolerate scaling and tab digits.
+            let control=pixelsAt(image,x:x,y:sync.midY,halfWidth:0.012,halfHeight:0.008)
+            let previousDistance=CGFloat(layout == .extended ? 0.027 : 0.024)
+            let previousCandidates=[CGFloat(0),-0.003,0.003].compactMap { d -> [LiveVisualRGB]? in
+                let px=x-previousDistance+d
+                guard LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:px,y:sync.midY,halfWidth:0.010,
+                        halfHeight:0.011,size:24),width:24,height:24) else { return nil }
+                return pixelsAt(image,x:px,y:sync.midY,halfWidth:0.007,halfHeight:0.007)
+            }
+            func states(_ accent:[LiveVisualRGB])->Set<LiveVisualSample.Button> {
+                Set(previousCandidates.map {
+                    LivePlaybackEvidence.pairedButtonColor(interior:control,accent:accent,previous:$0)
+                }.filter{$0 != .unknown})
+            }
+            let nominal=pixelsAt(image,x:accentX,y:accentY,halfWidth:0.006,halfHeight:0.009)
+            let direct=states(nominal)
+            if direct.count==1 { return direct.first }
+            if direct.count>1 { return nil }
+            // Only unusual theme/tab alignment needs the additional small
+            // probes; the stock blue and dark controls take the fast path.
+            let alternatives=[CGFloat(0),-0.004,0.004].flatMap { dy in
+                [CGFloat(0),-0.003,0.003].map { dx in
+                    pixelsAt(image,x:accentX+dx,y:accentY+dy,halfWidth:0.006,halfHeight:0.009)
+                }
+            }
+            let verified=Set(alternatives.flatMap { states($0) })
+            return verified.count==1 ? verified.first : nil
         })
         return values.count==1 ? (values.first ?? .unknown,true) : (.unknown,false)
     }

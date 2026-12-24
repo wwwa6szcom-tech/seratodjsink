@@ -32,6 +32,17 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         }
         XCTAssertEqual(LivePlaybackEvidence.buttonColor(interior:Array(repeating:red,count:100),accent:Array(repeating:blue,count:100)),.unknown)
     }
+    func testStockBluePlayWithDarkPreviousDespiteClippedDeckAccent() {
+        let blue=LiveVisualRGB(8,120,180),black=LiveVisualRGB(12,12,12),
+            gray=LiveVisualRGB(210,210,210),red=LiveVisualRGB(220,30,45)
+        let clipped=Array(repeating:gray,count:60)+Array(repeating:blue,count:40)
+        let dark=Array(repeating:black,count:100),filled=Array(repeating:blue,count:100)
+        XCTAssertEqual(LivePlaybackEvidence.pairedButtonColor(interior:filled,accent:clipped,previous:dark),.active)
+        XCTAssertEqual(LivePlaybackEvidence.pairedButtonColor(interior:dark,accent:clipped,previous:dark),.inactive)
+        XCTAssertEqual(LivePlaybackEvidence.pairedButtonColor(interior:filled,accent:clipped,previous:filled),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.pairedButtonColor(interior:Array(repeating:red,count:100),accent:clipped,previous:dark),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.pairedButtonColor(interior:Array(repeating:blue,count:60)+Array(repeating:black,count:40),accent:clipped,previous:dark),.unknown)
+    }
     func testElapsedTimerIsReadFromPlatterNotConstantTrackDuration() {
         let timers:[(value:Double,x:Double,y:Double)]=[(238.9,0.294,0.888),(1.2,0.420,0.811),(237.7,0.420,0.792)]
         XCTAssertEqual(LivePlaybackEvidence.elapsedPlatterTime(timers,centerX:0.420,syncY:0.842),1.2)

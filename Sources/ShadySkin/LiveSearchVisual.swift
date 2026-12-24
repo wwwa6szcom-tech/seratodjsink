@@ -24,7 +24,7 @@ enum LiveSearchVisual {
         var dark:Bool { max(r,g,b)<75 }
         var neutralBright:Bool { min(r,g,b)>115 && max(r,g,b)-min(r,g,b)<40 }
         var scopeFill:Bool { max(r,g,b)>75 }
-        var selectedFill:Bool { neutralBright || (max(r,g,b)>125 && max(r,g,b)-min(r,g,b)>45) }
+        var selectedFill:Bool { neutralBright || (max(r,g,b)>85 && max(r,g,b)-min(r,g,b)>35) }
     }
     private struct Pixels {
         let width:Int,height:Int
@@ -48,10 +48,12 @@ enum LiveSearchVisual {
             return .init(r:Int(bytes[offset]),g:Int(bytes[offset+1]),b:Int(bytes[offset+2]))
         }
         var scope:SearchVisualEvidence.Scope {
-            let light=(0..<(width*height)).map {
-                max(bytes[$0*4],max(bytes[$0*4+1],bytes[$0*4+2]))
-            }
-            return SearchVisualEvidence.scope(width:width,height:height,brightness:light)
+            SearchVisualEvidence.scope(width:width,height:height,rgba:bytes)
+        }
+        func newCaret(from earlier:Pixels,glyph:Double)->Bool {
+            guard width==earlier.width,height==earlier.height else { return false }
+            return SearchVisualEvidence.newCaret(width:width,height:height,before:earlier.bytes,
+                                                 after:bytes,glyphHeight:glyph)
         }
         func changed(from earlier:Pixels)->Bool {
             guard width==earlier.width,height==earlier.height else { return false }
@@ -71,7 +73,7 @@ enum LiveSearchVisual {
         /// letters. Require a broad run on at least several adjacent rows.
         func selection(glyph:Double)->Bool {
             let minWidth=max(10,Int(glyph*0.95))
-            let minRows=max(3,Int(glyph*0.16))
+            let minRows=max(5,Int(glyph*0.36))
             var previous:[ClosedRange<Int>]=[], consecutive=0
             for y in 0..<height {
                 var start:Int?=nil,runs:[ClosedRange<Int>]=[]
@@ -87,30 +89,7 @@ enum LiveSearchVisual {
             }
             return false
         }
-        /// When a search is empty, Ctrl+F presents a narrow insertion caret
-        /// at its left edge. Do not mistake a regular glyph for a caret: the
-        /// majority of the rest of the edit must be black.
-        func emptyCaret(glyph:Double)->Bool {
-            let maxX=min(width-3,max(3,Int(glyph*1.1)))
-            let minRun=max(6,Int(glyph*0.72))
-            guard maxX>=2 else { return false }
-            var brightElsewhere=0,total=0
-            if maxX+4<width {
-                for y in 0..<height { for x in (maxX+4)..<width {
-                    total+=1;if !at(x,y).dark { brightElsewhere+=1 }
-                }}
-            }
-            guard total>0,Double(brightElsewhere)/Double(total)<0.018 else { return false }
-            for x in 1...maxX {
-                var count=0
-                for y in 0..<height {
-                    if at(x,y).neutralBright { count+=1 }
-                    else { count=0 }
-                    if count>=minRun { return true }
-                }
-            }
-            return false
-        }
+
     }
 
     private static func read(_ image:CGImage,rect:CGRect)->[SearchVisualEvidence.Token] {
@@ -122,7 +101,7 @@ enum LiveSearchVisual {
         req.usesLanguageCorrection=false
         req.minimumTextHeight=0.008
         guard (try? VNImageRequestHandler(cgImage:cropped,options:[:]).perform([req])) != nil else { return [] }
-        let labels=["files","prepare","history","all","文件","准备","历史","全部"]
+        let labels=["files","prepare","history","all","search","文件","准备","历史","全部","搜索"]
         var tokens:[SearchVisualEvidence.Token]=[]
         func convert(_ r:CGRect)->CGRect {
             .init(x:region.minX+r.minX*region.width,y:region.minY+(1-r.maxY)*region.height,
@@ -132,7 +111,8 @@ enum LiveSearchVisual {
             guard let candidate=observation.topCandidates(1).first,candidate.confidence>=0.72 else { continue }
             let s=candidate.string
             for label in labels {
-                guard let range=s.range(of:label,options:[.caseInsensitive]),
+                let variants = label.utf8.allSatisfy({$0<128}) ? [label] : [label,label.map(String.init).joined(separator:" ")]
+                guard let range=variants.compactMap({s.range(of:$0,options:[.caseInsensitive])}).first,
                       let box=try? candidate.boundingBox(for:range) else { continue }
                 // Require isolated words in English; "all" in a song is not a control.
                 if label.utf8.allSatisfy({$0<128}) {
@@ -190,15 +170,20 @@ enum LiveSearchVisual {
         guard let image=try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config) else { return nil }
         let stamp=ProcessInfo.processInfo.systemUptime
         let width=Double(image.width),height=Double(image.height)
-        let crop=CGRect(x:width*0.53,y:height*0.27,width:width*0.47,height:height*0.57)
-        guard let field=SearchVisualEvidence.locate(read(image,rect:crop),width:width,height:height) else { return nil }
-        // Try several small inset expansions of the identified All label:
-        // the actual button edge varies with Retina scaling and themes.
-        let states=[0.24,0.40,0.56].compactMap { inset -> SearchVisualEvidence.Scope? in
-            Pixels(image,rect:field.all.insetBy(dx:-field.glyphHeight*inset,dy:-field.glyphHeight*inset))?.scope
+        // The extended two-deck toolbar in the 4.0.0 screenshot occupies
+        // y≈0.60 of the window, x≈0.72...1. Try that tighter region first
+        // to reduce OCR time; other layouts use the conservative broad scan.
+        let narrow=CGRect(x:width*0.64,y:height*0.50,width:width*0.36,height:height*0.23)
+        let broad=CGRect(x:width*0.53,y:height*0.27,width:width*0.47,height:height*0.57)
+        guard let field=SearchVisualEvidence.locate(read(image,rect:narrow),width:width,height:height)
+            ?? SearchVisualEvidence.locate(read(image,rect:broad),width:width,height:height) else { return nil }
+        // Inspect the inferred physical badge, not just its text. The margin
+        // must agree with neighboring pixels; use several adjacent crops to
+        // tolerate display scaling and accent colors.
+        let states=[0.08,0.16,0.24,0.32,0.42].compactMap { inset -> SearchVisualEvidence.Scope? in
+            Pixels(image,rect:field.badge.insetBy(dx:-field.glyphHeight*inset,dy:-field.glyphHeight*inset))?.scope
         }
-        // A positively outlined badge takes precedence over a smaller
-        // OCR glyph crop; its dark interior cannot authorize a paste.
+        // A proven outline overrides any smaller crop that looks filled.
         let scope:SearchVisualEvidence.Scope = states.contains(.outlined) ? .outlined :
             states.filter{$0 == .selected}.count>=2 ? .selected : .unknown
         let frame=Frame(image:image,windowID:w.windowID,field:field,bounds:w.frame,scope:scope,stamp:stamp)
@@ -210,7 +195,7 @@ enum LiveSearchVisual {
         a.windowID==b.windowID && a.bounds==b.bounds &&
         abs(a.field.all.midX-b.field.all.midX)<=a.field.glyphHeight*0.55 &&
         abs(a.field.all.midY-b.field.all.midY)<=a.field.glyphHeight*0.55 &&
-        abs(a.field.input.minX-b.field.input.minX)<=a.field.glyphHeight
+        abs(a.field.input.minX-b.field.input.minX)<=a.field.glyphHeight*1.35
     }
 
     private static func target(_ frame:Frame,_ local:CGPoint,pid:pid_t,session:String)->CGPoint? {
@@ -249,53 +234,81 @@ enum LiveSearchVisual {
     /// when needed, click the verified input, then obtain actual focus proof.
     /// A failed check leaves the complete query on the user's clipboard.
     static func pasteVerified(query:String,pid:pid_t,session:String) async -> String {
-        let fallback="已复制歌名和艺人；无法验证 Serato 搜索框，请手动粘贴 / Copied title and artist; search focus unverified"
+        func fallback(_ zh:String,_ en:String)->String {
+            "已复制歌名和艺人；\(zh)，请手动粘贴 / Copied title and artist; \(en), paste manually"
+        }
         let board=NSPasteboard.general
         guard !query.isEmpty,query.count<=500,query.unicodeScalars.allSatisfy({!CharacterSet.controlCharacters.contains($0)}),
               CGPreflightScreenCaptureAccess(),LiveAX.searchWindowStillVerified(pid:pid,session:session),
-              board.string(forType:.string)==query else { return fallback }
+              board.string(forType:.string)==query else { return fallback("授权、前台窗口或剪贴板无法核验","permissions, front window or clipboard unverified") }
         let clipboard=board.changeCount
         func clipboardUnchanged()->Bool { board.changeCount==clipboard && board.string(forType:.string)==query }
-        guard var frame=await capture(pid,session:session),clipboardUnchanged() else { return fallback }
+        guard var frame=await capture(pid,session:session),clipboardUnchanged() else {
+            return fallback("未定位 Serato 搜索工具栏","search toolbar not located")
+        }
         if frame.scope == .outlined {
             let p=CGPoint(x:frame.field.all.midX,y:frame.field.all.midY)
-            guard click(frame,local:p,pid:pid,session:session) else { return fallback }
+            guard click(frame,local:p,pid:pid,session:session) else { return fallback("全部按钮被遮挡或窗口已变化","All badge obstructed or window changed") }
             try? await Task.sleep(nanoseconds:150_000_000)
             guard let selected=await capture(pid,session:session),sameToolbar(frame,selected),
-                  selected.scope == .selected,clipboardUnchanged() else { return fallback }
+                  selected.scope == .selected,clipboardUnchanged() else { return fallback("未确认全部搜索范围","All scope unverified") }
             frame=selected
         }
-        guard frame.scope == .selected else { return fallback }
+        guard frame.scope == .selected else { return fallback("未确认全部搜索范围","All scope unverified") }
         // A double click near the start of the dynamically located edit can
         // select an existing word. For an empty edit prove the caret instead.
-        let local=CGPoint(x:frame.field.input.minX+frame.field.glyphHeight*0.45,y:frame.field.input.midY)
-        guard let beforeFocus=Pixels(frame.image,rect:frame.field.input),
-              click(frame,local:local,pid:pid,session:session,count:2) else { return fallback }
+        // Keep a single original input crop across focus/selection captures.
+        // The empty placeholder disappears as the caret appears; re-estimated
+        // geometry may shift slightly even without a changed window.
+        let input=frame.field.input
+        let local=CGPoint(x:input.minX+frame.field.glyphHeight*0.45,y:input.midY)
+        guard let beforeFocus=Pixels(frame.image,rect:input),
+              click(frame,local:local,pid:pid,session:session,count:frame.field.placeholder != nil ? 1 : 2) else {
+            return fallback("搜索框被遮挡或窗口已变化","search edit obstructed or window changed")
+        }
         try? await Task.sleep(nanoseconds:100_000_000)
         var proof:Frame?
         for _ in 0..<3 {
             if let candidate=await capture(pid,session:session),sameToolbar(frame,candidate),
-               candidate.scope == .selected,let pixels=Pixels(candidate.image,rect:frame.field.input),
-               pixels.changed(from:beforeFocus),pixels.selection(glyph:candidate.field.glyphHeight) || pixels.emptyCaret(glyph:candidate.field.glyphHeight) {
+               candidate.scope == .selected,let pixels=Pixels(candidate.image,rect:input),
+               pixels.changed(from:beforeFocus),
+               pixels.selection(glyph:frame.field.glyphHeight) || pixels.newCaret(from:beforeFocus,glyph:frame.field.glyphHeight) {
                 proof=candidate;break
             }
             try? await Task.sleep(nanoseconds:110_000_000)
         }
         guard let focused=proof,clipboardUnchanged(),
-              let point=target(focused,local,pid:pid,session:session) else { return fallback }
+              let point=target(focused,local,pid:pid,session:session) else {
+            return fallback("未确认搜索框焦点","search focus unverified")
+        }
         // Only after actual input focus evidence: select the full previous
         // query (not just the double-clicked word). Re-read the field before
         // sending Cmd+V; an empty field remains a proven insertion caret.
-        guard key(0,frame:focused,pid:pid,session:session,point:point) else { return fallback }
+        guard key(0,frame:focused,pid:pid,session:session,point:point) else {
+            return fallback("焦点已变化","focus changed")
+        }
         try? await Task.sleep(nanoseconds:100_000_000)
-        guard let selected=await capture(pid,session:session),sameToolbar(focused,selected),
-              selected.scope == .selected,let pixels=Pixels(selected.image,rect:selected.field.input),
-              pixels.selection(glyph:selected.field.glyphHeight) || pixels.emptyCaret(glyph:selected.field.glyphHeight),
-              clipboardUnchanged(),let pastePoint=target(selected,local,pid:pid,session:session) else { return fallback }
-        guard key(9,frame:selected,pid:pid,session:session,point:pastePoint) else { return fallback }
+        // The caret may blink between captures. Retry evidence, not the key
+        // event; never paste unless selection or caret is visible again.
+        var verified:Frame?
+        for _ in 0..<3 {
+            if let selected=await capture(pid,session:session),sameToolbar(focused,selected),
+               selected.scope == .selected,let pixels=Pixels(selected.image,rect:input),
+               pixels.selection(glyph:frame.field.glyphHeight) || pixels.newCaret(from:beforeFocus,glyph:frame.field.glyphHeight) {
+                verified=selected;break
+            }
+            try? await Task.sleep(nanoseconds:90_000_000)
+        }
+        guard let selected=verified,clipboardUnchanged(),
+              let pastePoint=target(selected,local,pid:pid,session:session) else {
+            return fallback("未确认全选或插入光标","selection or insertion caret unverified")
+        }
+        guard key(9,frame:selected,pid:pid,session:session,point:pastePoint) else {
+            return fallback("粘贴前窗口已变化","window changed before paste")
+        }
         try? await Task.sleep(nanoseconds:450_000_000)
         if let next=await capture(pid,session:session),sameToolbar(selected,next),next.scope == .selected,
-           let cropped=next.image.cropping(to:next.field.input.integral) {
+           let cropped=next.image.cropping(to:input.integral) {
             let req=VNRecognizeTextRequest();req.recognitionLevel = .accurate
             req.recognitionLanguages=["en-US","zh-Hans"];req.usesLanguageCorrection=false
             if (try? VNImageRequestHandler(cgImage:cropped,options:[:]).perform([req])) != nil {

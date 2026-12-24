@@ -187,11 +187,11 @@ struct LiveOverlayView: View {
                 if let count=model.sessionPlayedCount {
                     Text(t("本场 ","Session ")+String(count)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Text(t("拖动调高","Resize")).font(.caption2).foregroundStyle(.secondary)
-                OverlayResizeGrip(currentHeight:model.overlayHeight) { value,finished in
-                    model.dragOverlayHeight(value,finished:finished)
+                Text(t("拖动缩放","Resize")).font(.caption2).foregroundStyle(.secondary)
+                OverlayResizeGrip(currentWidth:model.overlayWidth,currentHeight:model.overlayHeight) { width,height,finished in
+                    model.setOverlaySize(width:width,height:height,finished:finished,fromGrip:true)
                 }.frame(width:22,height:20)
-                    .help(t("拖拽调整浮窗高度","Drag to resize the overlay height"))
+                    .help(t("拖拽调整浮窗宽度和高度","Drag to resize overlay width and height"))
             }
         }
         .padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
@@ -251,25 +251,28 @@ struct LiveOverlayView: View {
 /// the panel grows downward, and no key/focus change is required.
 @MainActor
 private struct OverlayResizeGrip:NSViewRepresentable {
+    let currentWidth:CGFloat
     let currentHeight:CGFloat
-    let change:(CGFloat,Bool)->Void
+    let change:(CGFloat,CGFloat,Bool)->Void
     func makeNSView(context:Context)->Grip {
         let view=Grip()
-        view.height=currentHeight;view.change=change
+        view.width=currentWidth;view.height=currentHeight;view.change=change
         return view
     }
     func updateNSView(_ view:Grip,context:Context) {
-        view.height=currentHeight;view.change=change
+        view.width=currentWidth;view.height=currentHeight;view.change=change
     }
     final class Grip:NSView {
+        var width:CGFloat=425
         var height:CGFloat=570
-        var change:((CGFloat,Bool)->Void)?
-        private var origin:CGFloat?
+        var change:((CGFloat,CGFloat,Bool)->Void)?
+        private var origin:CGPoint?
+        private var initialWidth:CGFloat=0
         private var initialHeight:CGFloat=0
         override var mouseDownCanMoveWindow:Bool { false }
         override func acceptsFirstMouse(for event:NSEvent?)->Bool { true }
         override func resetCursorRects() {
-            addCursorRect(bounds,cursor:.resizeUpDown)
+            addCursorRect(bounds,cursor:.crosshair)
         }
         override func draw(_ dirtyRect:NSRect) {
             NSColor.secondaryLabelColor.setStroke()
@@ -283,17 +286,19 @@ private struct OverlayResizeGrip:NSViewRepresentable {
             path.stroke()
         }
         override func mouseDown(with event:NSEvent) {
-            origin=NSEvent.mouseLocation.y
-            initialHeight=height
+            origin=NSEvent.mouseLocation
+            initialWidth=window?.frame.width ?? width
+            initialHeight=window?.frame.height ?? height
         }
-        override func mouseDragged(with event:NSEvent) {
+        private func resize(finished:Bool) {
             guard let origin else { return }
-            change?(initialHeight+origin-NSEvent.mouseLocation.y,false)
+            let point=NSEvent.mouseLocation
+            change?(initialWidth+point.x-origin.x,initialHeight+origin.y-point.y,finished)
         }
+        override func mouseDragged(with event:NSEvent) { resize(finished:false) }
         override func mouseUp(with event:NSEvent) {
-            guard let origin else { return }
-            change?(initialHeight+origin-NSEvent.mouseLocation.y,true)
-            self.origin=nil
+            resize(finished:true)
+            origin=nil
         }
     }
 }

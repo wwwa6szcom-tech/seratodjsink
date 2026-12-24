@@ -1,4 +1,4 @@
-DJ NB 0.3.6 · 功能测试版 · by：ACKARY
+DJ NB 0.3.7 · 功能测试版 · by：ACKARY
 
 安装（无需终端命令）：
 1. 核对构建成功的 DMG 与 SHA-256，双击 Apple Silicon DMG，将 DJ NB.app 拖入 Applications。

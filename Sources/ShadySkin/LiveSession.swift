@@ -319,7 +319,14 @@ final class LiveSessionModel: ObservableObject {
     }
     private func clampResultPage() { resultPage=min(resultPage,resultPageCount-1) }
     func emptyCategoryText(_ english:Bool)->String {
-        if referenceDeck==nil && !browsesWithoutDeck { return english ? "Waiting for verified deck" : "等待确认当前唱盘" }
+        if referenceDeck==nil && !browsesWithoutDeck {
+            if observing && decks.contains(where:{$0.isLoadedVerified}) {
+                let parts=status.components(separatedBy:" / ")
+                let detail=english ? (parts.last ?? status) : (parts.first ?? status)
+                return detail + (english ? " · Set a deck as reference to browse manually." : " · 可手动设为基准临时选曲。")
+            }
+            return english ? "Waiting for a loaded deck and playback evidence" : "等待载入歌曲和播放证据"
+        }
         if queryInFlight { return english ? "Matching library…" : "正在匹配曲库…" }
         if selectedCategory != .ai,let historyState,historyState != "ready" {
             if historyState == "deadline" || historyState == "database_unavailable" {
@@ -431,17 +438,27 @@ final class LiveSessionModel: ObservableObject {
     @Published var opacity=0.70 { didSet { panel?.alphaValue=CGFloat(max(0.3,min(1,opacity))) } }
     @Published var pinned=true { didSet { panel?.level=pinned ? .floating : .normal } }
     @Published var collapsed=false { didSet { resizePanel() } }
+    @Published private(set) var overlayWidth:CGFloat={
+        let saved=UserDefaults.standard.double(forKey:"DJNB.overlay.width.v1")
+        return CGFloat(saved>=360 ? min(720,saved) : 425)
+    }()
     @Published private(set) var overlayHeight:CGFloat={
         let saved=UserDefaults.standard.double(forKey:"DJNB.overlay.height.v2")
-        return CGFloat(saved>=360 ? min(900,saved) : 570)
+        return CGFloat(saved>=360 ? min(900,max(390,saved)) : 570)
     }()
-    func dragOverlayHeight(_ proposed:CGFloat,finished:Bool=false) {
-        guard !collapsed,let p=panel else { return }
-        let available=(p.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
-        let ceiling=max(220,min(900,available-18))
-        overlayHeight=max(min(390,ceiling),min(ceiling,proposed))
-        resizePanel()
-        if finished { UserDefaults.standard.set(Double(overlayHeight),forKey:"DJNB.overlay.height.v2") }
+    func setOverlaySize(width:CGFloat,height:CGFloat,finished:Bool=true,fromGrip:Bool=false) {
+        guard width.isFinite,height.isFinite else { return }
+        let screen=(panel?.screen ?? NSScreen.main)?.visibleFrame
+        let maximumWidth=max(360,min(720,(screen?.width ?? 740)-20))
+        let maximumHeight=max(390,min(900,(screen?.height ?? 920)-18))
+        overlayWidth=max(360,min(maximumWidth,width))
+        overlayHeight=max(390,min(maximumHeight,height))
+        // Compact mode keeps the 60-point ball, but remembers expanded size.
+        resizePanel(anchorRight:!fromGrip)
+        if finished {
+            UserDefaults.standard.set(Double(overlayWidth),forKey:"DJNB.overlay.width.v1")
+            UserDefaults.standard.set(Double(overlayHeight),forKey:"DJNB.overlay.height.v2")
+        }
     }
     @Published var autoSearch=true
     @Published private(set) var searchVisualEnabled=false
@@ -623,10 +640,10 @@ final class LiveSessionModel: ObservableObject {
             poll()
             // No audio inference in these polls; only read-only accessibility
             // observations or opt-in bounded screenshots.
-            timer=Timer.scheduledTimer(withTimeInterval:2.0,repeats:true) { [weak self] _ in
+            timer=Timer.scheduledTimer(withTimeInterval:1.5,repeats:true) { [weak self] _ in
                 Task { @MainActor in self?.poll() }
             }
-            timer?.tolerance=0.25
+            timer?.tolerance=0.18
         } else {
             s11.stop();refreshS11Snapshot()
             decks=[.unknown(1),.unknown(2)]
@@ -747,8 +764,14 @@ final class LiveSessionModel: ObservableObject {
                 // if the replacement has the same visible title.
                 guard let capturedSignature,let refreshed,refreshed.databaseVerified,
                       refreshed.session==capturedSession,refreshed.databaseSignature==capturedSignature,
-                      current.databaseSignature==capturedSignature,
-                      Date().timeIntervalSince(started)<=6 else { return }
+                      current.databaseSignature==capturedSignature else {
+                    self.status="唱盘载入状态在读取期间变化，正在重新核验 / Deck changed during capture; retrying"
+                    return
+                }
+                guard Date().timeIntervalSince(started)<=6 else {
+                    self.status="屏幕读取超时，正在重新核验 / Playback capture timed out; retrying"
+                    return
+                }
                 self.visualCache=(visual,capturedSignature,started)
                 self.observePlayedMarks(refreshed)
                 self.refreshS11Snapshot()
@@ -774,7 +797,10 @@ final class LiveSessionModel: ObservableObject {
             return row.withTransport(transport,bpm:other.bpm,output:other.output)
         }
         let allKnown=combined.allSatisfy{$0.transport != .unknown}
-        return .init(decks:combined,status:allKnown ? "Deck 播放状态已确认，外接主输出未必可见 / Transport verified; mixer output may be unavailable" : "正在核验 Deck 播放状态 / Verifying playback",capability:allKnown,session:database.session,
+        // Expose the actual capture/control verification step rather than
+        // masking unavailable window, calibration and sample diagnostics with
+        // an indefinite generic waiting message.
+        return .init(decks:combined,status:allKnown ? "Deck 播放状态已确认，外接主输出未必可见 / Transport verified; mixer output may be unavailable" : evidence.status,capability:allKnown,session:database.session,
                      databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
     }
 
@@ -1118,13 +1144,13 @@ final class LiveSessionModel: ObservableObject {
             panel=nil
         }
     }
-    private func resizePanel() {
+    private func resizePanel(anchorRight:Bool=true) {
         guard let p=panel else { return }
         let visible=(p.screen ?? NSScreen.main)?.visibleFrame
         let size=collapsed ? NSSize(width:60,height:60) : NSSize(
-            width:min(425,(visible?.width ?? 445)-20),height:min(overlayHeight,(visible?.height ?? 900)-18))
+            width:min(overlayWidth,(visible?.width ?? 740)-20),height:min(overlayHeight,(visible?.height ?? 920)-18))
         let old=p.frame
-        var frame=NSRect(x:old.maxX-size.width,y:old.maxY-size.height,width:size.width,height:size.height)
+        var frame=NSRect(x:anchorRight ? old.maxX-size.width : old.minX,y:old.maxY-size.height,width:size.width,height:size.height)
         if let screen=p.screen ?? NSScreen.main {
             let v=screen.visibleFrame
             frame.origin.x=max(v.minX,min(frame.origin.x,v.maxX-frame.width))

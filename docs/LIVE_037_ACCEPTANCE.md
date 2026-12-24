@@ -1,0 +1,11 @@
+# DJ NB 0.3.7 immediate playback/search regression
+
+Baseline: 0.3.6 on Serato DJ Pro 4.0.0 in an expanded 2880x1714 display. Two loaded tracks were authenticated by the current read-only Serato session, current playback observation was enabled. Deck 1 visibly had the filled blue play control and channel signal, while Deck 2 had the dark play control. The app reported both as merely loaded, "正在核验 Deck 播放状态", with no recommendations. Search visual verification was also enabled, and the actual right-side All badge was filled blue; Copy & Search still refused to verify the search field.
+
+- Playback: calibrated transport pair, stock blue evidence corroborated by the adjacent actual previous button, custom accents verified against actual deck accent samples. Keep three same-event samples; polling now 1.5 seconds. Output must be verified independently if available. No fallback to last loaded or history.
+- Status: expose actual layout/permission/capture and per-deck sample diagnostics; no indefinite generic waiting. Manual reference remains an explicitly chosen emergency option.
+- Test actual playback on an unchanged default skin in extended, vertical, horizontal layouts and on the user's customized skin; two loaded tracks must not cause immediate recommendation. Switch only with positive transport or verified mixer route, and preserve the current reference during overlap.
+- Test search on default and customized theme while All is already selected and while All is outlined. Only a freshly proven selected scope + input focus on the known Serato PID permit paste. Full title and artist must be copied; fallback still preserves clipboard. Never control playback, load tracks, or change other UI.
+- Record actual time from verified transport to recommendations and play-state UI; report unknown rather than claiming exact audio/speaker state. Validate on Mac before relying on this build for a formal set.
+
+- Floating window sizing: adjust width and height separately with the AI page sliders. Test the two-axis non-activating bottom-right drag grip, screen edge clamping, reset (425×570), close/reopen, app restart, and circle collapse/expand without losing saved expanded dimensions. Verify no Serato focus change during resizing.

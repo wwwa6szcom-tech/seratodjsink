@@ -49,4 +49,80 @@ final class SearchVisualEvidenceTests: XCTestCase {
         XCTAssertNil(SearchVisualEvidence.screenPoint(CGPoint(x:-1,y:1032),
             imageWidth:2880,imageHeight:1714,window:frame))
     }
+    func testReportedExtendedToolbarAt2880x1714() throws {
+        // Synthetic fixture from observed toolbar measurements; no user
+        // screenshot, artist names or other private image data are stored.
+        let row:[SearchVisualEvidence.Token]=[
+            .init("文件",CGRect(x:2109,y:1020,width:42,height:22)),
+            .init("准备",CGRect(x:2208,y:1020,width:40,height:22)),
+            .init("历史",CGRect(x:2300,y:1020,width:40,height:22)),
+            .init("全 部",CGRect(x:2381,y:1021,width:35,height:21)),
+            .init("搜索",CGRect(x:2470,y:1019,width:56,height:23))
+        ]
+        let empty=try XCTUnwrap(SearchVisualEvidence.locate(row,width:2880,height:1714))
+        XCTAssertEqual(empty.placeholder?.minX,2470)
+        XCTAssertLessThan(empty.input.minX,2470)
+        XCTAssertGreaterThan(empty.input.minX,2464)
+        XCTAssertGreaterThan(empty.input.maxX,2850)
+        XCTAssertTrue(empty.badge.contains(CGPoint(x:2398,y:1031)))
+        let focused=try XCTUnwrap(SearchVisualEvidence.locate(Array(row.dropLast()),width:2880,height:1714))
+        XCTAssertLessThan(abs(focused.input.minX-empty.input.minX),empty.glyphHeight*1.35)
+        XCTAssertNil(focused.placeholder)
+        // A duplicated apparent Search glyph in the same toolbar is not a
+        // unique placeholder anchor.
+        let duplicate=row+[.init("Search",CGRect(x:2490,y:1020,width:50,height:22))]
+        XCTAssertNil(SearchVisualEvidence.locate(duplicate,width:2880,height:1714))
+    }
+
+    func testAdaptiveScopeForBlueRedDarkAccentAndPlainLabel() {
+        let w=58,h=48
+        func pixels(fill:[UInt8]?,outline:Bool=false)->[UInt8] {
+            var rgba=[UInt8](repeating:255,count:w*h*4)
+            func set(_ x:Int,_ y:Int,_ color:[UInt8]) {
+                let i=(y*w+x)*4
+                for c in 0..<3 { rgba[i+c]=color[c] }
+            }
+            for y in 0..<h { for x in 0..<w {
+                set(x,y,[13,13,14])
+                if x>=4,x<w-4,y>=3,y<h-3 {
+                    if let fill { set(x,y,fill) }
+                    if outline && (x==4 || x==w-5 || y==3 || y==h-4) { set(x,y,[220,220,220]) }
+                }
+            }}
+            // Simulated bright Chinese label strokes.
+            for y in 15..<33 { for x in 16..<42 where x%5==0 || y%7==0 { set(x,y,[240,240,240]) } }
+            return rgba
+        }
+        let colors:[[UInt8]]=[[12,108,206],[217,35,72],[42,58,64],[225,225,225]]
+        for color in colors {
+            XCTAssertEqual(SearchVisualEvidence.scope(width:w,height:h,rgba:pixels(fill:color)),.selected)
+        }
+        XCTAssertEqual(SearchVisualEvidence.scope(width:w,height:h,rgba:pixels(fill:nil,outline:true)),.outlined)
+        XCTAssertEqual(SearchVisualEvidence.scope(width:w,height:h,rgba:pixels(fill:nil)),.unknown)
+        XCTAssertEqual(SearchVisualEvidence.scope(width:w,height:h,rgba:pixels(fill:[18,17,18])),.unknown)
+    }
+
+    func testLocalizedInputCaretMustBeNewNarrowAndInterior() {
+        let w=400,h=35,glyph=21.0
+        let empty=[UInt8](repeating:10,count:w*h*4)
+        var caret=empty
+        for y in 7..<29 { for x in 4...5 {
+            let i=(y*w+x)*4
+            caret[i]=225;caret[i+1]=225;caret[i+2]=225
+        }}
+        XCTAssertTrue(SearchVisualEvidence.newCaret(width:w,height:h,before:empty,after:caret,glyphHeight:glyph))
+        XCTAssertFalse(SearchVisualEvidence.newCaret(width:w,height:h,before:caret,after:caret,glyphHeight:glyph))
+        var wide=empty
+        for y in 7..<29 { for x in 4..<16 {
+            let i=(y*w+x)*4
+            wide[i]=255;wide[i+1]=255;wide[i+2]=255
+        }}
+        XCTAssertFalse(SearchVisualEvidence.newCaret(width:w,height:h,before:empty,after:wide,glyphHeight:glyph))
+        var distant=empty
+        for y in 7..<29 { for x in 48...49 {
+            let i=(y*w+x)*4
+            distant[i]=255;distant[i+1]=255;distant[i+2]=255
+        }}
+        XCTAssertFalse(SearchVisualEvidence.newCaret(width:w,height:h,before:empty,after:distant,glyphHeight:glyph))
+    }
 }
