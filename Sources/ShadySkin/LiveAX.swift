@@ -17,19 +17,38 @@ struct LiveDeck: Equatable, Sendable {
     let identityVerified: Bool
     let isEmptyVerified: Bool
     let isStale: Bool
+    let isLoadedVerified:Bool
+    /// Only populated by the verified current open Serato session reader.
+    let portableID:String?
+    let loadEventID:Int64?
+    let loadedAt:Double?
     init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,
-         fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false) {
+         fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false,
+         isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil) {
         self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.fromVisual=fromVisual
         self.identityVerified=identityVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
         self.isEmptyVerified=isEmptyVerified;self.isStale=isStale
+        self.isLoadedVerified=isLoadedVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
+        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt
     }
-    var identity:String? {
-        identityVerified && !isEmptyVerified && !isStale ? title+"|"+artist : nil
+    var displayIdentity:String? {
+        guard identityVerified,!isEmptyVerified else { return nil }
+        // Current DB row ID and portable file ID distinguish duplicate/reloaded
+        // tracks. Never expose this internal identity as status/log output.
+        if let event=loadEventID { return "db:\(event):\(portableID ?? "")|"+title+"|"+artist }
+        return title+"|"+artist
     }
-    var knownHeader:Bool { identityVerified || isEmptyVerified }
+    var identity:String? { isStale ? nil : displayIdentity }
+    var knownHeader:Bool { identityVerified || isEmptyVerified || isLoadedVerified }
     func staleCopy() -> Self {
         .init(number:number,title:title,artist:artist,transport:.unknown,bpm:bpm,
-              fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true)
+              fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true,
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt)
+    }
+    func withTransport(_ transport:Transport,bpm:Double?=nil)->Self {
+        .init(number:number,title:title,artist:artist,transport:transport,bpm:bpm ?? self.bpm,
+              fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:isStale,
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt)
     }
     static func unknown(_ number: Int) -> Self {
         .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil,identityVerified:false)
@@ -41,8 +60,19 @@ struct LiveDeckReport: Sendable {
     let status: String
     let capability: Bool
     let session:String?
-    init(decks:[LiveDeck],status:String,capability:Bool,session:String?=nil) {
+    let databaseSessionID:Int64?
+    let lastLoadedNumber:Int?
+    let databaseInvalidated:Bool
+    init(decks:[LiveDeck],status:String,capability:Bool,session:String?=nil,
+         databaseSessionID:Int64?=nil,lastLoadedNumber:Int?=nil,databaseInvalidated:Bool=false) {
         self.decks=decks;self.status=status;self.capability=capability;self.session=session
+        self.databaseSessionID=databaseSessionID;self.lastLoadedNumber=lastLoadedNumber
+        self.databaseInvalidated=databaseInvalidated
+    }
+    var databaseVerified:Bool { databaseSessionID != nil }
+    var databaseSignature:String? {
+        guard let sid=databaseSessionID else { return nil }
+        return "\(sid)|"+decks.map { "\($0.number):\($0.loadEventID ?? -1):\($0.title):\($0.artist)" }.joined(separator:"|")
     }
     static func unavailable(_ reason: String,session:String?=nil) -> Self {
         .init(decks: [.unknown(1), .unknown(2)], status: reason, capability: false,session:session)
@@ -77,6 +107,30 @@ enum LiveAX {
         }
         // Never choose a process arbitrarily when multiple editions run.
         return possible.count == 1 ? possible[0] : nil
+    }
+
+    /// Window numbers/owner PID/geometry are sufficient here; no screen
+    /// pixels or other app contents are read and Screen Recording is not
+    /// requested for metadata. Full-screen Spaces may hide a window from
+    /// on-screen-only enumeration, so inspect the available window list.
+    static func hasOwnedMainWindow(_ running:RunningSerato)->Bool {
+        let pid=running.app.processIdentifier
+        if let windows=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] {
+            if windows.contains(where:{ info in
+                guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pid,
+                      (info[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
+                      let bounds=info[kCGWindowBounds as String] as? NSDictionary,
+                      let w=bounds["Width"] as? NSNumber,let h=bounds["Height"] as? NSNumber
+                else { return false }
+                return w.doubleValue>=500 && h.doubleValue>=300
+            }) { return true }
+        }
+        if AXIsProcessTrusted() {
+            let e=AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(e,0.12)
+            if let win=window(e),role(win)=="AXWindow" { return true }
+        }
+        return false
     }
 
     static func normalize(_ text: String) -> String {

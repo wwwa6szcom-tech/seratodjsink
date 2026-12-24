@@ -57,14 +57,17 @@ struct StudioView: View {
         .task { refreshInstalledVersion(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
         .sheet(isPresented:$flowLauncher.librarySheet) { LibraryConsentView(launcher:flowLauncher,english:english) }
         .onChange(of: english) { value in flowLauncher.live.setLanguage(value) }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { note in
             refreshInstalledVersion()
+            if let app=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                flowLauncher.seratoLaunched(app)
+            }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
             refreshInstalledVersion()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
-            if !flowLauncher.authorizedRoots.isEmpty && !flowLauncher.live.observing {
+            if !flowLauncher.authorizedRoots.isEmpty {
                 flowLauncher.requestSync()
             }
         }

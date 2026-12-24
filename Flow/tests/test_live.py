@@ -42,6 +42,43 @@ class LiveBridgeTests(unittest.TestCase):
         self.save(ref)
         Path(ref.path).write_bytes(b"changed")
         self.assertEqual(response_for(self.store,'Song','Artist')['state'],'stale_reference')
+    def test_metadata_reference_and_bounded_checks(self):
+        from dataclasses import replace
+        ref=replace(self.track('a.mp3','Song','Artist'),mtime=0,size=0)
+        candidate=replace(self.track('b.mp3','Match','Next'),mtime=0,size=0)
+        missing=[Track(str(self.root/f"missing{i}.mp3"),f"Z{i}","Next",112,"8A","House") for i in range(300)]
+        self.save(ref,candidate,*missing)
+        from shadyflow.library_import import safe_stat
+        with patch("shadyflow.live.safe_stat",wraps=safe_stat) as check:
+            r=response_for(self.store,"Song","Artist",use_history=False)
+            self.assertLessEqual(check.call_count,129)
+        self.assertEqual(r["state"],"ready")
+        self.assertEqual(r["matches"][0]["title"],"Match")
+        self.assertIsNone(r["matches"][0]["audio_similarity"])
+    def test_exact_portable_id_disambiguates(self):
+        a=self.track('a.mp3','Song','Artist')
+        b=self.track('b.mp3','Song','Artist')
+        self.save(a,b)
+        self.assertEqual(response_for(self.store,'Song','Artist')['state'],'ambiguous')
+        r=response_for(self.store,'Song','Artist',reference_portable_id=a.path,use_history=False)
+        self.assertEqual(r["state"],"ready")
+        self.assertEqual(response_for(self.store,'Other','Artist',reference_portable_id=a.path)["state"],"identity_unverified")
+    def test_exact_portable_id_with_missing_artist(self):
+        a=self.track('a.mp3','Untaged Cut','')
+        b=self.track('b.mp3','Next','Artist')
+        self.save(a,b)
+        self.assertEqual(response_for(self.store,'Untaged Cut','',use_history=False)['state'],'identity_unverified')
+        r=response_for(self.store,'Untaged Cut','',reference_portable_id=a.path,use_history=False)
+        self.assertEqual(r['state'],'ready')
+
+    def test_current_open_and_immediate_eject_not_historical_preference(self):
+        ref=self.track('open.mp3','Loaded','Artist')
+        db=self.root/'open_session.sqlite'
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE history_entry(id INTEGER PRIMARY KEY,portable_id TEXT,played INTEGER,start_time INTEGER,end_time INTEGER)")
+            con.executemany("INSERT INTO history_entry VALUES(?,?,?,?,?)",[(1,ref.path,1,100,-1),(2,ref.path,1,200,201),(3,ref.path,1,300,350)])
+        self.assertEqual(history_counts(db,[ref.path]),{ref.path:1})
+
     def test_actual_bpm(self):
         self.save(self.track('a.mp3','Song','Artist',100), self.track('b.mp3','Match','Next',120))
         r=response_for(self.store,'Song','Artist',bpm=120)

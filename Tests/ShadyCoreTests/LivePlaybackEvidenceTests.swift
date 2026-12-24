@@ -142,6 +142,21 @@ final class LiveReferenceTrackerTests:XCTestCase {
         t.reset()
         XCTAssertNil(t.choose([deck(1,"A|Long Artist..."),deck(2,"B|Other Artist")]))
     }
+    func testCurrentSessionRecordedOrderWorksImmediatelyAndDoesNotInventPlayback() {
+        var t=LiveReferenceTracker()
+        let both=[deck(1,"db:old"),deck(2,"db:new")]
+        let loaded=t.choose(both,currentSessionVerified:true,recordedLastLoaded:2)
+        XCTAssertEqual(loaded?.number,2)
+        XCTAssertEqual(loaded?.reason,.lastLoaded)
+        // A verified actual playing transport still has priority.
+        let played=t.choose([deck(1,"db:old",.playing),deck(2,"db:new",.stopped)],
+                            currentSessionVerified:true,recordedLastLoaded:2)
+        XCTAssertEqual(played?.number,1)
+        XCTAssertEqual(played?.reason,.playing)
+        XCTAssertEqual(t.choose(both,manual:1,currentSessionVerified:true,recordedLastLoaded:2)?.reason,.manual)
+        // Ejection removes the old row as a reference; empty on both means none.
+        XCTAssertNil(t.choose([deck(1,empty:true),deck(2,empty:true)],currentSessionVerified:true))
+    }
     func testSimultaneousLoadsHaveNoKnownOrder() {
         var t=LiveReferenceTracker()
         _=t.choose([deck(1,empty:true),deck(2,empty:true)])

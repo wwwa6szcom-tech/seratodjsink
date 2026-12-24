@@ -25,22 +25,22 @@ class ImportTests(unittest.TestCase):
             c.execute("INSERT INTO history_entry VALUES(1,'not-a-library-track.mp3')")
     def test_metadata_import_and_resume(self):
         a=self.track(self.music,"A.mp3"); b=self.track(self.vol,"DJ/B.wav"); c=self.track(self.music,"other.mp3")
-        self.make_db([(1,str(a),"Title","Artist",130,"8A","Trap"),(2,"DJ/B.wav","External","Other",65,"8B","R&B"),(3,str(self.vol/"missing.mp3"),"Missing","X",0,"","")])
+        self.make_db([(1,str(a),"Title","Artist",130,"8A","Trap"),(2,str(b),"External","Other",65,"8B","R&B"),(3,"Unanchored/missing.mp3","Missing","X",0,"","")])
         before=self.db.read_bytes()
         out=self.imp.inspect();self.assertEqual(out["serato_count"],3);self.assertEqual(out["count"],0)
         self.assertIn(str(self.music),out["suggested_roots"])
         self.imp.authorize([str(self.music),str(self.vol)])
         out=self.imp.sync()
-        self.assertEqual(out["count"],3);self.assertEqual(out["unresolved_count"],1)
+        self.assertEqual(out["count"],2);self.assertEqual(out["unresolved_count"],1)
         loaded=self.store.load(); self.assertEqual(loaded[str(a)].artist,"Artist")
-        self.assertEqual(loaded[str(b)].bpm,65); self.assertIn(str(c),loaded)
+        self.assertEqual(loaded[str(b)].bpm,65); self.assertNotIn(str(c),loaded)
         loaded[str(a)].audio_embedding=pack_embedding([1,2]);loaded[str(a)].embedding_model="test"
         loaded[str(a)].manual_genre=True;loaded[str(a)].genre="Jazz";self.store.save(loaded)
         self.assertEqual(self.imp.sync()["changed_count"],0)
         self.assertEqual(self.store.load()[str(a)].genre,"Jazz")
         self.assertEqual(self.db.read_bytes(),before)
         b.unlink()
-        self.assertEqual(self.imp.sync()["offline_count"],1)
+        self.assertEqual(self.imp.sync()["offline_count"],0) # DB snapshot only, physical verification deferred
         self.assertIn(str(b),self.store.load())
     def test_reject_escape_and_unapproved(self):
         a=self.track(self.vol,"private.mp3")
@@ -48,7 +48,7 @@ class ImportTests(unittest.TestCase):
         (self.music/"linked").symlink_to(self.vol,target_is_directory=True)
         self.make_db([(1,str(a),"Other","X",90,"",""),(2,str(self.music/"alias.mp3"),"Alias","X",90,"","")])
         self.imp.authorize([str(self.music)])
-        self.assertEqual(self.imp.sync()["count"],0)
+        self.assertEqual(self.imp.sync()["count"],1) # lexical entry; never opened until checked
         self.assertIsNone(safe_stat(self.music/"alias.mp3",[self.music]))
     def test_legacy_external(self):
         a=self.track(self.vol,"Music/A.mp3")
@@ -60,23 +60,31 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.store.load()[str(a)].title,"Legacy")
     def test_invalidated_file_retains_manual_only(self):
         a=self.track(self.music,"A.mp3")
+        with sqlite3.connect(self.db) as c:
+            c.execute("CREATE TABLE asset(portable_id TEXT,file_size INTEGER)")
+            c.execute("INSERT INTO asset VALUES (?,?)",(str(a),1))
         self.imp.authorize([str(self.music)])
         self.imp.sync()
         ts=self.store.load();t=ts[str(a)];t.audio_embedding=pack_embedding([1,2]);t.embedding_model="test";t.manual_genre=True;t.genre="Jazz";self.store.save(ts)
         a.write_bytes(b"updated")
+        with sqlite3.connect(self.db) as c:c.execute("UPDATE asset SET file_size=7")
         self.imp.sync();new=self.store.load()[str(a)]
         self.assertFalse(new.audio_embedding);self.assertEqual(new.genre,"Jazz")
     def test_real_schema_portable_id_and_track_name(self):
         a=self.track(self.music,"home.mp3"); b=self.track(self.vol,"Folder/volume.mp3")
         with sqlite3.connect(self.db) as c:
-            c.execute("CREATE TABLE asset(id INTEGER PRIMARY KEY, location_id INTEGER, portable_id TEXT, file_name TEXT, name TEXT, artist TEXT, bpm REAL, key TEXT, genre TEXT)")
-            c.executemany("INSERT INTO asset VALUES(?,?,?,?,?,?,?,?,?)",[
-                (1,1,str(a).lstrip("/"),a.name,"Home Track","Artist A",80,"7A","Hip Hop"),
-                (2,2,"Folder/volume.mp3",b.name,"Volume Track","Artist B",84,"8A","R&B")])
+            c.execute("CREATE TABLE asset(id INTEGER PRIMARY KEY, location_id INTEGER, portable_id TEXT, file_name TEXT, name TEXT, artist TEXT, bpm REAL, key TEXT, genre TEXT, type TEXT, is_missing INTEGER, file_size INTEGER)")
+            c.executemany("INSERT INTO asset VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",[
+                (1,1,str(a).lstrip("/"),a.name,"Home Track","Artist A",80,"7A","Hip Hop","audio",0,0),
+                (2,2,"Folder/volume.mp3",b.name,"Volume Track","Artist B",84,"8A","R&B","audio",0,0),
+                (3,1,str(a.parent/"offline.mp3"),"offline.mp3","Missing","X",80,"8A","Trap","audio",1,100),
+                (4,1,str(a.parent/"clip.mp3"),"clip.mp3","Video","X",80,"8A","Trap","video",0,100)])
         self.imp.authorize([str(self.music),str(self.vol)])
-        self.assertEqual(self.imp.sync()["count"],2)
+        with patch("os.walk",side_effect=AssertionError("no folder traversal")),patch("shadyflow.library_import.safe_stat",side_effect=AssertionError("no song stat")):
+            report=self.imp.sync()
+        self.assertEqual(report["count"],1);self.assertEqual(report["unresolved_count"],1);self.assertEqual(report["offline_count"],1)
         self.assertEqual(self.store.load()[str(a)].title,"Home Track")
-        self.assertEqual(self.store.load()[str(b)].artist,"Artist B")
+        self.assertNotIn(str(b),self.store.load())
     def test_reauthorize_retains_known_disconnected_root(self):
         self.imp.authorize([str(self.vol)])
         self.vol.rmdir()
@@ -90,11 +98,12 @@ class ImportTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.imp.authorize(["/"])
     def test_bounded_batch_and_resume(self):
         a=self.track(self.music,"A.mp3");b=self.track(self.music,"B.mp3")
+        self.make_db([(1,str(a),"A","X",100,"8A","Trap"),(2,str(b),"B","X",100,"8A","Trap")])
         self.imp.authorize([str(self.music)]);self.imp.sync()
         class Model: identity="test-model"
         def fake_analyze(path,source,hints,previous,model):
             from dataclasses import replace
-            return replace(previous,energy=.4,audio_embedding=pack_embedding([1,2]),embedding_model=model.identity)
+            return replace(previous,mtime=Path(path).stat().st_mtime_ns,size=Path(path).stat().st_size,energy=.4,audio_embedding=pack_embedding([1,2]),embedding_model=model.identity)
         with patch("shadyflow.audio.bundled_model",return_value="fake"),patch("shadyflow.audio.LocalGenreModel",return_value=Model()),patch("shadyflow.audio.analyze",side_effect=fake_analyze) as analyze:
             result=self.imp.analyze(1);self.assertEqual(result["analyzed_count"],1);self.assertEqual(result["audio_count"],1)
             result=self.imp.analyze(1);self.assertEqual(result["audio_count"],2)

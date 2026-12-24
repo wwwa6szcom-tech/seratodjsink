@@ -1,18 +1,38 @@
-# DJ NB 0.3.2 native live recommendation verification
+# DJ NB 0.3.3 native live recommendation verification
 
 ## Scope and safety
 
-- Independent, read-only identification of Serato DJ Pro 4.0.0 two-deck
-  sessions. macOS Accessibility is preferred when the app exposes an explicit
-  deck group, song title/artist and transport state. The actual Serato 4.0.0
-  AX tree seen on the user's Mac did not expose deck identities, so this
-  path alone has not established live support. No proprietary SNext internals,
-  unofficial memory APIs, network playlists or Serato database history are
-  used to identify the active deck.
+- **Primary: current open Serato session loaded metadata**, independently
+  observed on authorized Serato DJ Pro 4.0.0. The verified running Serato PID,
+  owned main window and launch timestamp must match before and after the
+  bundled lightweight SQLite read-only snapshot. The newest
+  `history_session` must be open (`end_time=-1`), begin during the current
+  process launch, and be uniquely current. Only `history_entry` rows for this
+  session with `end_time=-1` are loaded deck rows. Actual 4.0.0 testing verified
+  that loading creates a row immediately before playback, replacing closes the
+  prior row, and ejecting closes it without affecting the other deck.
+  Zero open rows for a deck in this verified session means empty. Duplicate,
+  unsupported, mismatched, ended or stale sessions/rows are rejected, not
+  resurrected from history. `mode=ro` reads the actual WAL (not immutable
+  copies), query-only, transaction-consistent, bounded query. No DB writes.
+  The exact current open row ID/portable ID support precise local file
+  matching; no private track data in tests/docs. No `played` flag is interpreted
+  as actual playback: it can be true on a newly loaded track. Current row
+  order gives explicitly labelled **last loaded**, even when the observer
+  starts after tracks were loaded. Layout and screen permission are not
+  prerequisites for current loaded metadata.
+- Accessibility remains preferred semantic evidence for actual transport when
+  a matching song/deck identity is independently verified; the actual Serato
+  AX tree did not expose usable deck identities. No proprietary SNext
+  internals, unofficial memory APIs, network playlists or *past playback
+  history* are used to identify current deck state.
 - Opt-in ScreenCaptureKit/Vision fallback on macOS 14+ uses only the unique,
   large Serato window (PID and application bundle/version verified) and OCR
   only the upper metadata/transport area. Captures stay in memory and are
-  not transmitted or saved. User permission is required.
+  not transmitted or saved. User permission is required. It runs separately
+  from the current-session metadata poll and cannot delay primary deck state;
+  transport supplements DB only for the same verified full title/artist and
+  unchanged current event IDs. If OCR fails, loaded state remains available.
 - Vertical, horizontal and extended layouts have separate calibrated
   geometry. Whole-window deck OCR and contrast-adjusted, localized control
   OCR are optional: the additional pixel-anchor path localizes the actual
@@ -31,7 +51,8 @@
   confirmed playing transport, positively observed last load, sole loaded
   header, or verified loaded header with the other deck unknown. If both
   initially have song identities and no order/unique playing evidence, the
-  user can manually choose an independently verified deck. Simultaneous
+  user can manually choose an independently verified deck. Current-session row
+  order, when proven, supersedes uncertain visual load order. Simultaneous
   changes do not establish relative load order; temporary unreadable headers
   do not mean an eject or load. An ellipsis revealed by a layout change is
   not treated as a new load. Manual choice selects a recommendation reference,
@@ -70,19 +91,25 @@ Official references:
 
 1. Install the test DMG. Open the AI page, verify cached local library count,
    prepare/read-only import and analyze the local collection if needed.
-2. Open 4.0.0 with both decks empty. Enable live recognition and grant Screen
-   Recording if desired; verify no invented song. Grant Accessibility only
-   if desired for supported search. Observe the displayed recognition status.
+2. Open 4.0.0 with both decks empty. Enable live recognition; verify the
+   current-session loaded state without Screen Recording. Grant Accessibility
+   only if desired for supported search. Confirm Serato is running and its
+   active session belongs to this launch; closed/stale sessions must not be shown.
 3. Load a known local-library track to Deck 1 without playback. Verify
    identity and a labelled loaded/last-loaded reference, recommendations
-   begin before playback, Deck 2 empty/unknown honestly displayed. Load
-   Deck 2, verify last-load label only after a positive observed transition.
+   begin before playback, Deck 2 positively empty. Load Deck 2 and verify
+   last-loaded row order. Replace/eject both decks separately; immediate state
+   changes must not depend on layout or Screen Recording. Reload an identical
+   track and verify row identity changes. Match duplicate title+artist only
+   by exact current portable path. Restart Serato and verify old session is
+   never used for recommendations.
 4. Play only Deck 1 or Deck 2, swap, then play both. Confirm activeDeck
    identifies only the unique positively verified transport; never claims
    which of two playing decks is audible. Manual Deck 1/2 picks the requested
    verified reference even before playback; Auto returns to actual auto policy.
 5. Switch extended, vertical and horizontal view live in both windowed and
-   full-screen Serato. A temporarily unverified header/reference is visibly
+   full-screen Serato. DB-loaded metadata should remain unchanged across views.
+   Enable optional Screen Recording if desired for transport evidence. A temporarily unverified header/reference is visibly
    stale, not an invented ejection/load, and stale recommendations cannot
    auto-search. Check that same-song clipped artist/text does not falsely
    become a new load. Confirm recognition refreshes after the mode settles.
@@ -98,6 +125,8 @@ Official references:
 9. Test 4.0.1+ separately; 4.0.0 image geometry alone cannot certify other releases.
 
 Current limitations: pure Swift checks and full native GUI compilation require
-macOS/Codemagic. Actual positive runtime capture/OCR, track identification,
-full-screen utility panel behavior and verified AX search depend on live
-device tests. Screenshot geometry checks alone do not establish those.
+macOS/Codemagic. Actual compiled native package loaded-state query, current-session matching,
+positive runtime capture/OCR, full-screen utility panel behavior and verified
+AX search depend on live device tests. The underlying load/eject database
+behavior was independently confirmed on the user’s real 4.0.0 Mac; the new
+CLI is covered by synthetic WAL tests. Screenshot geometry checks alone do not establish those.

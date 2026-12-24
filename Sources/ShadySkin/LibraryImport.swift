@@ -84,7 +84,7 @@ struct LibraryConsentView: View {
         VStack(alignment:.leading,spacing:16) {
             Label(t("授权 Serato 曲库","Authorize Serato library"),systemImage:"folder.badge.plus")
                 .font(.title2.weight(.bold))
-            Text(t("允许实际存放歌曲的文件夹后，DJ NB 自动读取曲目、BPM、调性等本地资料，不需要逐首选择。外接硬盘重新连接后可以刷新。","Approve the folders that contain your songs. DJ NB imports track metadata automatically, without selecting individual tracks. Refresh when external drives reconnect."))
+            Text(t("允许实际存放歌曲的文件夹后，DJ NB 直接读取 Serato 数据库中的歌曲清单、BPM 与调性，不扫描整个目录、不需要逐首选择。外接硬盘重新连接时自动同步。","Approve the folders that contain your songs. DJ NB reads Serato library metadata directly; no recursive scan or per-song selection. Refresh on external drive mount."))
                 .fixedSize(horizontal:false,vertical:true)
             Text(t("音乐及分析结果保留在本机；不修改 Serato 曲库，不需要完整磁盘访问权限。","Music and analysis stay on this Mac. Serato's library is read-only; full disk access is not required."))
                 .font(.caption).foregroundStyle(.secondary)

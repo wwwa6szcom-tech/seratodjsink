@@ -245,7 +245,7 @@ public struct LiveReferenceTracker: Sendable {
     public init() {}
     public mutating func reset() { known=[:];lastLoaded=nil }
 
-    public mutating func choose(_ observations:[Observation],manual:Int?=nil) -> Choice? {
+    public mutating func choose(_ observations:[Observation],manual:Int?=nil,currentSessionVerified:Bool=false,recordedLastLoaded:Int?=nil) -> Choice? {
         let valid=observations.filter { $0.number==1 || $0.number==2 }
         guard Set(valid.map(\.number)).count==valid.count else { return nil }
         var changes:[Choice]=[]
@@ -284,7 +284,14 @@ public struct LiveReferenceTracker: Sendable {
            valid.contains(where:{$0.number != o.number && ($0.transport == .stopped || $0.emptyVerified)}) {
             return .init(number:o.number,identity:id,reason:.playing)
         }
-        if let last=lastLoaded,loaded.contains(where:{$0.number==last.number && $0.identity==last.identity}) { return last }
+        // An open current-session database snapshot can establish load
+        // sequence even when both decks were loaded before the observer
+        // started. This does not establish playback or mixer audibility.
+        if currentSessionVerified {
+            if let n=recordedLastLoaded,let o=loaded.first(where:{$0.number==n}),let id=o.identity {
+                return .init(number:n,identity:id,reason:.lastLoaded)
+            }
+        } else if let last=lastLoaded,loaded.contains(where:{$0.number==last.number && $0.identity==last.identity}) { return last }
         // One loaded header and a positively observed empty opposite deck are
         // enough for a pre-play reference, but not evidence of last load order.
         if loaded.count==1,let only=loaded.first,let id=only.identity {

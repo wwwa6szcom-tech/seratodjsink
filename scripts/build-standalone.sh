@@ -92,6 +92,7 @@ codesign --verify --deep --strict "$APP"
 # Validate the packaged binary with only the system PATH, a temporary HOME and
 # no source-build Python environment. This also detects missing native libraries.
 SMOKE_HOME="$(mktemp -d)"
+SMOKE_HOME="$(cd "$SMOKE_HOME" && pwd -P)"
 trap 'rm -rf "$SMOKE_HOME"' EXIT
 SMOKE=(--self-test)
 if [[ "$MODE" == full ]]; then SMOKE+=(--with-ai); fi
@@ -106,16 +107,42 @@ SKIN_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMP
 LIVE_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
   "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" --live-recommend --status)"
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] is True; assert v["count"] == 0 and v["matches"] == [] and v["state"] == "empty"; print("Live bridge probe: empty library, no fabricated results")' "$LIVE_PROBE"
-# Verify the newly bundled metadata importer through the real frozen executable.
-# Only an isolated empty folder is authorized; no user data is read or uploaded.
+# Test the actual frozen metadata + current-session + ranking entry points
+# together, with a purely synthetic Serato-shaped database and empty fixtures.
+# No source music is generated, downloaded, or played.
 mkdir -p "$SMOKE_HOME/test-music"
 LIBRARY_BIN="$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow"
 LIBRARY_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import status)"
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["roots"]==[] and v["count"]==0' "$LIBRARY_PROBE"
+LAUNCH_TIME="$(date +%s)"
+"$PY" - "$SMOKE_HOME" "$LAUNCH_TIME" <<'PY_FIXTURE'
+from pathlib import Path
+import sqlite3,sys
+home=Path(sys.argv[1]); stamp=int(sys.argv[2])
+db=home/"Library/Application Support/Serato/Library/master.sqlite"
+db.parent.mkdir(parents=True,exist_ok=True)
+a=home/"test-music/reference.wav"; b=home/"test-music/candidate.wav"
+a.touch(); b.touch()
+with sqlite3.connect(db) as con:
+    con.executescript("""
+    CREATE TABLE asset(id INTEGER PRIMARY KEY,location_id INTEGER,portable_id TEXT,file_name TEXT,name TEXT,artist TEXT,bpm REAL,key TEXT,genre TEXT,file_size INTEGER,is_missing INTEGER,type TEXT);
+    CREATE TABLE history_session(id INTEGER PRIMARY KEY,start_time INTEGER,end_time INTEGER);
+    CREATE TABLE history_entry(id INTEGER PRIMARY KEY,session_id INTEGER,asset_id INTEGER,deck TEXT,start_time INTEGER,end_time INTEGER,played INTEGER,name TEXT,artist TEXT,portable_id TEXT,bpm REAL,key TEXT);
+    """)
+    con.executemany("INSERT INTO asset VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",[
+        (1,1,str(a),a.name,"Fixture Current","Fixture Artist",80,"7A","Hip Hop",0,0,"audio"),
+        (2,1,str(b),b.name,"Fixture Candidate","Fixture Artist B",81,"7A","Hip Hop",0,0,"audio")])
+    con.execute("INSERT INTO history_session VALUES(1,?,-1)",(stamp,))
+    con.execute("INSERT INTO history_entry VALUES(1,1,1,'1',?,-1,1,'Fixture Current','Fixture Artist',?,80,'7A')",(stamp,str(a)))
+PY_FIXTURE
 LIBRARY_AUTH="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import authorize --root "$SMOKE_HOME/test-music")"
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and len(v["roots"])==1' "$LIBRARY_AUTH"
 LIBRARY_SYNC="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import sync)"
-"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["count"]==0; print("Library import probe: authorized empty music folder")' "$LIBRARY_SYNC"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["count"]==2 and v["audio_count"]==0; print("Library import probe: direct synthetic metadata list, no audio analysis")' "$LIBRARY_SYNC"
+DECK_REPORT="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --live-decks --launch-time="$LAUNCH_TIME")"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["last_loaded"]==1 and v["decks"][0]["title"]=="Fixture Current" and v["decks"][1]["loaded"] is False; print("Current session probe: loaded deck and empty deck verified")' "$DECK_REPORT"
+MATCH_REPORT="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --live-recommend --title="Fixture Current" --artist="Fixture Artist" --reference-portable-id="$SMOKE_HOME/test-music/reference.wav" --no-history)"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["state"]=="ready" and v["matches"][0]["title"]=="Fixture Candidate"; print("Integrated recommendation probe: current-session identity to metadata-only match")' "$MATCH_REPORT"
 test -s "$APP/Contents/Resources/AppIcon.icns"
 STAGE="$WORK/dmg-$MODE"
 mkdir -p "$STAGE"

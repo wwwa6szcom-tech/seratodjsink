@@ -1,7 +1,6 @@
 """Offline bridge for the native DJ NB page.
 
-The caller supplies a confirmed live Deck identity from macOS accessibility or
-screen observation. This module has no Serato transport/search access; after
+The caller supplies a confirmed current loaded Deck identity from a current Serato session, accessibility or screen observation. This module has no Serato transport/search access; after
 the reference is confirmed, a recent history snapshot can slightly personalize
 musically compatible candidates. History never identifies the active deck.
 Everything stays local and Serato's library is opened read-only.
@@ -16,8 +15,10 @@ import sys
 import time
 import unicodedata
 from dataclasses import replace
-from .core import Store, positive_bpm, recommend, unpack_embedding
+from .core import Store, positive_bpm, recommend, unpack_embedding, path_key
 from .serato import columns, connect, default_db, first, q, resolve_path
+from .library_import import Importer, safe_stat, inside, candidates as portable_candidates, volume_roots
+from pathlib import Path
 
 MODES = {"combined":"智能综合", "smooth":"平稳", "up":"升能", "down":"降能"}
 # Read only a small recent sample and cap SQL work even for an unindexed or
@@ -52,8 +53,17 @@ def history_counts(db, candidate_paths):
             return {}
         path_expr="substr("+q(path_col)+",1,4097)" if path_col else "NULL"
         asset_expr=q(asset_col) if asset_col else "NULL"
+        # On the observed Serato 4 schema "played" can already be set
+        # while a deck is only loaded. Never count an open current-session row
+        # or an immediate load/eject as past listening preference.
+        ended=first(cols,"end_time","ended_at")
+        started=first(cols,"start_time","started_at")
+        predicate=q(played)+"=1"
+        if ended:
+            predicate+=" AND "+q(ended)+">0"
+            if started: predicate+=" AND "+q(ended)+"-"+q(started)+">=30"
         rows=con.execute("SELECT "+path_expr+","+asset_expr+
-            " FROM history_entry WHERE "+q(played)+"=1 ORDER BY "+q(sort)+
+            " FROM history_entry WHERE "+predicate+" ORDER BY "+q(sort)+
             " DESC LIMIT ?",(HISTORY_ROWS,)).fetchall()
         # Resolve missing direct paths by a single bounded ID query, not an
         # unbounded asset scan or one query per history row.
@@ -113,8 +123,15 @@ def _available(t):
 def _valid_embedding(track):
     return bool(track.embedding_model and unpack_embedding(track.audio_embedding))
 
-def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False):
+def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None):
     tracks = store.load()
+    imp=Importer(store)
+    paths=imp.active_paths()
+    roots=imp.roots() if paths is not None else None
+    if paths is not None:
+        tracks={p:t for p,t in tracks.items() if p in paths and any(inside(Path(p),r) for r in roots)}
+    def verified(t):
+        return safe_stat(t.path,roots if roots is not None else [Path("/")])
     total = len(tracks)
     audio = sum(_valid_embedding(t) for t in tracks.values())
     base = {"ok":True, "count":total, "audio_count":audio, "reference":None, "matches":[]}
@@ -125,10 +142,19 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     # Require the other field to be exact, a substantial prefix, and a unique
     # indexed identity (including offline duplicates). History is not consulted.
     nt, na = normalize(title), normalize(artist)
-    if not nt or not na:
+    if not nt or (not na and reference_portable_id is None):
         return {**base, "state":"identity_unverified"}
     title_prefix,artist_prefix=(_visible_prefix(title),_visible_prefix(artist)) if allow_ellipsized_ocr else (None,None)
-    if title_prefix is not None or artist_prefix is not None:
+    if reference_portable_id is not None:
+        # Only exact anchored local/volume path; no basename guessing or
+        # fallback to another title match on a conflicting deck identity.
+        opts=portable_candidates(reference_portable_id,default_db(),volume_roots(),Path.home())
+        if len(opts)!=1:return {**base,"state":"not_indexed"}
+        track=tracks.get(path_key(opts[0]))
+        if not track or normalize(track.title)!=nt or (na and normalize(track.artist)!=na):
+            return {**base,"state":"identity_unverified"}
+        matching=[track]
+    elif title_prefix is not None or artist_prefix is not None:
         if title_prefix is not None and artist_prefix is not None:
             return {**base, "state":"identity_unverified"}
         clipped=title_prefix if title_prefix is not None else artist_prefix
@@ -145,7 +171,7 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
                 matching.append(t)
         if len(matching)>1:
             return {**base, "state":"ambiguous"}
-        if not matching or not _available(matching[0]):
+        if not matching:
             return {**base, "state":"not_indexed"}
         # A marked truncation must represent a longer field; an exact
         # visible string without the marker is not enough evidence.
@@ -153,7 +179,7 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
         if len(full)<=len(clipped):
             return {**base, "state":"identity_unverified"}
     else:
-        matching = [t for t in tracks.values() if normalize(t.title)==nt and normalize(t.artist)==na and _available(t)]
+        matching = [t for t in tracks.values() if normalize(t.title)==nt and normalize(t.artist)==na ]
         if not matching:
             return {**base, "state":"not_indexed"}
         if len(matching)!=1:
@@ -165,28 +191,29 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
         current.bpm_source="live"
     # Cached vectors valid for exact model identity only. No inference during
     # performance: AST extraction is explicitly prepared before the show.
-    try:
-        st=os.stat(current.path)
-        if current.mtime!=st.st_mtime_ns or current.size!=st.st_size:
-            return {**base,"state":"stale_reference"}
-    except OSError:
-        return {**base,"state":"not_indexed"}
-    candidates=[]
-    for t in tracks.values():
-        if t.path==current.path:
-            continue
-        # A different cut/version is not silently substituted for the current
-        # song and may still be recommended explicitly as a candidate.
-        try:
-            st=os.stat(t.path)
-            if t.mtime!=st.st_mtime_ns or t.size!=st.st_size:
-                continue
-        except OSError:
-            continue
-        candidates.append(t)
+    st=verified(current)
+    if not st: return {**base,"state":"not_indexed"}
+    if current.mtime and (current.mtime!=st.st_mtime_ns or current.size!=st.st_size):
+        return {**base,"state":"stale_reference"}
+    # Metadata-only rows have no verified fingerprint or embedding; their
+    # Serato BPM/key/genre remain usable immediately.
+    if not current.mtime:
+        current.audio_embedding=current.embedding_model=""
+    candidates=[t for t in tracks.values() if t.path!=current.path]
     history=history_counts(history_db if history_db is not None else default_db(),
                            (t.path for t in candidates)) if use_history else {}
-    matches=recommend(current,candidates,limit=16,mode=MODES.get(mode,"智能综合"),use_ai=True,history_counts=history)
+    # Rank without touching thousands of files. Verify only a bounded shortlist;
+    # rerank verified choices so missing files and stale vectors never appear.
+    preliminary=recommend(current,candidates,limit=128,mode=MODES.get(mode,"智能综合"),use_ai=True,history_counts=history,check_files=False)
+    checked=[]
+    for match in preliminary:
+        t=match.track
+        st=verified(t)
+        if not st:continue
+        if t.mtime and (t.mtime!=st.st_mtime_ns or t.size!=st.st_size):continue
+        if not t.mtime:t=replace(t,audio_embedding="",embedding_model="")
+        checked.append(t)
+    matches=recommend(current,checked,limit=16,mode=MODES.get(mode,"智能综合"),use_ai=True,history_counts=history,check_files=False)
     def brief(t):
         return {"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
                 "title":t.title, "artist":t.artist, "bpm":t.bpm if positive_bpm(t.bpm) else None,
@@ -205,9 +232,10 @@ def main(argv=None):
     p.add_argument("--bpm",type=float,default=None)
     p.add_argument("--no-history",action="store_true",help="Use musical content without optional history preference")
     p.add_argument("--allow-ellipsized-ocr",action="store_true",help="Allow unique explicitly truncated verified OCR identity")
+    p.add_argument("--reference-portable-id",default=None,help="Exact local path from confirmed Serato deck asset")
     args=p.parse_args(argv)
     try:
-        result=response_for(Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr)
+        result=response_for(Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr,reference_portable_id=args.reference_portable_id)
     except Exception:
         # Only a generic error exits this process; paths or private track names
         # are never included in diagnostic output.

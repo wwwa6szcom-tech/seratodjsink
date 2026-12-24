@@ -24,6 +24,12 @@ def canonical(path):
 def safe_stat(path, roots):
     """Never follow a symlink outside an authorized root."""
     p=canonical(path)
+    # macOS exposes the system /var and /tmp aliases; only permit these
+    # exact OS-defined symlinks, not arbitrary user-created links.
+    if sys.platform=="darwin":
+        for alias,target in ((Path("/var"),Path("/private/var")),(Path("/tmp"),Path("/private/tmp"))):
+            if inside(p,alias) and alias.is_symlink() and alias.resolve()==target:
+                p=target/p.relative_to(alias);break
     for root in roots:
         if not inside(p,root): continue
         try:
@@ -41,6 +47,14 @@ def volume_roots():
 
 def sources(home=None, volumes=None):
     home=Path(home or Path.home())
+    # A readable Serato 4 master is the authoritative list. Do not even
+    # enumerate other directories or legacy crates when it exists.
+    master=home/"Library/Application Support/Serato/Library/master.sqlite"
+    try:
+        if master.resolve(strict=True)==master and master.is_file():
+            return [master]
+    except (OSError,RuntimeError):
+        pass
     volumes=volume_roots() if volumes is None else volumes
     folders=[home/"Music"/"_Serato_",home/"Library/Application Support/Serato/Library",*(v/"_Serato_" for v in volumes)]
     dbs=[home/"Library/Application Support/Serato/Library/master.sqlite"]
@@ -63,11 +77,12 @@ def db_rows(p):
         c=columns(con,"asset")
         paths=[c[x] for x in ("path","file_path","location","portable_id","filename") if x in c]
         if not paths: raise ValueError("未知 Serato asset 路径字段")
-        fields=[first(c,*aliases) for aliases in FIELDS.values()]
+        fields=[first(c,*aliases) for aliases in FIELDS.values()] + [first(c,"file_size"),first(c,"is_missing")]
         expr=[("substr("+q(x)+",1,4097)") if x else "NULL" for x in paths+fields]
-        for i,row in enumerate(con.execute("SELECT "+",".join(expr)+" FROM asset LIMIT ?",(MAX_ROWS+1,))):
+        where=" WHERE "+q(c["type"])+"='audio'" if "type" in c else ""
+        for i,row in enumerate(con.execute("SELECT "+",".join(expr)+" FROM asset"+where+" LIMIT ?",(MAX_ROWS+1,))):
             if i>=MAX_ROWS: raise ValueError("Serato 曲库超过扫描上限")
-            yield list(row[:len(paths)]),dict(zip(FIELDS,row[len(paths):]))
+            yield list(row[:len(paths)]),dict(zip([*FIELDS,"file_size","is_missing"],row[len(paths):]))
     finally: con.close()
 
 def legacy_rows(p):
@@ -78,7 +93,7 @@ def legacy_rows(p):
         attrs={t:d.decode("utf-16-be",errors="replace").rstrip("\x00") for t,d in records(body) if t in (b"ptrk",b"pfil",*tags)}
         yield [attrs.get(b"ptrk"),attrs.get(b"pfil")],{name:attrs[t] for t,name in tags.items() if t in attrs}
 
-def candidates(raw,source,volumes):
+def candidates(raw,source,volumes,home):
     if not isinstance(raw,str) or not 0<len(raw)<=4096 or "\x00" in raw: return []
     if raw.startswith("file:"):
         parsed=urlparse(raw)
@@ -90,55 +105,49 @@ def candidates(raw,source,volumes):
     if p.is_absolute(): return [p]
     if ":" in raw.split("/")[0]: return []
     local=next((parent.parent for parent in source.parents if parent.name=="_Serato_"),None)
-    # Legacy external crates identify their own volume; do not substitute a
-    # same-named cut from another volume if that source is gone.
     if local and local in volumes: return [local/p]
-    return list(dict.fromkeys([Path("/")/p,*([local/p] if local else []),*(v/p for v in volumes)]))
+    absolute=Path("/")/p
+    # Central Serato DB uses volume-relative Users/... for boot disk.
+    # Do not guess which external drive contains an unanchored relative path.
+    if inside(absolute,home) or (p.parts and p.parts[0]=="Users"):
+        return [absolute]
+    if p.parts and p.parts[0]=="Volumes": return [absolute]
+    return []
 
 def discover_rows(roots=None,home=None,volumes=None):
+    home=Path(home or Path.home())
     volumes=volume_roots() if volumes is None else volumes
-    results={}; absent=set(); errors=0; count=0; paths_seen=set()
+    results={}; absent=set(); errors=0; count=0; paths_seen=set(); missing=set()
     srcs=sources(home,volumes)
+    # Prefer the authoritative modern library; stale legacy crates must not
+    # resurrect rows excluded by its is_missing/type flags.
+    modern=[p for p in srcs if p.suffix==".sqlite"]
+    if modern: srcs=modern
     for source in srcs:
         try:
             iterator=db_rows(source) if source.suffix==".sqlite" else legacy_rows(source)
             for raw,hints in iterator:
                 count+=1
                 if count>MAX_ROWS: raise ValueError("曲目超过扫描上限")
-                opts=list(dict.fromkeys(p for x in raw for p in candidates(x,source,volumes)))
-                if not opts: continue
-                paths_seen.add(str(opts[0]))
-                permitted=opts if roots is None else [p for p in opts if any(inside(p,r) for r in roots)]
-                matches={}
-                for p in permitted:
-                    try:
-                        st=safe_stat(p,roots if roots is not None else [Path("/")])
-                        if st: matches.setdefault((st.st_dev,st.st_ino),(p,st))
-                    except (ValueError,OSError): pass
-                if len(matches)==1:
-                    p,st=next(iter(matches.values()))
-                    key=path_key(p)
-                    item=results.setdefault(key,(st,{}))[1]
-                    item.update({k:v for k,v in hints.items() if v not in ("",None) and not item.get(k)})
-                elif permitted:
-                    absent.add(str(permitted[0]))
-        except (OSError,sqlite3.Error,ValueError): errors+=1
-    return results, len(absent), errors, len(paths_seen),len(srcs)
-
-def folder_rows(roots,known=()):
-    for root in roots:
-        try:
-            if root.resolve(strict=True)!=root or not root.is_dir(): continue
-        except (OSError,RuntimeError): continue
-        for folder,dirs,files in os.walk(root,followlinks=False):
-            dirs[:]=[d for d in dirs if not d.startswith(".") and d not in EXCLUDED and not (Path(folder)/d).is_symlink()]
-            for name in files:
-                p=Path(folder)/name
-                if name.startswith(".") or p.suffix.lower() not in EXTS: continue
+                opts=list(dict.fromkeys(p for x in raw for p in candidates(x,source,volumes,home)))
+                identity=next((x for x in raw if isinstance(x,str) and x),"")
+                if not identity: continue
+                if str(hints.get("is_missing")) in ("1","True","true"):
+                    missing.add(identity);continue
+                paths_seen.add(identity)
+                if len(opts)!=1:
+                    absent.add(identity);continue
+                p=opts[0]
+                # Check only mount-level availability, never stat each song.
+                if inside(p,Path("/Volumes")) and not any(inside(p,v) for v in volumes):
+                    absent.add(identity);continue
+                if roots is not None and not any(inside(p,r) for r in roots):
+                    absent.add(identity);continue
                 key=path_key(p)
-                if key in known: continue
-                st=safe_stat(p,[root])
-                if st: yield key,st
+                item=results.setdefault(key,{})
+                item.update({k:v for k,v in hints.items() if v not in ("",None) and not item.get(k)})
+        except (OSError,sqlite3.Error,ValueError): errors+=1
+    return results,len(absent),errors,len(paths_seen),len(srcs),len(missing)
 
 def suggest(paths,home=None,volumes=None):
     home=Path(home or Path.home())
@@ -169,6 +178,7 @@ class Importer:
     def __init__(self,store=None,home=None,volumes=None):
         self.store=store or Store()
         self.config=self.store.folder/"library_import.json"
+        self.snapshot=self.store.folder/"serato_index.json"
         self.home=home; self.volumes=volumes
     def roots(self):
         if not self.config.exists(): return []
@@ -189,48 +199,53 @@ class Importer:
                 raise ValueError("请选择具体音乐文件夹或外接卷")
             if p not in roots: roots.append(p)
         atomic_json(self.config,{"roots":[str(p) for p in roots]})
+    def active_paths(self):
+        if not self.snapshot.exists(): return None
+        return set(json.loads(self.snapshot.read_text())["paths"])
     def status(self,tracks=None,roots=None,**kw):
         tracks=self.store.load() if tracks is None else tracks
         roots=self.roots() if roots is None else roots
+        active=self.active_paths()
         authorized=[t for t in tracks.values() if any(inside(Path(t.path),r) for r in roots)]
-        available=sum(safe_stat(t.path,roots) is not None for t in authorized)
-        # Preserve old cached records, even when drives are disconnected.
-        return dict(ok=True,state="ready" if tracks else "empty",message="",roots=list(map(str,roots)),count=len(tracks),
-                    audio_count=sum(bool(t.embedding_model and unpack_embedding(t.audio_embedding)) for t in tracks.values()),
-                    available_count=available,offline_count=len(authorized)-available,unauthorized_count=len(tracks)-len(authorized),unresolved_count=0,**kw)
+        indexed=[t for t in authorized if active is None or t.path in active]
+        info=json.loads(self.snapshot.read_text()) if self.snapshot.exists() else {}
+        return dict(ok=True,state="ready" if indexed else "empty",message="",roots=list(map(str,roots)),count=len(indexed),
+                    audio_count=sum(bool(t.embedding_model and unpack_embedding(t.audio_embedding)) for t in indexed),
+                    available_count=len(indexed),offline_count=info.get("missing",0),
+                    unauthorized_count=len(tracks)-len(authorized),unresolved_count=info.get("unresolved",0),**kw)
     def inspect(self):
-        rows,missing,errors,total,ns=discover_rows(None,self.home,self.volumes)
+        rows,unresolved,errors,total,ns,missing=discover_rows(None,self.home,self.volumes)
         out=self.status(suggested_roots=suggest(rows,self.home,self.volumes),source_count=ns,serato_count=total,source_errors=errors)
-        out["unresolved_count"]=missing
+        out.update(unresolved_count=unresolved,offline_count=missing)
         return out
     def sync(self):
         roots=self.roots()
         if not roots: return {**self.status(), "state":"authorization_required","message":"请选择音乐文件夹"}
         tracks=self.store.load()
-        rows,missing,errors,total,ns=discover_rows(roots,self.home,self.volumes)
-        for p,st in folder_rows(roots,rows):
-            if len(rows)>=MAX_ROWS and p not in rows: raise ValueError("曲目超过扫描上限")
-            rows.setdefault(p,(st,{}))
+        rows,unresolved,errors,total,ns,missing=discover_rows(roots,self.home,self.volumes)
+        if not ns or errors:
+            return {**self.status(tracks,roots),"ok":False,"state":"serato_unavailable","message":"无法读取 Serato 曲库数据库，请检查 Serato 文件访问权限","source_count":ns,"source_errors":errors}
         changed=0
-        for p,(st,hints) in rows.items():
+        for p,hints in rows.items():
             prev=tracks.get(p)
-            same=bool(prev and prev.mtime==st.st_mtime_ns and prev.size==st.st_size)
-            t=replace(prev) if same else Track(p,title=Path(p).stem,mtime=st.st_mtime_ns,size=st.st_size)
+            try: size=max(0,int(hints.get("file_size") or 0))
+            except (ValueError,TypeError,OverflowError):size=0
+            # Cheap metadata identity only. Existing embeddings are never
+            # trusted during live ranking until on-demand stat verification.
+            t=replace(prev) if prev and (not size or prev.size==size) else Track(p,title=Path(p).stem,size=size)
             if prev and prev.manual_genre:
                 t.genre,t.genre_tags,t.genre_source,t.manual_genre=prev.genre,prev.genre_tags,prev.genre_source,True
-            if hints:
-                t.source="Serato"
-                t.title=str(hints.get("title") or t.title)
-                t.artist=str(hints.get("artist") or t.artist)
-                if positive_bpm(hints.get("bpm")): t.bpm,t.bpm_source=positive_bpm(hints["bpm"]),"Serato"
-                if camelot(hints.get("key")): t.key,t.key_source=camelot(hints["key"]),"Serato"
-                if not t.manual_genre and classify_many(str(hints.get("genre") or "")):
-                    t.genre_tags=classify_many(str(hints["genre"])); t.genre=t.genre_tags[0];t.genre_source="Serato"
+            t.source="Serato"
+            t.title=str(hints.get("title") or t.title)
+            t.artist=str(hints.get("artist") or t.artist)
+            if positive_bpm(hints.get("bpm")): t.bpm,t.bpm_source=positive_bpm(hints["bpm"]),"Serato"
+            if camelot(hints.get("key")): t.key,t.key_source=camelot(hints["key"]),"Serato"
+            if not t.manual_genre and classify_many(str(hints.get("genre") or "")):
+                t.genre_tags=classify_many(str(hints["genre"])); t.genre=t.genre_tags[0];t.genre_source="Serato"
             if t!=prev: changed+=1;tracks[p]=t
         if changed: self.store.save(tracks)
-        result=self.status(tracks,roots,changed_count=changed,source_count=ns,source_errors=errors,serato_count=total)
-        result["unresolved_count"]=missing
-        return result
+        atomic_json(self.snapshot,{"paths":sorted(rows),"unresolved":unresolved,"missing":missing})
+        return self.status(tracks,roots,changed_count=changed,source_count=ns,source_errors=errors,serato_count=total)
     def analyze(self,limit):
         from .audio import LocalGenreModel,bundled_model,analyze,analyze_ai
         if not 1<=limit<=100: raise ValueError("分析批次须为 1–100 首")
@@ -241,7 +256,10 @@ class Importer:
         model=LocalGenreModel(folder)
         done=errors=0
         # Failed AI tracks go after untouched ones; retry on later explicit passes.
+        active=self.active_paths()
         for t in sorted(tracks.values(),key=lambda t:(bool(t.ai_error),t.path)):
+            if done>=limit: break
+            if active is not None and t.path not in active: continue
             st=safe_stat(t.path,roots)
             if not st: continue
             same=(t.mtime,t.size)==(st.st_mtime_ns,st.st_size)
@@ -281,8 +299,8 @@ def main(argv=None):
                         importer.authorize(a.root);result=importer.status()
                     elif a.operation=="sync":result=importer.sync()
                     else:result=importer.analyze(a.limit)
-    except Exception:
-        result=dict(ok=False,state="import_error",message="无法读取曲库或保存索引，请检查文件夹访问权限",roots=[],count=0,audio_count=0,available_count=0,offline_count=0,unresolved_count=0)
+    except Exception as exc:
+        result=dict(ok=False,state="import_error",diagnostic=type(exc).__name__,message="无法读取曲库或保存索引（"+type(exc).__name__+"），请检查文件夹访问权限",roots=[],count=0,audio_count=0,available_count=0,offline_count=0,unresolved_count=0)
     payload=json.dumps(result,ensure_ascii=False,allow_nan=False)+"\n"
     if sys.stdout is None: os.write(1,payload.encode("utf-8"))
     else: sys.stdout.write(payload);sys.stdout.flush()

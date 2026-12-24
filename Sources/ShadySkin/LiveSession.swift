@@ -35,6 +35,34 @@ private struct LiveLibraryReport: Decodable, Sendable {
     }
 }
 
+/// Lightweight on-demand response from the bundled read-only SQLite
+/// helper. No AST or audio libraries are imported on this command.
+private struct LiveLoadedRow:Decodable {
+    let number:Int
+    let loaded:Bool
+    let eventID:Int64?
+    let loadedAt:Double?
+    let title:String
+    let artist:String
+    let portableID:String
+    let bpm:Double?
+    enum CodingKeys:String,CodingKey {
+        case number,loaded,title,artist,bpm
+        case eventID="event_id",loadedAt="loaded_at",portableID="portable_id"
+    }
+}
+private struct LiveLoadedSnapshot:Decodable {
+    let ok:Bool
+    let state:String
+    let sessionID:Int64?
+    let lastLoaded:Int?
+    let decks:[LiveLoadedRow]
+    enum CodingKeys:String,CodingKey {
+        case ok,state,decks
+        case sessionID="session_id",lastLoaded="last_loaded"
+    }
+}
+
 enum LiveMode: String, CaseIterable, Identifiable, Sendable {
     case combined,smooth,up,down
     var id: String { rawValue }
@@ -78,11 +106,64 @@ enum LiveWorker {
         process.environment=env
         return process
     }
+    /// Independent current-session query. The verified Serato PID window and
+    /// launch timestamp are rechecked after reading, so an app restart cannot
+    /// promote an old open SQLite session into the current deck display.
+    static func loadedDecks() -> LiveDeckReport? {
+        guard let running=LiveAX.runningSerato(),running.version=="4.0.0",
+              let launch=running.app.launchDate?.timeIntervalSince1970,
+              LiveAX.hasOwnedMainWindow(running) else { return nil }
+        let token=running.session
+        do {
+            let process=try child(arguments:["--live-decks","--launch-time=\(launch)"])
+            let stdout=Pipe()
+            process.standardOutput=stdout;process.standardError=FileHandle.nullDevice
+            try process.run()
+            try? stdout.fileHandleForWriting.close()
+            let timeout=DispatchWorkItem {
+                if process.isRunning {
+                    process.terminate()
+                    Thread.sleep(forTimeInterval:0.25)
+                    if process.isRunning { kill(process.processIdentifier,SIGKILL) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline:.now()+4,execute:timeout)
+            defer { timeout.cancel() }
+            let data=stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard data.count<=32_000,let current=LiveAX.runningSerato(),current.session==token,
+                  LiveAX.hasOwnedMainWindow(current) else { return nil }
+            let payload=try JSONDecoder().decode(LiveLoadedSnapshot.self,from:data)
+            guard payload.ok,let sid=payload.sessionID else {
+                let invalid=["session_closed","session_stale","session_ambiguous","no_current_session","session_unverified","decks_ambiguous","deck_unverified","load_unverified"].contains(payload.state)
+                if invalid { return .init(decks:[.unknown(1),.unknown(2)],status:"当前曲库会话未确认 / Current session unverified",capability:false,session:token,databaseInvalidated:true) }
+                return nil
+            }
+            guard payload.decks.count==2,Set(payload.decks.map(\.number))==Set([1,2]) else { return nil }
+            if let latest=payload.lastLoaded, !payload.decks.contains(where:{$0.number==latest && $0.loaded}) { return nil }
+            if payload.decks.contains(where:{$0.loaded && ($0.eventID==nil || $0.loadedAt==nil)}) { return nil }
+            let decks=payload.decks.sorted{$0.number<$1.number}.map { row in
+                LiveDeck(number:row.number,title:row.title,artist:row.artist,
+                    transport:row.loaded ? .unknown : .stopped,bpm:row.bpm,
+                    identityVerified:row.loaded && !row.title.isEmpty && (!row.artist.isEmpty || !row.portableID.isEmpty),
+                    isEmptyVerified:!row.loaded,isLoadedVerified:row.loaded,
+                    portableID:row.loaded && !row.portableID.isEmpty ? row.portableID : nil,
+                    loadEventID:row.eventID,loadedAt:row.loadedAt)
+            }
+            return .init(decks:decks,status:"Serato 当前会话 · 实时载入状态 / Serato current loaded decks",
+                         capability:decks.allSatisfy{$0.transport != .unknown},session:token,
+                         databaseSessionID:sid,lastLoadedNumber:payload.lastLoaded)
+        } catch { return nil }
+    }
+
     fileprivate static func query(_ deck: LiveDeck?, mode: LiveMode) throws -> LiveLibraryReport {
         var arguments=["--live-recommend"]
         if let deck {
             arguments += ["--title=\(deck.title)", "--artist=\(deck.artist)", "--mode=\(mode.rawValue)"]
             if let bpm=deck.bpm { arguments.append("--bpm=\(bpm)") }
+            if let portable=deck.portableID,deck.loadEventID != nil,!portable.isEmpty {
+                arguments.append("--reference-portable-id=\(portable)")
+            }
             if deck.fromVisual { arguments.append("--allow-ellipsized-ocr") }
         } else { arguments.append("--status") }
         let process=try child(arguments:arguments)
@@ -142,6 +223,9 @@ final class LiveSessionModel: ObservableObject {
     private let vision=LiveVisionObserver()
     private var timer: Timer?
     private var pollInFlight=false
+    private var visualPollInFlight=false
+    private var visualCache:(report:LiveDeckReport,signature:String,date:Date)?
+    private var databaseSessionID:Int64?
     private var generation=UUID()
     private var queryGeneration=UUID()
     private var queryInFlight=false
@@ -180,6 +264,13 @@ final class LiveSessionModel: ObservableObject {
         } else {
             refreshLibrary()
         }
+    }
+
+    /// A completed, validated library-import result updates visible counters
+    /// immediately; does not change active or reference deck identity.
+    func applyLibraryCounts(_ count:Int,audioCount:Int) {
+        libraryCount=max(0,count)
+        self.audioCount=max(0,min(libraryCount,audioCount))
     }
 
     func refreshLibrary() {
@@ -253,32 +344,87 @@ final class LiveSessionModel: ObservableObject {
     }
 
     private func poll() {
-        guard observing, !pollInFlight else { return }
+        guard observing,!pollInFlight else { return }
         let token=generation
-        let permitVisual=visualEnabled
         pollInFlight=true
         ax.async { [weak self] in
-            let report=LiveAX.observe()
+            // Current loaded metadata is queried FIRST, independent of the
+            // visible skin/layout or Screen Recording permission.
+            let database=LiveWorker.loadedDecks()
+            let semantic=LiveAX.observe()
             Task { @MainActor in
                 guard let self else { return }
-                // Visual polling is solely a fallback when AX cannot verify
-                // dual transport states, and only after explicit permission.
-                var final=report
-                if !report.capability, permitVisual, self.observing,
-                   self.generation==token, #available(macOS 14.0,*) {
-                    let visual=await self.vision.observe()
-                    final=self.merge(report,visual:visual)
-                } else {
-                    await self.vision.reset()
-                }
                 self.pollInFlight=false
-                guard self.observing, self.generation==token else {
+                guard self.observing,self.generation==token else {
                     if self.observing { self.poll() }
                     return
                 }
-                self.consume(final)
+                var base=semantic
+                if let database,database.databaseVerified,database.session==semantic.session {
+                    base=self.mergeDatabase(database,evidence:semantic)
+                    if let signature=base.databaseSignature,let cached=self.visualCache,
+                       cached.signature==signature,Date().timeIntervalSince(cached.date)<=4 {
+                        base=self.mergeDatabase(base,evidence:cached.report)
+                    }
+                } else if let database,database.databaseInvalidated,database.session==semantic.session {
+                    base = .init(decks:semantic.decks,status:database.status,capability:semantic.capability,
+                               session:semantic.session,databaseInvalidated:true)
+                }
+                self.consume(base)
+                // OCR can take much longer than one poll. It is never on the
+                // critical path for DB-loaded state or recommendation updates.
+                if self.visualEnabled,!base.capability,#available(macOS 14.0,*) {
+                    self.startVisual(base,token:token)
+                }
             }
         }
+    }
+
+    @available(macOS 14.0,*)
+    private func startVisual(_ base:LiveDeckReport,token:UUID) {
+        guard !visualPollInFlight,base.session != nil else { return }
+        visualPollInFlight=true
+        let capturedSignature=base.databaseSignature
+        let capturedSession=base.session
+        let started=Date()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let visual=await self.vision.observe()
+            self.visualPollInFlight=false
+            guard self.observing,self.visualEnabled,self.generation==token,
+                  let current=self.lastReport,current.session==capturedSession,
+                  visual.session==capturedSession else { return }
+            if current.databaseVerified {
+                // Reject old OCR when either deck was replaced/ejected, even
+                // if the replacement has the same visible title.
+                guard let capturedSignature,current.databaseSignature==capturedSignature,
+                      Date().timeIntervalSince(started)<=6 else { return }
+                self.visualCache=(visual,capturedSignature,started)
+                self.consume(self.mergeDatabase(current,evidence:visual))
+            } else if capturedSignature==nil {
+                self.consume(self.merge(current,visual:visual))
+            }
+        }
+    }
+
+    private func mergeDatabase(_ database:LiveDeckReport,evidence:LiveDeckReport)->LiveDeckReport {
+        guard database.databaseVerified,database.session==evidence.session else { return database }
+        let combined=database.decks.map { row -> LiveDeck in
+            guard row.isLoadedVerified,row.identityVerified,
+                  let other=evidence.decks.first(where:{$0.number==row.number && $0.identityVerified && !$0.isStale}),
+                  other.transport != .unknown,
+                  !row.artist.isEmpty,
+                  LiveAX.normalize(row.title)==LiveAX.normalize(other.title),
+                  LiveAX.normalize(row.artist)==LiveAX.normalize(other.artist)
+            else { return row }
+            // Conflicting positive transport cues are not combined. The
+            // loaded identity and its exact local portable ID remain intact.
+            let transport:LiveDeck.Transport=row.transport != .unknown && row.transport != other.transport ? .unknown : other.transport
+            return row.withTransport(transport,bpm:other.bpm)
+        }
+        let allKnown=combined.allSatisfy{$0.transport != .unknown}
+        return .init(decks:combined,status:database.status,capability:allKnown,session:database.session,
+                     databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
     }
 
     private func merge(_ semantic:LiveDeckReport,visual:LiveDeckReport)->LiveDeckReport {
@@ -298,7 +444,7 @@ final class LiveSessionModel: ObservableObject {
         }
         let known=combined.allSatisfy{$0.transport != .unknown}
         let description=semantic.decks.allSatisfy{$0.knownHeader} ? semantic.status : visual.status
-        return .init(decks:combined,status:description,capability:known,session:semantic.session)
+        return .init(decks:combined,status:description,capability:known,session:semantic.session,databaseInvalidated:semantic.databaseInvalidated)
     }
 
     private func clearReferenceState() {
@@ -306,7 +452,7 @@ final class LiveSessionModel: ObservableObject {
         referenceLabel="等待唱盘 / Waiting for deck"
         queryGeneration=UUID();queryPending=false;retryAfter=nil
         knownDecks=[:];lastReport=nil;lastReferenceAt=nil;manualDeck=nil;tracker.reset()
-        sessionToken=nil
+        sessionToken=nil;databaseSessionID=nil;visualCache=nil
     }
 
     func selectReferenceDeck(_ number:Int?) {
@@ -331,10 +477,16 @@ final class LiveSessionModel: ObservableObject {
 
     private func consume(_ report: LiveDeckReport) {
         let now=Date()
-        if report.session != sessionToken {
+        if report.session != sessionToken ||
+            (report.databaseSessionID != nil && databaseSessionID != nil && report.databaseSessionID != databaseSessionID) ||
+            (report.databaseInvalidated && databaseSessionID != nil) {
             clearReferenceState()
             sessionToken=report.session
         }
+        if let sid=report.databaseSessionID { databaseSessionID=sid }
+        // Switching between exact DB row identities and visual text
+        // identities cannot establish a load event.
+        if let last=lastReport,last.databaseVerified != report.databaseVerified { tracker.reset() }
         lastReport=report
         status=report.status
         guard report.session != nil else {
@@ -343,6 +495,11 @@ final class LiveSessionModel: ObservableObject {
             return
         }
         let fresh=report.decks
+        // A positively observed ejection releases the manual reference.
+        // Missing/unreadable observations never release a user's choice.
+        if let pinned=manualDeck,fresh.contains(where:{$0.number==pinned && $0.isEmptyVerified && !$0.isStale}) {
+            manualDeck=nil
+        }
         activeDeck=report.active
         decks=[1,2].map { number in
             let value=fresh.first(where:{$0.number==number}) ?? .unknown(number)
@@ -366,7 +523,8 @@ final class LiveSessionModel: ObservableObject {
             return .init(number:value.number,identity:value.identity,
                          emptyVerified:value.isEmptyVerified && !value.isStale,transport:transport)
         }
-        var picked=tracker.choose(observations,manual:manualDeck)
+        var picked=tracker.choose(observations,manual:manualDeck,currentSessionVerified:report.databaseVerified,
+                                  recordedLastLoaded:report.lastLoadedNumber)
         // A disappearing header must not make us jump to an unrelated deck
         // solely because it is the one currently readable.
         if let choice=picked,choice.reason == .verifiedLoaded,let prior=referenceDeck,
@@ -383,7 +541,8 @@ final class LiveSessionModel: ObservableObject {
                now.timeIntervalSince(at)<=staleLimit,
                fresh.contains(where:{!$0.knownHeader}),
                !fresh.contains(where:{ $0.number==previous.number &&
-                    ($0.isEmptyVerified || ($0.identity != nil && $0.identity != (previous.title+"|"+previous.artist))) }) {
+                    ($0.isEmptyVerified || ($0.isLoadedVerified && $0.displayIdentity != previous.displayIdentity)
+                        || ($0.identity != nil && $0.identity != previous.displayIdentity)) }) {
                 referenceDeck=previous.staleCopy()
                 referenceLabel="暂存上次结果（重新确认中） / Stale previous result"
                 referenceStale=true
@@ -402,7 +561,7 @@ final class LiveSessionModel: ObservableObject {
         referenceDeck=a;referenceStale=false;lastReferenceAt=now
         referenceLabel=referenceText(picked.reason)
         let bpm=a.bpm.map { String(format:"%.1f",$0) } ?? ""
-        let identity="\(a.number)|\(a.title)|\(a.artist)|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
+        let identity="\(a.number)|\(a.identity ?? "")|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
         if latestIdentity != identity {
             latestIdentity=identity
             matches=[]
@@ -430,7 +589,7 @@ final class LiveSessionModel: ObservableObject {
         let currentMode=mode
         let identityAtRequest=latestIdentity
         if deck != nil {
-            recommendationStatus="正在匹配本地已分析曲库 / Matching analyzed local library"
+            recommendationStatus="正在匹配 Serato 曲库 / Matching Serato library"
         }
         io.async { [weak self] in
             let result=Result { try LiveWorker.query(deck,mode:currentMode) }
@@ -463,7 +622,7 @@ final class LiveSessionModel: ObservableObject {
         switch state {
         case "ready": return "已匹配当前唱盘；分数为估计，不保证完美混音 / Ranked compatibility estimates"
         case "identity_unverified": return "曲名或艺人未确认 / Track identity unverified"
-        case "not_indexed": return "当前歌曲不在已分析的本地曲库 / Current song is not indexed"
+        case "not_indexed": return "当前歌曲尚未进入可用曲库 / Current song is not indexed or accessible"
         case "ambiguous": return "本地曲库存在同名同艺人版本，未猜测 / Ambiguous local versions"
         case "stale_reference": return "当前音频文件已变化，请重新分析 / Reanalyze changed file"
         case "no_candidates": return "当前策略没有匹配曲目 / No compatible candidates"

@@ -148,11 +148,11 @@ def audio_similarity(current_vector, candidate_vector):
     if len(a)!=len(b): return None
     return max(0.,min(1.,sum(x*y for x,y in zip(a,b))/(an*bn)))
 
-def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_double=True, played=(), use_ai=True, history_counts=None):
+def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_double=True, played=(), use_ai=True, history_counts=None, check_files=True):
     out=[]; played=set(played)
     ref=unpack_embedding(current.audio_embedding) if use_ai and current.embedding_model else None
     for t in tracks:
-        if t.path == current.path or t.path in played or not os.path.isfile(t.path): continue
+        if t.path == current.path or t.path in played or (check_files and not os.path.isfile(t.path)): continue
         delta, factor=fit_bpm(current.bpm,t.bpm,allow_double)
         if delta is not None and abs(delta)>tolerance: continue
         if mode=="升速" and delta is not None and delta < -1.0: continue

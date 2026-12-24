@@ -15,16 +15,18 @@ final class FlowLauncher: ObservableObject {
     @Published private(set) var authorizedRoots:[String]=[]
     @Published private(set) var suggestedRoots:[String]=[]
     @Published private(set) var libraryMessage=""
-    @Published var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyze") as? Bool ?? true {
+    @Published var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyze") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoAnalyze,forKey:"DJNB.autoAnalyze") }
     }
     private var bootstrapped=false
+    private var refreshPending=false
+    private var seratoRefreshInFlight=false
     @Published private(set) var analysisLoop=false
     private var analysisCancellation:LibraryImportCancellation?
 
     private func libraryCommand(_ args:[String]) async -> LibraryImportReport? {
         guard !libraryBusy,!running else { return nil }
-        let heavy=args.first=="sync" || args.first=="analyze"
+        let heavy=args.first=="analyze"
         if heavy && live.observing { return nil }
         let cancellation=args.first=="analyze" ? LibraryImportCancellation() : nil
         if let cancellation { analysisCancellation=cancellation }
@@ -38,10 +40,11 @@ final class FlowLauncher: ObservableObject {
         do {
             let report=try await Task.detached(priority:.utility) { try LibraryImportWorker.run(args,cancellation:cancellation) }.value
             if report.ok,let roots=report.roots { authorizedRoots=roots }
+            if report.ok,let count=report.count { live.applyLibraryCounts(count,audioCount:report.audioCount ?? 0) }
             if let suggestions=report.suggestedRoots { suggestedRoots=suggestions }
             if let message=report.message,!message.isEmpty { libraryMessage=message }
             else if report.ok,let count=report.count {
-                libraryMessage="\(count) 首缓存 · \(report.availableCount ?? 0) 首授权可用 · 离线 \(report.offlineCount ?? 0) · 未解析 \(report.unresolvedCount ?? 0) / \(count) cached · \(report.availableCount ?? 0) authorized available · offline \(report.offlineCount ?? 0) · unresolved \(report.unresolvedCount ?? 0)"
+                libraryMessage="\(count) 首缓存 · \(report.availableCount ?? 0) 首已获授权的清单记录 · 离线 \(report.offlineCount ?? 0) · 未解析 \(report.unresolvedCount ?? 0) / \(count) cached · \(report.availableCount ?? 0) authorized list entries · offline \(report.offlineCount ?? 0) · unresolved \(report.unresolvedCount ?? 0)"
             }
             if !report.ok && libraryMessage.isEmpty { libraryMessage="曲库操作未完成 / Library operation incomplete" }
             return report
@@ -63,6 +66,40 @@ final class FlowLauncher: ObservableObject {
             librarySheet=true
         } else {
             await syncLibrary()
+            if LiveAX.runningSerato() != nil {
+                live.setObservationEnabled(true)
+            }
+        }
+    }
+
+    // Watch the actual Serato process launch, independent from window layout.
+    // The direct metadata sync performs no folder recursion or audio analysis.
+    // Keep previous results available while a new metadata snapshot is published.
+    func seratoLaunched(_ app:NSRunningApplication) {
+        let name=(app.bundleURL?.lastPathComponent ?? app.localizedName ?? "").lowercased()
+        guard name.contains("serato dj pro") else { return }
+        analysisCancellation?.cancel()
+        guard !authorizedRoots.isEmpty else { return }
+        refreshPending=true
+        guard !seratoRefreshInFlight else { return }
+        seratoRefreshInFlight=true
+        Task {
+            defer { seratoRefreshInFlight=false }
+            // Serato may be opening the library; wait only if a command is busy
+            // or the read-only database is temporarily unavailable.
+            for _ in 0..<12 {
+                guard refreshPending,!app.isTerminated else { return }
+                if LiveAX.runningSerato()?.app.processIdentifier==app.processIdentifier && !libraryBusy && !running {
+                    let ok=await syncLibrary(startIdleAnalysis:false)
+                    if ok {
+                        refreshPending=false
+                        if !live.observing { live.setObservationEnabled(true) }
+                        return
+                    }
+                }
+                try? await Task.sleep(nanoseconds:1_000_000_000)
+            }
+            refreshPending=false
         }
     }
 
@@ -107,6 +144,7 @@ final class FlowLauncher: ObservableObject {
             guard let result=await libraryCommand(args),result.ok else { return }
             librarySheet=false
             await syncLibrary()
+            if LiveAX.runningSerato() != nil { live.setObservationEnabled(true) }
         }
     }
 
@@ -116,14 +154,14 @@ final class FlowLauncher: ObservableObject {
         Task { await syncLibrary() }
     }
 
-    private func syncLibrary() async {
-        guard !live.observing,!running,!libraryBusy else {
-            libraryMessage="演出期间暂停扫描，停止识别后可刷新 / Refresh after performance"
-            return
-        }
-        guard let result=await libraryCommand(["sync"]),result.ok else { return }
+    @discardableResult
+    private func syncLibrary(startIdleAnalysis:Bool=true) async -> Bool {
+        guard !running,!libraryBusy else { return false }
+        libraryMessage="正在直接读取 Serato 歌曲列表 / Reading Serato list directly"
+        guard let result=await libraryCommand(["sync"]),result.ok else { return false }
         live.refreshLibrary()
-        if autoAnalyze { startAnalysis() }
+        if startIdleAnalysis && autoAnalyze && LiveAX.runningSerato() == nil { startAnalysis() }
+        return true
     }
 
     func startAnalysis() {
@@ -224,7 +262,7 @@ private struct LiveMainPage: View {
             VStack(alignment:.leading,spacing:5) {
                 Label(t("AI 智能接歌","AI MIXING"),systemImage:"waveform.path")
                     .font(.title2.weight(.bold)).foregroundStyle(red)
-                Text(t("读取已验证的实时唱盘，推荐本地兼容歌曲","Observe verified live decks and rank compatible local tracks"))
+                Text(t("读取 Serato 当前会话与曲库，推荐本地兼容歌曲","Read Serato current session and library; rank compatible local tracks"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -233,9 +271,9 @@ private struct LiveMainPage: View {
             }.buttonStyle(.bordered)
             Button { model.setObservationEnabled(!model.observing) } label: {
                 Label(model.observing ? t("停止识别","Stop") : t("开启实时识别","Start live"),systemImage:model.observing ? "stop.circle" : "play.circle")
-            }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running || (launcher.libraryBusy && !model.observing))
+            }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running || (model.preparationRunning && !model.observing))
             Toggle(t("演出浮窗","Show overlay"),isOn:Binding(get:{model.overlayVisible},set:{model.setOverlay($0)}))
-                .toggleStyle(.switch).tint(red).disabled(launcher.running || (launcher.libraryBusy && !model.overlayVisible))
+                .toggleStyle(.switch).tint(red).disabled(launcher.running || (model.preparationRunning && !model.overlayVisible))
         }
     }
 
@@ -260,7 +298,7 @@ private struct LiveMainPage: View {
                     Spacer()
                     Text("AI \(model.audioCount)").font(.caption.weight(.semibold)).foregroundStyle(red)
                 }
-                Text(t("本地 AST 音频特征需演出前分析；未分析的歌曲明确标记为规则推荐。","Prepare local AST sound features before playing. Unanalyzed tracks are marked as rule-based."))
+                Text(t("直接读取 Serato 全库清单；歌曲资料立即用于规则推荐。AI 音频分析另行在非演出时进行。","Read the Serato library list directly. Metadata is ready for rule-based picks; AST audio analysis is separate."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 Button { launcher.manageLibrary() } label: {
                     Label(t("授权 Serato 曲库","Authorize Serato library"),systemImage:"folder.badge.plus")
@@ -268,8 +306,8 @@ private struct LiveMainPage: View {
                 }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running || launcher.libraryBusy)
                 HStack {
                     Button { launcher.requestSync() } label: {
-                        Label(t("自动导入 / 更新","Import / update"),systemImage:"arrow.clockwise")
-                    }.buttonStyle(.bordered).font(.caption).disabled(launcher.libraryBusy || model.observing)
+                        Label(t("同步 Serato 清单","Sync Serato list"),systemImage:"arrow.clockwise")
+                    }.buttonStyle(.bordered).font(.caption).disabled(launcher.libraryBusy)
                     Button { launcher.analysisLoop ? launcher.pauseAnalysis() : launcher.startAnalysis() } label: {
                         Text(launcher.analysisLoop ? t("暂停 AI","Pause AI") : t("分析 AI","Analyze AI"))
                     }.buttonStyle(.bordered).font(.caption).disabled(model.observing)
