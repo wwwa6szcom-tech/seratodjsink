@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import Foundation
 import UniformTypeIdentifiers
+import ShadyCore
 
 /// Native assets are a separate operation from the independent theme studio.
 /// No code in this panel bootstraps or patches a Serato installation.
@@ -23,6 +24,14 @@ private struct NativeSkinReport: Decodable, Sendable {
     let backgroundRegionsBaked: Bool?
     let backupComplete: Bool?
     let backupScope: String?
+    let platterWidth: Int?
+    let platterHeight: Int?
+    let diagnosisCode: String?
+    let repairAvailable: Bool?
+    let repairAction: String?
+    let stockInitializationSupported: Bool?
+    let nativePlatterTextColor: Bool?
+    let nativePlatterPointerColor: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ok, message, prepared, background, platter, version
@@ -31,13 +40,18 @@ private struct NativeSkinReport: Decodable, Sendable {
         case factoryStockBackup = "factory_stock_backup", nativeThemeColor = "native_theme_color"
         case independentPlatters = "independent_platters", backgroundRegionsBaked = "background_regions_baked"
         case backupComplete = "backup_complete", backupScope = "backup_scope"
+        case platterWidth = "platter_width", platterHeight = "platter_height"
+        case diagnosisCode = "diagnosis_code", repairAvailable = "repair_available", repairAction = "repair_action"
+        case stockInitializationSupported = "stock_initialization_supported"
+        case nativePlatterTextColor = "native_platter_text_color", nativePlatterPointerColor = "native_platter_pointer_color"
     }
 }
 
 private enum NativeSkinAction: Sendable {
     case inspect
-    case apply(background: Data?, upper: Double, lower: Double, width: Int?, height: Int?, platter: Data?)
+    case apply(background: Data?, upper: Double, lower: Double, width: Int?, height: Int?, platter: PlatterAsset?)
     case restore
+    case repair
 
     var writesAssets: Bool {
         if case .inspect = self { return false }
@@ -58,6 +72,8 @@ private enum NativeSkinCLI {
             arguments.append("inspect")
         case .restore:
             arguments.append("restore")
+        case .repair:
+            arguments.append("repair")
         case let .apply(background, upper, lower, width, height, platter):
             guard background != nil || platter != nil else { throw NativeSkinCLIError.invalidReport }
             let directory = FileManager.default.temporaryDirectory
@@ -75,7 +91,7 @@ private enum NativeSkinCLI {
             }
             if let platter {
                 let output = directory.appendingPathComponent("platter.png")
-                try platter.write(to: output, options: .atomic)
+                try ImageAssets.bakedPlatter(platter).write(to: output, options: .atomic)
                 arguments += ["--platter", output.resolvingSymlinksInPath().path]
             }
         }
@@ -164,6 +180,7 @@ private final class NativeSkinController: ObservableObject {
             error = "请完整退出 Serato 和 SSkin 后再操作 / Quit Serato and SSkin before changing assets."
             return
         }
+        let initialRepairAction = report?.repairAction
         busy = true
         result = nil
         error = nil
@@ -183,7 +200,9 @@ private final class NativeSkinController: ObservableObject {
                 }
                 if response.ok {
                     self.result = response.message
-                    if action.writesAssets { self.restartPending = true }
+                    if case .repair = action {
+                        if initialRepairAction != "snapshot" { self.restartPending = true }
+                    } else if action.writesAssets { self.restartPending = true }
                 } else {
                     self.error = response.message
                 }
@@ -204,6 +223,7 @@ struct NativeSkinPanel: View {
     @StateObject private var controller = NativeSkinController()
     @State private var pending: NativeSkinAction?
     @State private var confirmation = false
+    @State private var repairAfterInspect = false
     @State private var customized = false
     @State private var exampleTracks = true
     @State private var sharedPlatter: SharedPlatter = .none
@@ -222,12 +242,16 @@ struct NativeSkinPanel: View {
     private var canBackground: Bool { controller.prepared && controller.report?.background == true && controller.report?.backgroundRegionsBaked == true }
     private var canPlatter: Bool { controller.prepared && controller.report?.platter == true }
     private var eligibleBackground: Data? { canBackground ? draft.wallpaper : nil }
-    private var eligiblePlatter: Data? {
+    private var eligiblePlatter: PlatterAsset? {
         guard canPlatter else { return nil }
         switch sharedPlatter {
         case .none: return nil
-        case .left: return draft.leftPlatter
-        case .right: return draft.rightPlatter
+        case .left:
+            return draft.leftPlatter.map { PlatterAsset(image: $0, transform: draft.leftTransform,
+                       width: controller.report?.platterWidth, height: controller.report?.platterHeight) }
+        case .right:
+            return draft.rightPlatter.map { PlatterAsset(image: $0, transform: draft.rightTransform,
+                       width: controller.report?.platterWidth, height: controller.report?.platterHeight) }
         }
     }
     private var canApply: Bool {
@@ -270,6 +294,14 @@ struct NativeSkinPanel: View {
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
             controller.refreshProcesses()
+        }
+        .onChange(of: controller.busy) { busy in
+            if !busy && repairAfterInspect {
+                repairAfterInspect = false
+                if controller.report?.repairAvailable == true && controller.error == nil {
+                    confirm(.repair)
+                }
+            }
         }
         .alert(t("确认原生图片操作？", "Confirm native image operation?"), isPresented: $confirmation) {
             Button(t("取消", "Cancel"), role: .cancel) { pending = nil }
@@ -315,7 +347,7 @@ struct NativeSkinPanel: View {
                 .frame(height: 88)
             HStack {
                 Button {
-                    chooseImage(\.wallpaper)
+                    _ = chooseImage(\.wallpaper)
                 } label: { Label(t("选择图片", "Choose image"), systemImage: "photo") }
                 .buttonStyle(.borderedProminent).tint(red)
                 if draft.wallpaper != nil {
@@ -334,10 +366,11 @@ struct NativeSkinPanel: View {
             themeColors
             Divider()
             Text(t("唱盘图案", "Platter artwork")).font(.headline)
-            HStack(alignment: .top, spacing: 8) {
-                platterPicker(t("左唱盘", "Left"), data: draft.leftPlatter, field: \.leftPlatter)
-                platterPicker(t("右唱盘", "Right"), data: draft.rightPlatter, field: \.rightPlatter)
-            }
+            platterPicker(t("左唱盘", "Left platter"), data: draft.leftPlatter,
+                          field: \.leftPlatter, transform: $draft.leftTransform)
+            Divider()
+            platterPicker(t("右唱盘", "Right platter"), data: draft.rightPlatter,
+                          field: \.rightPlatter, transform: $draft.rightTransform)
             Text(t("原生共用唱盘（实验）", "Native shared platter (experimental)"))
                 .font(.caption.weight(.medium))
             Picker(t("实际应用", "Actual application"), selection: $sharedPlatter) {
@@ -346,8 +379,8 @@ struct NativeSkinPanel: View {
                 Text(t("左右均用右图", "Use right for both")).tag(SharedPlatter.right)
             }.labelsHidden()
             .disabled(!canPlatter)
-            Text(t("检测到的原生共用布局无法分别写入两张图。选择一张明确用于左右两边；独立图案仍可预览。",
-                   "Prepared native layout uses shared artwork. Explicitly choose one image for both; individual images remain previewable."))
+            Text(t("检测到的原生共用布局无法分别写入两张图。所选侧的缩放、移动与圆形裁切将合成为真正的共用 PNG；独立图案仍可预览。",
+                   "Prepared native layout uses one image. The chosen side’s zoom, position and circular crop are rendered into its actual shared PNG. Separate images remain previewable."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             Button(t("重置视觉草稿", "Reset visual draft")) {
@@ -398,8 +431,8 @@ struct NativeSkinPanel: View {
                 RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 29, height: 11)
                 Text(t("按钮、标题、选中条", "Button/title/row")).font(.caption2).lineLimit(1)
             }
-            Text(t("歌曲自设颜色、调性编码不随主题改变。原生主题色当前仅预览，不写入 Serato。",
-                   "Track tags and harmonic keys remain unchanged. Native accent is preview-only; never written to Serato."))
+            Text(t("主题色预览包含 BPM、经过/剩余时间、变速百分比和播放指针；双层描边保持清晰。歌曲标签、调性和 Cue 颜色不变。原生文字、指针与主题色未验证，仅预览。",
+                   "Theme preview includes BPM, elapsed/remaining time, pitch and pointer with contrast outlines. Track tags, key and cue colors stay unchanged. Native text/pointer/accent are unverified and preview-only."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -435,34 +468,77 @@ struct NativeSkinPanel: View {
         }
     }
 
-    private func platterPicker(_ title: String, data: Data?, field: WritableKeyPath<SeratoSkinDraft, Data?>) -> some View {
-        VStack(spacing: 6) {
-            artworkThumbnail(data, circle: true).frame(width: 76, height: 76)
-            Text(title).font(.caption)
-            Button { chooseImage(field) } label: { Label(t("上传", "Upload"), systemImage: "square.and.arrow.up") }
-                .buttonStyle(.bordered)
-            if data != nil {
-                Button(t("清除", "Clear")) {
-                    draft[keyPath: field] = nil
-                    customized = true
-                }.buttonStyle(.plain).font(.caption2).foregroundStyle(.secondary)
+    private func platterPicker(_ title: String, data: Data?, field: WritableKeyPath<SeratoSkinDraft, Data?>,
+                               transform: Binding<PlatterTransform>) -> some View {
+        let editing = Binding<PlatterTransform>(get: { transform.wrappedValue }, set: {
+            transform.wrappedValue = $0
+            customized = true
+        })
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                PlatterCropThumbnail(data: data, transform: editing)
+                    .frame(width: 96,height: 96)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title).font(.caption.weight(.semibold))
+                    Button {
+                        if chooseImage(field) { transform.wrappedValue = PlatterTransform() }
+                    } label: {
+                        Label(t("上传", "Upload"), systemImage: "square.and.arrow.up")
+                    }.buttonStyle(.bordered)
+                    if data != nil {
+                        Button(t("清除", "Clear")) {
+                            draft[keyPath: field] = nil
+                            transform.wrappedValue = PlatterTransform()
+                            customized = true
+                        }.buttonStyle(.plain).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
             }
-        }.frame(maxWidth: .infinity)
+            if data != nil {
+                transformSlider(t("大小 / 缩放", "Size / zoom"), binding: editing.zoom, range: 0.5...3, percent: true)
+                transformSlider(t("水平移动", "Horizontal"), binding: editing.horizontal, range: -1...1)
+                transformSlider(t("垂直移动", "Vertical"), binding: editing.vertical, range: -1...1)
+                HStack {
+                    Text(t("也可拖动圆形预览内的图片", "Drag the image within the circle"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(t("复位", "Reset")) { editing.wrappedValue = PlatterTransform() }
+                        .buttonStyle(.bordered).font(.caption2)
+                }
+            }
+        }
     }
 
-    private func chooseImage(_ field: WritableKeyPath<SeratoSkinDraft, Data?>) {
+    private func transformSlider(_ title: String, binding: Binding<Double>, range: ClosedRange<Double>,
+                                 percent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(title).font(.caption)
+                Spacer()
+                Text(percent ? "\(Int((binding.wrappedValue*100).rounded()))%" : String(format: "%+.2f", binding.wrappedValue))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: binding, in: range).tint(color)
+        }
+    }
+
+    @discardableResult
+    private func chooseImage(_ field: WritableKeyPath<SeratoSkinDraft, Data?>) -> Bool {
         let picker = NSOpenPanel()
         picker.canChooseDirectories = false
         picker.canChooseFiles = true
         picker.allowsMultipleSelection = false
         picker.allowedContentTypes = [.image]
-        guard picker.runModal() == .OK, let url = picker.url else { return }
+        guard picker.runModal() == .OK, let url = picker.url else { return false }
         do {
             draft[keyPath: field] = try ImageAssets.normalized(url)
             customized = true
             importError = nil
+            return true
         } catch {
             importError = t("图片无法读取或超过大小限制。", "Cannot read image or exceeds size limit.")
+            return false
         }
     }
 
@@ -480,6 +556,21 @@ struct NativeSkinPanel: View {
                 Button(t("重新检测", "Inspect")) { controller.execute(.inspect) }
                     .buttonStyle(.bordered).disabled(controller.busy)
             }
+            HStack {
+                Button {
+                    // Always recheck references and hashes before proposing a write.
+                    repairAfterInspect = true
+                    controller.execute(.inspect)
+                } label: { Label(t("一键检测与修复", "Detect & repair"), systemImage: "wrench.and.screwdriver") }
+                    .buttonStyle(.borderedProminent).tint(red)
+                    .disabled(controller.busy)
+                if let code = controller.report?.diagnosisCode {
+                    Text(diagnosisLabel(code)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+            }
+            Text(t("仅修复本工具可核验的准备布局图片：未初始化或外部改动的布局不会自动覆盖。",
+                   "Repair only verifies prepared image references and trusted DJ NB backups. Stock or foreign changes are never overwritten."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(t("4.0.0 实机验证基线。后续版本未经验证时不会写入；全新安装不能由本工具自动准备。仅能备份及还原已准备布局的已识别图片，不能恢复官方出厂资源。",
                    "4.0.0 is the hardware-test baseline. Unverified versions cannot be modified. Fresh installations cannot be prepared here; only identified prepared images can be backed up/restored, not factory resources."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -487,6 +578,7 @@ struct NativeSkinPanel: View {
                 capability(t("背景图片", "Background"), canBackground)
                 capability(t("共用唱盘", "Shared platter"), canPlatter)
                 capability(t("主题颜色", "Theme color"), false)
+                capability(t("唱盘文字/指针", "Platter text/pointer"), false)
             }
             if let result = controller.result {
                 Label(result, systemImage: "checkmark.circle").foregroundStyle(.green).font(.caption).textSelection(.enabled)
@@ -522,8 +614,8 @@ struct NativeSkinPanel: View {
                      t("准备布局图片已备份", "Prepared images backed up") :
                      t("首次应用前自动备份准备布局图片", "Backup prepared images before first apply"))
                     .font(.caption.weight(.semibold))
-                Text(t("不修改应用本体、曲库或音频。主题色及左右独立唱盘仅预览。",
-                       "App bundle, library and audio unchanged. Accent and separate platters are preview-only."))
+                Text(t("不修改应用本体、曲库或音频。原生主题色、唱盘文字/指针及左右独立图案仅预览。",
+                       "App bundle, library and audio unchanged. Accent, platter text/pointer and separate artwork are preview-only."))
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)
@@ -542,23 +634,91 @@ struct NativeSkinPanel: View {
 
     private func confirm(_ action: NativeSkinAction) {
         controller.refreshProcesses()
-        guard !controller.busy, !controller.blocked, controller.prepared else { return }
+        guard !controller.busy, !controller.blocked else { return }
+        if case .repair = action {
+            guard controller.report?.repairAvailable == true else { return }
+        } else {
+            guard controller.prepared else { return }
+        }
         pending = action
         confirmation = true
+    }
+
+    private func diagnosisLabel(_ code: String) -> String {
+        switch code {
+        case "ready": return t("检测通过", "Detected")
+        case "no_references", "layout_missing", "cache_missing": return t("未准备／无受支持引用", "No supported prepared references")
+        case "asset_missing": return t("引用图片缺失", "Referenced image missing")
+        case "reference_changed", "foreign_modification": return t("检测到外部改动", "Foreign change detected")
+        case "backup_invalid": return t("备份校验失败", "Backup invalid")
+        case "recovery_pending": return t("存在待恢复事务", "Recovery pending")
+        case "version_unsupported": return t("该版本未验证", "Version unverified")
+        case "app_missing": return t("未检测到 Serato", "Serato not found")
+        default: return t("详见检测报告", "See diagnostic report")
+        }
     }
 
     private var confirmationMessage: String {
         switch pending {
         case let .some(.apply(background, _, _, _, _, platter)):
             let included = [background != nil ? t("已准备布局整体背景（分区亮度合成）", "Prepared background (baked strengths)") : nil,
-                            platter != nil ? t("实验性左右共用唱盘", "Experimental shared platter") : nil].compactMap { $0 }.joined(separator: "、")
+                            platter != nil ? t("实验性左右共用唱盘（含圆形裁切、缩放及位置）", "Experimental shared platter (circular crop, zoom and offset)") : nil].compactMap { $0 }.joined(separator: "、")
             return t("本次仅应用：\(included)。先备份检测到的原图。原生主题色和左右独立唱盘不应用。重新打开 Serato 后检查实际显示。",
                      "Apply only: \(included). Back up detected originals first. Accent and independent platters are not applied. Check display after reopening Serato.")
         case .some(.restore):
             return t("恢复本工具备份的准备布局图片，不恢复出厂资源，不撤销第三方准备步骤。",
                      "Restore prepared images backed up by this tool; does not restore factory resources or undo third-party preparation.")
+        case .some(.repair):
+            switch controller.report?.repairAction {
+            case "snapshot":
+                return t("确认备份已检测并核验的准备布局原图？不会修改 Serato 图片或应用本体。",
+                         "Back up verified prepared originals? Does not alter Serato images or the app.")
+            case "recover":
+                return t("确认根据本工具验证过的事务记录恢复上次中断操作？不会覆盖外部改动。",
+                         "Recover an interrupted DJ NB transaction from its verified journal? No foreign changes are overwritten.")
+            case "recreate":
+                return t("确认使用本工具哈希校验通过的原备份恢复缺失、且仍被明确引用的图片？不会初始化官方原版。",
+                         "Recreate the exact missing, still-referenced image from a hash-verified DJ NB backup? Does not initialize stock layouts.")
+            default:
+                return t("当前未发现可安全修复的项目。", "No safe repair item detected.")
+            }
         default:
             return t("确认继续？", "Continue?")
+        }
+    }
+}
+
+@MainActor
+private struct PlatterCropThumbnail: View {
+    let data: Data?
+    @Binding var transform: PlatterTransform
+    @State private var dragStart: PlatterTransform?
+    var body: some View {
+        GeometryReader { geo in
+            let d = min(geo.size.width, geo.size.height)
+            ZStack(alignment: .topLeading) {
+                Circle().fill(Color(themeHex:"#151515"))
+                if let data, let image = ImageAssets.preview(data),
+                   let placement = SkinPreviewLayout.platterPlacement(sourceWidth: Double(image.size.width),
+                        sourceHeight: Double(image.size.height), diameter: Double(d), zoom: transform.zoom,
+                        horizontal: transform.horizontal, vertical: transform.vertical) {
+                    Image(nsImage: image).resizable().frame(width: placement.width,height: placement.height)
+                        .position(x: placement.midX,y: placement.midY)
+                } else {
+                    Image(systemName: "opticaldisc").font(.system(size: 26)).foregroundStyle(.secondary)
+                        .frame(width: d,height: d)
+                }
+            }.frame(width:d,height:d).clipShape(Circle())
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.22)))
+            .contentShape(Circle())
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { event in
+                    guard data != nil, d > 0 else { return }
+                    if dragStart == nil { dragStart = transform }
+                    guard let start = dragStart else { return }
+                    transform.horizontal = max(-1,min(1,start.horizontal + Double(event.translation.width/d)*2))
+                    transform.vertical = max(-1,min(1,start.vertical + Double(event.translation.height/d)*2))
+                }.onEnded { _ in dragStart = nil })
         }
     }
 }

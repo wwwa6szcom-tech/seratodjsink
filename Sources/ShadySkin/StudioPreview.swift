@@ -98,6 +98,18 @@ private struct SeratoPreviewPainter {
         context.draw(Text(value).font(.system(size: size, weight: weight))
             .foregroundColor(color ?? light), at: CGPoint(x: x, y: y), anchor: anchor)
     }
+    private func contrastLabel(_ value: String, _ x: CGFloat, _ y: CGFloat, size: CGFloat) {
+        // A dark outline plus a pale inner edge preserves chosen dark and light
+        // theme colors against any uploaded platter artwork.
+        for offset in [CGPoint(x:-2,y:0),CGPoint(x:2,y:0),CGPoint(x:0,y:-2),CGPoint(x:0,y:2)] {
+            label(value,x+offset.x,y+offset.y,size:size,color:.black,weight:.bold,anchor:.center)
+        }
+        for offset in [CGPoint(x:-0.8,y:0),CGPoint(x:0.8,y:0),CGPoint(x:0,y:-0.8),CGPoint(x:0,y:0.8)] {
+            label(value,x+offset.x,y+offset.y,size:size,color:.white,weight:.bold,anchor:.center)
+        }
+        label(value,x,y,size:size,color:accent,weight:.bold,anchor:.center)
+    }
+
     private func symbol(_ name: String, _ x: CGFloat, _ y: CGFloat, size: CGFloat = 17, color: Color? = nil) {
         context.draw(Text(Image(systemName: name)).font(.system(size: size, weight: .semibold))
             .foregroundColor(color ?? light), at: CGPoint(x: x, y: y), anchor: .center)
@@ -143,8 +155,8 @@ private struct SeratoPreviewPainter {
         }
         titleBar()
         toolbar()
-        drawDeck(origin: 9, right: false, platter: draft.leftPlatter)
-        drawDeck(origin: 905, right: true, platter: draft.rightPlatter)
+        drawDeck(origin: 9, right: false, platter: draft.leftPlatter, transform: draft.leftTransform)
+        drawDeck(origin: 905, right: true, platter: draft.rightPlatter, transform: draft.rightTransform)
         waveforms()
         mixer()
         library()
@@ -190,7 +202,7 @@ private struct SeratoPreviewPainter {
         box(1745, 67, 16, 4, .green)
     }
 
-    private func drawDeck(origin: CGFloat, right: Bool, platter image: Data?) {
+    private func drawDeck(origin: CGFloat, right: Bool, platter image: Data?, transform: PlatterTransform) {
         let width: CGFloat = 886
         let trackX: CGFloat = right ? origin+230 : origin+34
         let recordX: CGFloat = right ? origin+138 : origin+743
@@ -226,11 +238,30 @@ private struct SeratoPreviewPainter {
             var layer = context
             let bounds = rect(recordX-85, 94, 170, 170)
             layer.clip(to: Path(ellipseIn: bounds))
-            let scale = max(170/nsImage.size.width, 170/nsImage.size.height)
-            let w = nsImage.size.width*scale, h = nsImage.size.height*scale
-            layer.draw(Image(nsImage: nsImage), in: rect(recordX-w/2, 179-h/2, w, h))
+            if let placement = SkinPreviewLayout.platterPlacement(sourceWidth: Double(nsImage.size.width),
+                    sourceHeight: Double(nsImage.size.height), diameter: 170, zoom: transform.zoom,
+                    horizontal: transform.horizontal, vertical: transform.vertical) {
+                layer.draw(Image(nsImage: nsImage), in: placement.offsetBy(dx: bounds.minX, dy: bounds.minY))
+            }
         } else {
             circle(recordX, 179, 11, Color(themeHex: "#B0B0B0"))
+        }
+        // The empty original layout stays blank. Sample loaded-deck data is
+        // deliberately preview-only and never written into the platter image.
+        if sampleLibrary {
+            let bpm = right ? "126.0" : "128.0"
+            contrastLabel(bpm, recordX, 155, size: 23)
+            contrastLabel(right ? "-1.6%" : "+0.0%", recordX, 182, size: 12)
+            contrastLabel(right ? "00:43" : "01:18", recordX-29, 204, size: 13)
+            contrastLabel(right ? "-03:02" : "-02:34", recordX+29, 204, size: 13)
+            let pointerAngle: Double = right ? -.pi/3 : -.pi/2
+            let px = recordX + CGFloat(cos(pointerAngle))*73
+            let py = 179 + CGFloat(sin(pointerAngle))*73
+            let qx = recordX + CGFloat(cos(pointerAngle))*84
+            let qy = 179 + CGFloat(sin(pointerAngle))*84
+            rule(px,py,qx,qy,.black,thickness:8)
+            rule(px,py,qx,qy,.white,thickness:5)
+            rule(px,py,qx,qy,accent,thickness:3)
         }
         button("⏏", right ? origin+199 : origin+807, 249, 25)
 

@@ -46,7 +46,9 @@ URL_RE = re.compile(r"file:///[^\x00-\x1f\x7f\ufffd\"'<>]{1,2048}?/(?:background
 
 
 class SkinError(RuntimeError):
-    pass
+    def __init__(self,message,code="unsafe"):
+        super().__init__(message)
+        self.code=code
 
 
 def digest(data: bytes) -> str:
@@ -77,6 +79,24 @@ def safe_path(path: Path, *, allow_missing=False):
         if cur != p and not stat.S_ISDIR(st.st_mode):
             raise SkinError("父路径不是目录 / Parent is not a directory")
     return p.lstat()
+
+
+def canonical_staged_source(path: Path) -> Path:
+    """Normalize only macOS's system-owned /var/folders temporary input alias.
+
+    Foundation can return /var even after URL.resolvingSymlinksInPath().
+    Never resolve arbitrary symlinks: regular() still checks every component
+    of the resulting path, including the PNG itself. Targets, cache files and
+    backups still use the strict unmodified path checks.
+    """
+    p = absolute(path)
+    if sys.platform == "darwin" and p.parts[:3] == ("/", "var", "folders"):
+        alias = Path("/var")
+        st = alias.lstat()
+        if (stat.S_ISLNK(st.st_mode) and st.st_uid == 0
+                and os.readlink(alias) in ("private/var", "/private/var")):
+            return Path("/private").joinpath(*p.parts[1:])
+    return p
 
 
 def regular(path: Path, limit: int, *, single_link=False) -> bytes:
@@ -314,41 +334,63 @@ def installed_version(app: Path = APP) -> str:
     return version
 
 
-def detect(home: Path, app: Path = APP) -> Prepared:
+def find_references(home: Path, app: Path = APP) -> Prepared:
+    """Discover exact existing references; do not infer or create them."""
     home = absolute(home)
-    version = installed_version(app)
+    try:
+        version = installed_version(app)
+    except (OSError,ValueError,plistlib.InvalidFileException,SkinError) as e:
+        code="app_missing" if safe_path(absolute(app),allow_missing=True) is None else "app_invalid"
+        raise SkinError(f"无法验证 Serato 安装 / Cannot verify Serato installation: {e}",code) from e
     layout_id = VERIFIED_LAYOUTS.get(version)
-    # The v1 manifest is version-pinned; adding future versions also needs
-    # a separately validated, version-scoped backup/restore implementation.
     if not layout_id or version != VERSION:
-        raise SkinError(f"Serato {version} 未验证，禁止原生写入 / Unsupported Serato version; no native writes")
+        raise SkinError(f"Serato {version} 未验证，禁止原生写入 / Unsupported Serato version; no native writes","version_unsupported")
     directory = home/"Library"/"Application Support"/layout_id
     cache = home/"Library"/"Caches"/"serato"/"seratodj"/"qmlcache"
-    if not stat.S_ISDIR(safe_path(directory).st_mode) or not stat.S_ISDIR(safe_path(cache).st_mode):
-        raise SkinError("未找到已准备界面 / Prepared layout unavailable")
+    for path,code in ((cache,"cache_missing"),(directory,"layout_missing")):
+        try: st=safe_path(path,allow_missing=True)
+        except SkinError as e:
+            raise SkinError(f"已准备路径不安全 / Unsafe prepared path: {e}","unsafe") from e
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            if code=="cache_missing":
+                message="缺少 Serato 缓存；正常打开并退出 Serato 后重新检测。不会自动生成换肤引用 / No runtime cache; reopen and quit Serato, then recheck"
+            else:
+                message="未发现已准备的原生主题目录；原版 Serato 不能由本工具自动初始化 / No prepared theme directory; stock initialization unsupported"
+            raise SkinError(message,code)
     refs = set()
     total = count = 0
-    for p in cache.iterdir():
-        if p.suffix.lower() != ".qmlc":
-            continue
-        count += 1
-        if count > MAX_CACHE_COUNT:
-            raise SkinError("QML 缓存文件数量超限 / Cache scan limit exceeded")
-        data = regular(p,MAX_CACHE_FILE)
-        total += len(data)
-        if total > MAX_CACHE_TOTAL:
-            raise SkinError("QML 缓存总大小超限 / Cache scan limit exceeded")
-        refs.update(referenced_assets(data,directory))
+    try:
+        for p in cache.iterdir():
+            if p.suffix.lower() != ".qmlc":
+                continue
+            count += 1
+            if count > MAX_CACHE_COUNT:
+                raise SkinError("QML 缓存文件数量超限 / Cache scan limit exceeded")
+            data = regular(p,MAX_CACHE_FILE)
+            total += len(data)
+            if total > MAX_CACHE_TOTAL:
+                raise SkinError("QML 缓存总大小超限 / Cache scan limit exceeded")
+            refs.update(referenced_assets(data,directory))
+    except (SkinError,OSError) as e:
+        raise SkinError(f"缓存引用无法安全读取 / Cannot safely read existing references: {e}","cache_unreadable") from e
     background = directory/"background.png" if "background.png" in refs else None
     platter_names = sorted(name for name in refs if asset_name("platter",name))
     platter = directory/platter_names[0] if len(platter_names)==1 else None
-    # A stale reference must never be interpreted as usable.
-    for p in (background,platter):
-        if p:
-            validate_png(regular(p,MAX_IMAGE,single_link=True))
     if not background and not platter:
-        raise SkinError("未检测到可替换的现有 PNG 引用 / No prepared image references")
+        raise SkinError("未检测到已准备的 PNG 引用；不能从原版 Serato 安全创建这些引用。预览仍可使用 / No prepared image references; stock initialization unsupported","no_references")
     return Prepared(directory,background,platter,len(platter_names)>1)
+
+
+def detect(home: Path, app: Path = APP) -> Prepared:
+    layout=find_references(home,app)
+    # A stale reference must never be interpreted as a usable write target.
+    for kind,path in layout.assets.items():
+        if safe_path(path,allow_missing=True) is None:
+            raise SkinError(f"已引用的 {kind} PNG 缺失 / Referenced PNG missing","asset_missing")
+        try: validate_png(regular(path,MAX_IMAGE,single_link=True))
+        except (SkinError,OSError) as e:
+            raise SkinError(f"已引用的 {kind} PNG 无效或不安全 / Invalid or unsafe referenced PNG: {e}","asset_invalid") from e
+    return layout
 
 
 def empty_manifest():
@@ -403,6 +445,54 @@ class NativeSkin:
         self.manifest=self.state/"manifest.json"
         self.guard=guard
 
+    def check_assets(self,m,layout):
+        """Read-only preflight. Return dimensions and recoverable missing files.
+
+        Existing files are never clobbered by repair. Missing files require a
+        previous DJ NB manifest, exact current external reference and validated
+        blob of last_hash (or the journal before_hash).
+        """
+        missing={}
+        dimensions={}
+        entries={p["kind"]:p for p in pending_entries(m["pending"])}
+        for kind,entry in m["assets"].items():
+            try: self.get_blob(kind,entry["original_hash"])
+            except (SkinError,OSError) as e:
+                raise SkinError(f"原始备份无效 / Original backup invalid: {e}","backup_invalid") from e
+            path=layout.assets.get(kind)
+            if path is None or path.name!=entry["filename"]:
+                raise SkinError("引用已改变，需手动检查 / Prepared reference changed","reference_changed")
+            if kind in entries:
+                try: self.get_blob(kind,entries[kind]["before_hash"])
+                except (SkinError,OSError) as e:
+                    raise SkinError(f"待恢复备份无效 / Recovery backup invalid: {e}","backup_invalid") from e
+        for kind,path in layout.assets.items():
+            entry=m["assets"].get(kind)
+            pending=entries.get(kind)
+            try: st=safe_path(path,allow_missing=True)
+            except (SkinError,OSError) as e:
+                raise SkinError(f"目标路径不安全 / Unsafe target path: {e}","asset_invalid") from e
+            if st is None:
+                if not entry:
+                    raise SkinError(f"已引用的 {kind} PNG 缺失，且没有可信备份 / Referenced PNG missing; no known backup","asset_missing")
+                expected=pending["before_hash"] if pending else entry["last_hash"]
+                try: data=self.get_blob(kind,expected)
+                except (SkinError,OSError) as e:
+                    raise SkinError(f"已引用的 {kind} PNG 缺失，无对应版本可信备份 / Referenced PNG missing; matching backup unavailable","asset_missing") from e
+                missing[kind]=(path,data)
+                continue
+            try:
+                data=regular(path,MAX_IMAGE,single_link=True)
+                dimensions[kind]=validate_png(data)
+            except (SkinError,OSError) as e:
+                raise SkinError(f"已引用的 {kind} PNG 无效或不安全 / Invalid or unsafe referenced PNG: {e}","asset_invalid") from e
+            if entry:
+                acceptable={entry["last_hash"]}
+                if pending: acceptable.add(pending["after_hash"])
+                if digest(data) not in acceptable:
+                    raise SkinError("检测到外部图像改动，禁用写入 / Foreign modification","foreign_modification")
+        return dimensions,missing
+
     def inspect(self):
         """Read-only. No lock, directory creation or journal recovery."""
         info=empty_report()
@@ -417,47 +507,81 @@ class NativeSkin:
             info["backup_scope"]="prepared_assets" if m["assets"] else "none"
             info["pending"]=m["pending"] is not None
         except (SkinError,OSError,ValueError) as e:
-            info["ok"]=False
-            info["message"]=str(e)
+            info.update(ok=False,message=str(e),diagnosis_code="backup_invalid")
             return info
         try:
-            layout=detect(self.home,self.app)
-            info.update(prepared=True,background=layout.background is not None,
-                        platter=layout.platter is not None,
-                        platter_experimental=layout.platter is not None,
-                        backup_complete=bool(m["assets"]) and set(layout.assets) == set(m["assets"]))
-            if layout.background:
-                dims=validate_png(regular(layout.background,MAX_IMAGE,single_link=True))
-                info["background_width"],info["background_height"]=dims
-                info["background_regions_baked"]=True
-            info["message"]="检测到已准备的 Serato 图像路径 / Prepared image references found"
+            layout=find_references(self.home,self.app)
+            dimensions,missing=self.check_assets(m,layout)
+            info.update(prepared=not missing,background="background" in dimensions,
+                        platter="platter" in dimensions,
+                        platter_experimental="platter" in dimensions,
+                        backup_complete=not missing and bool(m["assets"]) and set(layout.assets)==set(m["assets"]))
+            for kind,dims in dimensions.items():
+                info[kind+"_width"],info[kind+"_height"]=dims
+            info["background_regions_baked"]=info["prepared"] and info["background"]
+            if missing:
+                info.update(diagnosis_code="asset_missing",repair_available=True,repair_action="recreate",
+                            message="已引用 PNG 缺失，可以从匹配的可信备份重建 / Referenced PNG missing; exact backup can recreate it")
+            elif info["pending"]:
+                info.update(diagnosis_code="recovery_pending",repair_available=True,repair_action="recover",
+                            message="存在待恢复事务；可以安全回滚 / Interrupted DJ NB transaction can be recovered")
+            elif (not info["backup_complete"] or
+                  any(safe_path(self.blob_path(kind,entry["last_hash"]),allow_missing=True) is None
+                      for kind,entry in m["assets"].items())):
+                info.update(diagnosis_code="ready",repair_available=True,repair_action="snapshot",
+                            message="检测到已准备的 Serato 图像路径；可安全备份 / Prepared image references found; snapshot available")
+            else:
+                info.update(diagnosis_code="ready",message="检测到已准备的 Serato 图像路径 / Prepared image references found")
             if layout.platter_ambiguous:
                 info["message"]+="；唱盘引用不唯一，禁用唱盘 / Ambiguous platter disabled"
-            # A changed reference/name or foreign modification blocks actual writes.
-            for kind,item in m["assets"].items():
-                try:self.get_blob(kind,item["original_hash"])
-                except SkinError:
-                    info["has_backup"]=False
-                    info["backup_complete"]=False
-                    raise
-                path=layout.assets.get(kind)
-                if path is None or path.name!=item["filename"]:
-                    info["prepared"]=False;info["message"]="引用已改变，需手动检查 / Prepared reference changed";break
-                actual=digest(regular(path,MAX_IMAGE,single_link=True))
-                acceptable={item["last_hash"]}
-                for pending in pending_entries(m["pending"]):
-                    if pending["kind"]==kind: acceptable.add(pending["after_hash"])
-                if actual not in acceptable:
-                    info["prepared"]=False;info["message"]="检测到外部图像改动，禁用写入 / Foreign modification";break
-            if info["pending"] and info["prepared"]:
-                info["message"]+="；有待恢复事务，下次写入时处理 / Pending recovery"
         except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
-            info["prepared"]=False
-            info["message"]=str(e)
-        if not info["prepared"]:
-            info["backup_complete"]=False
-            info["background_regions_baked"]=False
+            code=getattr(e,"code","unsafe")
+            info.update(prepared=False,backup_complete=False,background_regions_baked=False,
+                        repair_available=False,repair_action="none",diagnosis_code=code,message=str(e))
+            if code=="backup_invalid": info["has_backup"]=False
         return info
+
+    def repair(self):
+        """Explicit guarded repair of prepared references only: no cache writes.
+
+        Reconstruction is create-only and uses exact manifest hash. No
+        guessed PNG, path or factory resource is created. A partial repair
+        leaves each recreated missing file at its already known hash.
+        """
+        self.guard()
+        report=self.inspect()
+        if not report["repair_available"]:
+            if report["prepared"] and report["diagnosis_code"]=="ready":
+                report["message"]="已就绪，无需修复 / Ready; no repair needed"
+            else:
+                report["ok"]=False
+            return report
+        with self.locked():
+            self.guard()
+            layout=find_references(self.home,self.app)
+            m,sha=self.load()
+            _,missing=self.check_assets(m,layout)
+            # Entire plan was preflighted including all existing PNGs,
+            # original hashes, journal hashes and exact references.
+            for kind,(path,data) in missing.items():
+                fresh=find_references(self.home,self.app)
+                if self.path_for(fresh,kind,m["assets"][kind])!=path:
+                    raise SkinError("修复前引用已改变 / Reference changed before repair","reference_changed")
+                atomic_file(path,data,expected=None,limit=MAX_IMAGE,guard=self.guard)
+                if digest(regular(path,MAX_IMAGE,single_link=True))!=digest(data):
+                    raise SkinError("修复后校验失败 / Repair hash verification failed")
+            layout=detect(self.home,self.app)
+            had_pending=m["pending"] is not None
+            m,sha=self.recover(m,sha,layout)
+            self.transaction_many(m,sha,layout,{},snapshot_all=True)
+        report=self.inspect()
+        if not report["prepared"]:
+            report["ok"]=False
+            return report
+        report["message"]=("修复完成：仅使用可信备份重建缺失 PNG 并检查已准备布局 / Recreated missing referenced PNG from exact backup" if missing
+                           else "待恢复事务已回滚；备份已保留 / Interrupted transaction recovered" if had_pending
+                           else "验证完成：已备份现有已准备 PNG；未修改 Serato 界面 / Prepared PNGs verified and snapshotted; no native changes")
+        return report
 
     def load(self):
         if safe_path(self.manifest,allow_missing=True) is None:
@@ -476,6 +600,8 @@ class NativeSkin:
 
     @contextmanager
     def locked(self):
+        # Check again before even creating the DJ NB state/lock directory.
+        self.guard()
         create_dirs(self.state)
         lock=self.state/"operation.lock"
         safe_path(lock,allow_missing=True)
@@ -592,6 +718,8 @@ class NativeSkin:
                 self.store_blob(kind,before)
                 entry={"filename":path.name,"original_hash":before_hash,"last_hash":before_hash}
                 m["assets"][kind]=entry
+            if snapshot_all:
+                self.store_blob(kind,before)
             before_data[kind]=(path,before,before_hash)
         journal=[]
         for kind,new in requested.items():
@@ -600,6 +728,8 @@ class NativeSkin:
             if before_hash==after_hash:
                 continue
             self.store_blob(kind,before)
+            # Keep exact replacement bytes for create-only missing-file repair.
+            self.store_blob(kind,new)
             journal.append({"kind":kind,"filename":path.name,
                             "before_hash":before_hash,"after_hash":after_hash})
         # Verify every prepared original backup before any atomically published
@@ -643,7 +773,7 @@ class NativeSkin:
         self.guard()
         requested={}
         for kind,source in sources.items():
-            data=regular(absolute(source),MAX_IMAGE,single_link=True)
+            data=regular(canonical_staged_source(source),MAX_IMAGE,single_link=True)
             validate_png(data,normalized=True)
             requested[kind]=data
         layout=detect(self.home,self.app)
@@ -694,7 +824,11 @@ def empty_report():
             "backup_complete":False,"factory_stock_backup":False,
             "native_theme_color":False,"independent_platters":False,
             "region_opacity_native":False,"background_regions_baked":False,
-            "background_width":None,"background_height":None}
+            "background_width":None,"background_height":None,
+            "platter_width":None,"platter_height":None,
+            "diagnosis_code":"unknown","repair_available":False,"repair_action":"none",
+            "stock_initialization_supported":False,"native_platter_text_color":False,
+            "native_platter_pointer_color":False}
 
 
 def ensure_apps_closed():
@@ -735,6 +869,7 @@ def main(argv=None):
         parser=JsonParser(prog="DJ NB Native Skin",add_help=False)
         commands=parser.add_subparsers(dest="command",required=True)
         commands.add_parser("inspect",add_help=False)
+        commands.add_parser("repair",add_help=False)
         apply=commands.add_parser("apply",add_help=False)
         group=apply.add_mutually_exclusive_group(required=True)
         group.add_argument("--background");group.add_argument("--platter")
@@ -747,6 +882,7 @@ def main(argv=None):
         if sys.platform!="darwin":raise SkinError("原生换肤仅支持 macOS / macOS only")
         adapter=NativeSkin(guard=ensure_apps_closed)
         if args.command=="inspect":result=adapter.inspect()
+        elif args.command=="repair":result=adapter.repair()
         elif args.command=="apply":
             result=adapter.apply("background",args.background) if args.background else adapter.apply("platter",args.platter)
         elif args.command=="apply-theme":
@@ -756,7 +892,7 @@ def main(argv=None):
         emit_result(result)
         return 0 if result["ok"] else 1
     except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
-        report=empty_report();report.update(ok=False,message=str(e));emit_result(report)
+        report=empty_report();report.update(ok=False,message=str(e),diagnosis_code=getattr(e,"code","unsafe"));emit_result(report)
         return 1
 
 

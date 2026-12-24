@@ -47,6 +47,8 @@ workflows:
           unset PYTHONHOME PYTHONPATH __PYVENV_LAUNCHER__ VIRTUAL_ENV TCL_LIBRARY TK_LIBRARY
           "$PY" -I -c 'import platform,sys,tkinter; tcl=tkinter.Tcl().eval("info patchlevel"); print(sys.executable,sys.version,platform.machine(),"Tcl",tcl,"Tk",tkinter.TkVersion); assert sys.version_info[:3]==(3,12,10) and platform.machine()=="arm64" and tcl.startswith("8.6.") and tkinter.TkVersion==8.6'
           export PYTHON="$PY"
+          # Catch real macOS path/security regressions before the costly AI build.
+          (cd Flow && "$PY" -m unittest discover -s tests -p test_native_skin.py -v)
           # Downloads the AST model and builds standalone LGPL FFmpeg.
           # Also signs, verifies, and smoke-tests the frozen helper offline.
           bash scripts/build-dmg.sh full

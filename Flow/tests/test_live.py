@@ -1,9 +1,12 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from shadyflow.core import Track, Store, pack_embedding
-from shadyflow.live import response_for
+from shadyflow.live import response_for, history_counts, HISTORY_ROWS
+from shadyflow.serato import resolve_path
 
 class LiveBridgeTests(unittest.TestCase):
     def setUp(self):
@@ -44,6 +47,105 @@ class LiveBridgeTests(unittest.TestCase):
         r=response_for(self.store,'Song','Artist',bpm=120)
         self.assertEqual(r['reference']['bpm'],120)
         self.assertEqual(r['matches'][0]['title'],'Match')
+    def history(self, tracks, events):
+        db=self.root/'master.sqlite'
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE asset(id INTEGER PRIMARY KEY, portable_id TEXT)")
+            con.executemany("INSERT INTO asset VALUES(?,?)",enumerate((t.path for t in tracks),1))
+            con.execute("CREATE TABLE history_entry(id INTEGER PRIMARY KEY, asset_id INT, played INT)")
+            con.executemany("INSERT INTO history_entry(asset_id,played) VALUES(?,?)",events)
+        return db
+
+    def test_history_only_nudges_musically_compatible_matches(self):
+        ref=self.track('a.mp3','Song','Artist',embedding=[1,0])
+        strong=self.track('b.mp3','Never Played','New Artist',embedding=[1,0])
+        near=self.track('c.mp3','Frequent','Other Artist',bpm=113,embedding=[1,0])
+        weak=self.track('d.mp3','Poor Match','Other Artist',bpm=120,key="3B",embedding=[0,1])
+        outside=self.track('e.mp3','Wrong Tempo','Other Artist',bpm=130,embedding=[1,0])
+        self.save(ref,strong,near,weak,outside)
+        db=self.history([ref,strong,near,weak,outside],[(3,1),(4,1),(5,1)]*12+[(2,0)])
+        before=db.read_bytes()
+        plain=response_for(self.store,'Song','Artist',use_history=False,history_db=db)
+        aided=response_for(self.store,'Song','Artist',history_db=db)
+        p={m['title']:m for m in plain['matches']}
+        a={m['title']:m for m in aided['matches']}
+        self.assertEqual(aided['matches'][0]['title'],'Never Played')
+        self.assertEqual(a['Never Played']['score'],p['Never Played']['score'])
+        self.assertEqual(a['Poor Match']['score'],p['Poor Match']['score'])
+        self.assertGreater(a['Frequent']['score'],p['Frequent']['score'])
+        self.assertLessEqual(a['Frequent']['score']-p['Frequent']['score'],3)
+        self.assertIn("历史播放偏好",a['Frequent']['reason'])
+        self.assertNotIn("历史播放偏好",a['Never Played']['reason'])
+        self.assertNotIn("Wrong Tempo",a)
+        self.assertEqual(before,db.read_bytes())
+
+    def test_history_never_supplies_playing_reference(self):
+        ref=self.track('a.mp3','Played Song','Artist')
+        self.save(ref)
+        db=self.history([ref],[(1,1)])
+        with patch("shadyflow.live.history_counts",side_effect=AssertionError("must not consult history")):
+            self.assertEqual(response_for(self.store,history_db=db)['state'],'identity_unverified')
+            self.assertEqual(response_for(self.store,'Missing','Artist',history_db=db)['state'],'not_indexed')
+            self.assertEqual(response_for(self.store,status_only=True,history_db=db)['state'],'ready')
+
+    def test_history_query_bounded_and_explicit_played_flag_required(self):
+        a=self.track('a.mp3','Old','A')
+        b=self.track('b.mp3','Recent','B')
+        c=self.track('c.mp3','Never','C')
+        db=self.history([a,b,c],[(1,1)]+[(2,1)]*HISTORY_ROWS+[(3,0)])
+        with patch("shadyflow.live.resolve_path",wraps=resolve_path) as resolver:
+            self.assertEqual(history_counts(db,[a.path,b.path,c.path]),{b.path:3})
+            self.assertEqual(resolver.call_count,1)
+        with sqlite3.connect(db) as con:
+            con.execute("DROP TABLE history_entry")
+            con.execute("CREATE TABLE history_entry(id INTEGER PRIMARY KEY, asset_id INT)")
+            con.execute("INSERT INTO history_entry(asset_id) VALUES(1)")
+        self.assertEqual(history_counts(db,[a.path]),{})
+        self.assertEqual(history_counts(self.root/'absent.sqlite',[a.path]),{})
+
+    def test_history_reads_direct_path_but_not_names(self):
+        ref=self.track('a.mp3','Song','Artist')
+        db=self.root/'direct.sqlite'
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE history_entry(id INTEGER PRIMARY KEY,path TEXT,title TEXT,artist TEXT,is_played INT)")
+            con.executemany("INSERT INTO history_entry(path,title,artist,is_played) VALUES(?,?,?,?)",
+                            [(ref.path,'Song','Artist',1),('', 'Song','Artist',1), (ref.path,'Song','Artist',0)])
+        self.assertEqual(history_counts(db,[ref.path]),{ref.path:1})
+
+    def test_ellipsized_ocr_requires_explicit_opt_in_and_unique_prefix(self):
+        ref=self.track('ref.mp3','Coup du marteau','Tam Sir/Team Paiya/Ste Milano/Renard')
+        alt=self.track('alt.mp3','Another Song','Tam Sir/Team Paiya/Ste Milano/Band')
+        nxt=self.track('next.mp3','Next','Other')
+        self.save(ref,alt,nxt)
+        for marker in ("…","..."):
+            args=(self.store,'Coup du marteau','Tam Sir/Team Paiya'+marker)
+            self.assertEqual(response_for(*args,use_history=False)['state'],'not_indexed')
+            r=response_for(*args,use_history=False,allow_ellipsized_ocr=True)
+            self.assertEqual(r['state'],'ready')
+            self.assertEqual(r['reference']['artist'],ref.artist)
+        self.assertEqual(response_for(self.store,'Coup du marteau','Tam Sir/Team Paiya',
+                         allow_ellipsized_ocr=True)['state'],'not_indexed')
+        self.assertEqual(response_for(self.store,'Coup du marteau','Tam…',
+                         allow_ellipsized_ocr=True)['state'],'identity_unverified')
+        self.assertEqual(response_for(self.store,'Coup du…','Tam Sir/Team Paiya…',
+                         allow_ellipsized_ocr=True)['state'],'identity_unverified')
+        duplicate=self.track('dup.mp3','Coup du marteau','Tam Sir/Team Paiya/Ste Milano/Other')
+        self.save(ref,alt,duplicate,nxt)
+        # Even a temporarily offline duplicate prevents choosing the wrong cut.
+        Path(duplicate.path).unlink()
+        self.assertEqual(response_for(self.store,'Coup du marteau','Tam Sir/Team Paiya…',
+                         allow_ellipsized_ocr=True)['state'],'ambiguous')
+
+    def test_title_ellipsis_only_when_exact_artist(self):
+        ref=self.track('ref.mp3','Long Enough Title - Remix','Exact Artist')
+        alt=self.track('alt.mp3','Long Enough Title - Original','Different Artist')
+        self.save(ref,alt)
+        r=response_for(self.store,'Long Enough Title…','Exact Artist',use_history=False,allow_ellipsized_ocr=True)
+        self.assertEqual(r['state'],'ready')
+        self.assertEqual(r['reference']['title'],ref.title)
+        self.assertEqual(response_for(self.store,'Long Enough Title…','Artist',
+                         allow_ellipsized_ocr=True)['state'],'not_indexed')
+
     def test_status_no_guess(self):
         self.assertEqual(response_for(self.store,status_only=True)['state'],'empty')
         self.assertEqual(response_for(self.store,'Song','Artist')['matches'],[])

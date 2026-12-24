@@ -148,7 +148,7 @@ def audio_similarity(current_vector, candidate_vector):
     if len(a)!=len(b): return None
     return max(0.,min(1.,sum(x*y for x,y in zip(a,b))/(an*bn)))
 
-def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_double=True, played=(), use_ai=True):
+def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_double=True, played=(), use_ai=True, history_counts=None):
     out=[]; played=set(played)
     ref=unpack_embedding(current.audio_embedding) if use_ai and current.embedding_model else None
     for t in tracks:
@@ -164,7 +164,7 @@ def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_doub
             target=max(0.,min(1.,current.energy + (.16 if mode in ("升速","升能") else -.16 if mode=="降能" else 0.)))
             energy=max(0.,1.-abs(target-t.energy))
         # Tempo gating stays hard. Audio similarity re-ranks compatible choices,
-        # including songs that have never been played; history is not a scoring feature.
+        # including songs that have never been played. History is only a bounded auxiliary preference.
         base=(.40*tempo+.30*h+.15*g+.15*energy) if mode in ("升能","降能") else (.43*tempo+.32*h+.20*g+.05*energy)
         ai=None
         if ref and t.embedding_model==current.embedding_model:
@@ -179,6 +179,14 @@ def recommend(current, tracks, limit=15, mode="平稳", tolerance=8., allow_doub
             reason+=" · 规则推荐 / rule-based"
         if mode in ("升能","降能") and current.energy>=0 and t.energy>=0:
             reason+=f" · 音量能量估计 {t.energy-current.energy:+.2f}"
+        # Recent confirmed plays may break near-ties, never rescue a poor
+        # musical match or bypass the tempo gate. Unplayed songs are not penalized.
+        count=(history_counts or {}).get(t.path,0)
+        if delta is not None and score>=60 and type(count) is int and count>0:
+            bonus=min(100-score,min(3,count))
+            if bonus:
+                score+=bonus
+                reason+=f" · 历史播放偏好 +{bonus}（辅助）"
         out.append(Match(t,score,delta,speed,reason,ai))
     return sorted(out,key=lambda m:(-m.score, 0 if m.ai_similarity is not None else 1, abs(m.delta) if m.delta is not None else 1000,m.track.label.casefold(),m.track.path))[:limit]
 

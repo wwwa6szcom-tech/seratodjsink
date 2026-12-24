@@ -4,6 +4,19 @@ import ShadyCore
 
 /// Studio settings represent a visual draft only. The native backend has its
 /// own capability report, and unsupported properties are never written.
+struct PlatterTransform: Equatable, Sendable {
+    var zoom = 1.0
+    var horizontal = 0.0
+    var vertical = 0.0
+}
+
+struct PlatterAsset: Sendable {
+    let image: Data
+    let transform: PlatterTransform
+    let width: Int?
+    let height: Int?
+}
+
 struct SeratoSkinDraft: Equatable {
     static let originalAccent = "#007EBC"
     // Matched to the reference extended-mode layout: toolbar/decks/waves/mixer
@@ -16,6 +29,8 @@ struct SeratoSkinDraft: Equatable {
     var accentHex = originalAccent
     var leftPlatter: Data?
     var rightPlatter: Data?
+    var leftTransform = PlatterTransform()
+    var rightTransform = PlatterTransform()
     var hasArtwork: Bool { wallpaper != nil || leftPlatter != nil || rightPlatter != nil }
     var changedAccent: Bool { accentHex.uppercased() != Self.originalAccent }
 }

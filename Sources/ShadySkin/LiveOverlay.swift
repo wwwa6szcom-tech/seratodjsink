@@ -68,8 +68,7 @@ struct LiveOverlayView: View {
                 Text(t("DJ NB · 演出浮窗","DJ NB · Live")).font(.caption.weight(.bold))
                 Spacer()
                 iconButton(model.pinned ? "pin.fill" : "pin",model.pinned ? t("取消置顶","Unpin") : t("置顶","Pin")) { model.pinned.toggle() }
-                iconButton("minus.circle",t("缩为圆球","Collapse to circle")) { model.collapsed=true }
-                iconButton("xmark",t("关闭浮窗","Close overlay")) { model.setOverlay(false) }
+                iconButton("circle",t("切换为圆球显示（点击圆球展开）","Switch to circle mode (click to expand)")) { model.collapsed=true }
             }
             if let a=model.activeDeck {
                 Text("DECK \(a.number) → DECK \(a.number==1 ? 2 : 1) · \(a.title)")
@@ -109,9 +108,7 @@ struct LiveOverlayView: View {
                 Text(t("透明度","Opacity")).font(.caption2)
                 Text("\(Int(model.opacity*100))%").font(.caption2.monospacedDigit())
                 Slider(value:$model.opacity,in:0.3...1).tint(red)
-                Button { model.collapsed=true } label: {
-                    Label(t("圆球","Circle"),systemImage:"circle").font(.caption2)
-                }.buttonStyle(.plain)
+                Text(t("右上角切换","Mode: top right")).font(.caption2).foregroundStyle(.secondary)
             }
         }
         .padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)

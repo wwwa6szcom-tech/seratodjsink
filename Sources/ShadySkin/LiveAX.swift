@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// A returned identity means its source exposed a title, artist, and transport
@@ -11,6 +12,10 @@ struct LiveDeck: Equatable, Sendable {
     let artist: String
     let transport: Transport
     let bpm: Double?
+    let fromVisual: Bool
+    init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,fromVisual:Bool=false) {
+        self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.fromVisual=fromVisual
+    }
     static func unknown(_ number: Int) -> Self {
         .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil)
     }
@@ -184,9 +189,10 @@ enum LiveAX {
         return AXUIElementIsAttributeSettable(e,key as CFString,&flag) == .success && flag.boolValue
     }
 
-    /// Only runs after the user clicks Copy & Search. No keyboard/mouse
-    /// synthesis exists. Prove the field's role, library scope, ownership,
-    /// focus and writable value before changing it; otherwise copy-only.
+    /// Only runs after the user clicks Copy & Search. Use AX if possible.
+    /// If the verified 4.0.0 window lacks the search field, its documented
+    /// Ctrl+F shortcut may focus global library search (target exact PID only).
+    /// Never type or paste blindly; re-verify field, All scope and focus first.
     static func search(_ title: String, allowActivate: Bool) -> String {
         guard !title.isEmpty, title.count<=500, AXIsProcessTrusted(),
               let running=runningSerato() else { return "已复制歌名；Serato 搜索未验证 / Copied only" }
@@ -202,7 +208,42 @@ enum LiveAX {
         let app=AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app,0.12)
         guard let win=window(app) else { return "已复制；无可读 Serato 窗口 / Copied only" }
-        let tree=nodes(win, max:260, seconds:0.9)
+        if let result=verifiedSearch(title,app:app,win:win,pid:pid) { return result }
+        guard running.version=="4.0.0", focusAllSearchShortcut(app:app,window:win,pid:pid) else {
+            return "已复制；无法确认「全部」搜索框 / Copied only"
+        }
+        // The documented shortcut is a navigation action, not proof that
+        // focus actually changed. Re-read the live accessible UI.
+        Thread.sleep(forTimeInterval:0.25)
+        if let current=window(app),let result=verifiedSearch(title,app:app,win:current,pid:pid) { return result }
+        return "已复制并尝试定位全部搜索；焦点未验证，请手动粘贴 / Copied; search focus unverified"
+    }
+
+    private static func focusAllSearchShortcut(app:AXUIElement,window win:AXUIElement,pid:pid_t)->Bool {
+        // See Serato 4.0 official library navigation/keyboard shortcut docs.
+        // A standard focused Serato main window is mandatory; never issue
+        // keys through a global event tap or another app.
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+              role(win)=="AXWindow",string(win,kAXSubroleAttribute)=="AXStandardWindow",
+              let name=string(win,kAXTitleAttribute),normalize(name).contains("serato dj pro"),
+              let focused=element(app,kAXFocusedWindowAttribute),CFEqual(focused,win),
+              let main=element(app,kAXMainWindowAttribute),CFEqual(main,win),
+              let down=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:true),
+              let up=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:false)
+        else { return false }
+        down.flags = .maskControl
+        up.flags = .maskControl
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return false }
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
+    }
+
+    /// Nil means no verified safe field was found/changed. A text-set
+    /// operation is never retried after any possibly successful write.
+    private static func verifiedSearch(_ title:String,app:AXUIElement,win:AXUIElement,pid:pid_t)->String? {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return nil }
+        let tree=nodes(win,max:260,seconds:0.9)
         let explicit: Set<String> = ["library search","search library","search all tracks","曲库搜索","搜索曲库","全部搜索","搜索歌曲","library search field"]
         let generic: Set<String> = ["search","搜索"]
         let library: Set<String> = ["library","music library","track library","曲库","音乐库","歌曲库","曲目库","library panel"]
@@ -212,9 +253,9 @@ enum LiveAX {
             let isSearch = n.role=="AXSearchField" || string(n.element,kAXSubroleAttribute)=="AXSearchField"
             return !n.labels.isDisjoint(with:explicit) || (local && isSearch && !n.labels.isDisjoint(with:generic))
         }
-        guard fields.count==1 else { return "已复制；搜索框不唯一或未识别 / Copied only" }
+        guard fields.count==1 else { return nil }
         let f=fields[0].element
-        guard settable(f,kAXValueAttribute), settable(f,kAXFocusedAttribute) else { return "已复制；搜索框不可安全编辑 / Copied only" }
+        guard settable(f,kAXValueAttribute), settable(f,kAXFocusedAttribute) else { return nil }
         // Scope must be an explicitly identified All control, not a track
         // titled 'All'. Require a semantic toggle and a library ancestor.
         let allLabels: Set<String> = ["all","全部","all tracks","全部曲目","search all","搜索全部","all library","全部歌曲"]
@@ -223,7 +264,7 @@ enum LiveAX {
                 && !n.labels.isDisjoint(with:allLabels)
                 && n.ancestors.contains { !labels($0).isDisjoint(with:library) }
         }
-        guard scopes.count==1 else { return "已复制；无法确认「全部」搜索范围 / Copied only" }
+        guard scopes.count==1 else { return nil }
         let scope=scopes[0].element
         func selected() -> Bool {
             (bool(scope,kAXSelectedAttribute) ?? false) || (bool(scope,kAXValueAttribute) ?? false)
@@ -234,12 +275,12 @@ enum LiveAX {
             let key = settable(scope,kAXSelectedAttribute) ? kAXSelectedAttribute : kAXValueAttribute
             guard settable(scope,key),
                   AXUIElementSetAttributeValue(scope,key as CFString,kCFBooleanTrue) == .success,
-                  selected() else { return "已复制；无法验证「全部」范围切换 / Copied only" }
+                  selected() else { return nil }
         }
         let focused=AXUIElementSetAttributeValue(f,kAXFocusedAttribute as CFString,kCFBooleanTrue)
         guard focused == .success, let actual=element(app,kAXFocusedUIElementAttribute), CFEqual(actual,f),
               selected(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-        else { return "已复制；未验证搜索框焦点 / Copied only" }
+        else { return nil }
         guard AXUIElementSetAttributeValue(f,kAXValueAttribute as CFString,title as CFString) == .success,
               string(f,kAXValueAttribute) == title
         else { return "已复制；搜索结果未验证，请检查 / Search not confirmed" }

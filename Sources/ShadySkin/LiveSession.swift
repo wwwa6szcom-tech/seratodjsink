@@ -82,6 +82,7 @@ enum LiveWorker {
         if let deck {
             arguments += ["--title=\(deck.title)", "--artist=\(deck.artist)", "--mode=\(mode.rawValue)"]
             if let bpm=deck.bpm { arguments.append("--bpm=\(bpm)") }
+            if deck.fromVisual { arguments.append("--allow-ellipsized-ocr") }
         } else { arguments.append("--status") }
         let process=try child(arguments:arguments)
         let stdout=Pipe()
@@ -260,7 +261,7 @@ final class LiveSessionModel: ObservableObject {
             return
         }
         let bpm=a.bpm.map { String(format:"%.1f",$0) } ?? ""
-        let identity="\(a.number)|\(a.title)|\(a.artist)|\(bpm)|\(mode.rawValue)"
+        let identity="\(a.number)|\(a.title)|\(a.artist)|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
         if latestIdentity != identity {
             latestIdentity=identity
             matches=[]

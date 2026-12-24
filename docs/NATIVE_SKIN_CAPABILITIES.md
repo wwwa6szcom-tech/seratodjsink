@@ -25,10 +25,15 @@ features from supported native edits:
 | `has_backup`, `backup_complete`, `backup_scope` | A stored first-use snapshot of those already prepared PNGs exists; complete means all detected, unambiguous assets are snapshotted. Scope is `prepared_assets`, never factory stock. |
 | `factory_stock_backup` | False. The first saved bytes predate DJ NB edits but may themselves originate from the already prepared layout. |
 | `pending` | A durable journal was interrupted. Inspect is read-only; the next write attempt safely recovers if all hashes/references remain known and apps are closed. |
+| `diagnosis_code` | Machine-readable state: `ready`, `no_references`, `layout_missing`, `cache_missing`, `cache_unreadable`, `asset_missing`, `asset_invalid`, `reference_changed`, `foreign_modification`, `backup_invalid`, `recovery_pending`, `app_missing`, `app_invalid`, `version_unsupported` (unknown errors fail closed as `unsafe`). |
+| `repair_available`, `repair_action` | Repair can make an original prepared snapshot, recover a pending transaction, or recreate absent referenced PNGs from trusted matching hashes. Action values: `snapshot`, `recover`, `recreate`, `none`. |
+| `platter_width`, `platter_height` | Dimensions of the existing shared platter PNG, or null if not validated. |
+| `stock_initialization_supported`, `native_platter_text_color`, `native_platter_pointer_color` | False: not verified native operations. The independent editor may preview colors, but cannot claim to change native BPM/time text, pointer, or factory theme. |
 
 CLI contract (bundled helper's `--native-skin` arguments):
 
 * `inspect` (read only)
+* `repair` (explicit guarded prepared-asset verification/snapshot/recovery; does not initialize stock Serato)
 * `apply --background /absolute/path.png` or `apply --platter /absolute/path.png`
 * `apply-theme --background /absolute/path.png --platter /absolute/path.png`
   (one or both options, at least one)
@@ -52,3 +57,45 @@ or playback. This scope deliberately avoids claiming global native colour
 changes or a full factory-restoration capability that have not been validated.
 Fixture tests do not prove how the live renderer places an image: confirm
 that visually on the actual user Mac with Serato closed for apply/restore.
+
+
+## 0.3.1 diagnosis and repair
+
+A stock Serato installation, or one restored to stock by another tool, can
+contain no external prepared PNG references at all. The previous ambiguous
+"No prepared image references" error now reports a reason and repair
+eligibility. If no existing exact reference can be verified, **repair does
+not modify any file**: the user can still design and export a preview but
+must not be told the actual Serato interface was changed. A missing runtime
+cache may be checked again after Serato is opened and quit normally; this
+does not generate a DJ NB skin.
+
+Repair requires both Serato and SSkin closed. On a verified prepared layout
+it may:
+
+1. Save first-use exact prepared original images without changing them.
+2. Recover the existing DJ NB journal for an interrupted operation; every
+   managed asset must still match a known hash.
+3. Re-create a *missing* already referenced PNG using a previous DJ NB
+   manifest with the exact same filename and hash-verified replacement or
+   rollback bytes. This is an atomic create-only operation, never an overwrite.
+   New applications save exact replacement bytes before their write. Older
+   prepared backups can be refreshed when all currently referenced bytes
+   still match their saved last hashes. If no matching blob exists, a missing
+   PNG cannot be repaired. The manifest remains consistent if repair is
+   interrupted while recreating several absent files.
+4. Recheck the resulting prepared references and backup integrity. Existing
+   foreign modifications, invalid PNGs, stale references, ambiguous shared
+   platters, corrupt or missing trusted backup, and unknown versions stop
+   writes rather than guessing.
+
+This is not independent stock initialization. Official public Serato docs
+describe [Library + Display settings](https://support.serato.com/hc/en-us/articles/223364427-Library-Display)
+and [display modes](https://support.serato.com/hc/en-us/articles/225122768-Display-Modes),
+not a user wallpaper or native accent plugin API. Qt's [disk cache documentation](https://doc.qt.io/qt-6.5/qmldiskcache.html)
+describes compiler output associated with the application's source and Qt
+version, not an interchangeable skin format. The [runtime style mechanism](https://doc.qt.io/qt-6.5/qtquickcontrols-styles.html)
+applies to apps selecting compatible Qt Quick Controls styles; there is no
+verified evidence that Serato's custom decks expose this mechanism. The
+adapter therefore does not synthesize cache references, alter QML bytecode,
+override imports, apply global theme colours, or distribute vendor code.
