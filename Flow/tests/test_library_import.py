@@ -53,6 +53,25 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.imp.status()["last_file_unavailable_count"],1)
         b.touch()
         self.assertEqual(self.imp.verify()["available_count"],2)
+    def test_recent_birth_cache_is_local_and_index_bound(self):
+        from types import SimpleNamespace
+        import time
+        a=self.track(self.music,"A.mp3"); b=self.track(self.music,"B.mp3")
+        self.make_db([(1,str(a),"A","X",100,"8A","Trap"),(2,str(b),"B","Y",100,"8A","Trap")])
+        self.imp.authorize([str(self.music)]);self.imp.sync()
+        now=time.time()
+        def checked(path,roots):
+            # macOS birth time, never fallback to mtime.
+            return SimpleNamespace(st_birthtime=now-(5 if path==str(a) else 16)*86400)
+        with patch("shadyflow.library_import.safe_stat",side_effect=checked):
+            outcome=self.imp.verify()
+        self.assertNotIn("file_births",outcome)
+        self.assertEqual(set(self.imp.recent_file_births(now=now)),{str(a)})
+        self.assertEqual(self.imp.recent_file_births(now=now+12*86400),{})
+        # Authorization or active index change invalidates the cache.
+        self.imp.authorize([str(self.vol)])
+        self.assertEqual(self.imp.recent_file_births(now=now),{})
+
     def test_reject_escape_and_unapproved(self):
         a=self.track(self.vol,"private.mp3")
         (self.music/"alias.mp3").symlink_to(a)

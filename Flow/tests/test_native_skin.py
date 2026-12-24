@@ -56,6 +56,9 @@ class NativeSkinTests(unittest.TestCase):
         info=self.adapter.inspect()
         self.assertEqual(info["version"],"4.0.0")
         self.assertTrue(info["version_verified"] and info["background_regions_baked"])
+        self.assertEqual(info["cache_count"],1)
+        self.assertEqual(info["reference_cache_count"],1)
+        self.assertEqual(info["orphan_image_count"],0)
         self.assertEqual((info["background_width"],info["background_height"]),(2,2))
         self.assertEqual(info["backup_scope"],"none")
         for key in ("factory_stock_backup","native_theme_color","independent_platters","region_opacity_native","backup_complete"):
@@ -194,6 +197,8 @@ class NativeSkinTests(unittest.TestCase):
         self.assertEqual(report["native_route"],"unavailable")
         self.assertTrue(report["stock_initialization_reason"])
         self.assertIn("leftover wallpaper",report["message"])
+        self.assertEqual(report["reference_cache_count"],0)
+        self.assertEqual(report["orphan_image_count"],2)
         self.assertFalse(report["stock_initialization_supported"])
         self.assertFalse(report["native_platter_text_color"])
         self.assertFalse(report["native_platter_pointer_color"])

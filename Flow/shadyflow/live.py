@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -17,6 +18,7 @@ import unicodedata
 from dataclasses import replace
 from .core import Store, positive_bpm, decode_embedding, path_key
 from .live_rank import rank_live, verified_live_matches
+from .history_categories import category_context, birthtime_still_matches
 from .serato import columns, connect, default_db, first, q, resolve_path
 from .library_import import Importer, safe_stat, inside, candidates as portable_candidates, volume_roots
 from pathlib import Path
@@ -124,20 +126,67 @@ def _available(t):
 def _valid_embedding(track):
     return bool(track.mtime and track.embedding_model and decode_embedding(track.audio_embedding))
 
-def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None):
-    tracks = store.load()
+def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None, snapshot_provider=None, current_session_id=None, include_played=False, prepare_categories=False, browse_categories=False):
     imp=Importer(store)
-    paths=imp.active_paths()
-    roots=imp.roots() if paths is not None else None
-    if paths is not None:
-        tracks={p:t for p,t in tracks.items() if p in paths and any(inside(Path(p),r) for r in roots)}
+    if snapshot_provider is not None:
+        snap=snapshot_provider.load()
+        tracks,roots,audio=snap.tracks,snap.roots,snap.audio_count
+    else:
+        tracks = store.load()
+        paths=imp.active_paths()
+        roots=imp.roots() if paths is not None else None
+        if paths is not None:
+            tracks={p:t for p,t in tracks.items() if p in paths and any(inside(Path(p),r) for r in roots)}
+        audio = sum(_valid_embedding(t) for t in tracks.values())
+    # Cache only during this request; never reuse physical availability across
+    # queries. All four result tabs share the same bounded candidate checks.
+    checked_paths={}
     def verified(t):
-        try:return safe_stat(t.path,roots if roots is not None else [Path("/")])
-        except (OSError,ValueError,TypeError):return None
+        if t.path not in checked_paths:
+            try:checked_paths[t.path]=safe_stat(t.path,roots if roots is not None else [Path("/")])
+            except (OSError,ValueError,TypeError):checked_paths[t.path]=None
+        return checked_paths[t.path]
     total = len(tracks)
-    audio = sum(_valid_embedding(t) for t in tracks.values())
-    base = {"ok":True, "count":total, "audio_count":audio, "reference":None, "matches":[]}
+    base = {"ok":True, "count":total, "audio_count":audio, "reference":None, "matches":[],
+            "habits":[],"new_tracks":[],"dormant":[],"session_played_count":None,"history_state":"not_requested"}
     if status_only:
+        # Optional browse requires real authorized tracks. It is independent
+        # of the active Deck, so never label these results as AI matches.
+        if (browse_categories or prepare_categories and snapshot_provider is not None) and roots is not None and total:
+            context=category_context(history_db if history_db is not None else default_db(),
+                None,tracks,roots,current_session_id=current_session_id,
+                include=("new","dormant") if browse_categories else (),
+                file_births=imp.recent_file_births() if browse_categories else {},
+                avoid_repeats=not include_played,memory=getattr(snapshot_provider,"category_memory",None),
+                index_identity=getattr(snapshot_provider,"signature",None))
+            base["history_state"]=context.get("state","not_requested")
+            if context.get("current_session_verified") is True:
+                base["session_played_count"]=len(context.get("current_session_played",set()))
+            if browse_categories:
+                for kind,field in (("new","new_tracks"),("dormant","dormant")):
+                    if kind=="new":
+                        items=sorted(context.get(kind,{}).items(),key=lambda kv:(-kv[1]["added_at"],kv[0]))
+                    else:
+                        items=sorted(context.get(kind,{}).items(),key=lambda kv:(
+                            -(60*min(365,kv[1]["days_since_played"])/365+
+                              25*math.log1p(min(kv[1]["play_count"],100))/math.log1p(100)),kv[0]))
+                    for path,meta in items[:128]:
+                        if len(base[field])>=24:break
+                        t=tracks.get(path)
+                        if t is None:continue
+                        st=verified(t)
+                        if not st or (t.mtime and (t.mtime!=st.st_mtime_ns or t.size!=st.st_size)):continue
+                        row={"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
+                             "title":t.title,"artist":t.artist,"bpm":t.bpm if positive_bpm(t.bpm) else None,
+                             "key":t.key,"genre":t.genre,"score":0,"audio_similarity":None}
+                        if kind=="new":
+                            if meta["source"]=="file_birthtime" and not birthtime_still_matches(meta,st):continue
+                            row.update(added_at=meta["added_at"],added_source=meta["source"],
+                                reason=("近15天加入Serato" if meta["source"]=="serato_added" else "近15天文件创建")+" · 曲库浏览（未匹配当前唱盘）")
+                        else:
+                            row.update(play_count=meta["play_count"],last_played_at=meta["last_played_at"],
+                                reason=f"距上次记录 {meta['days_since_played']} 天 · Serato 播放计数 {meta['play_count']} · 曲库浏览")
+                        base[field].append(row)
         return {**base, "state":"ready" if total else "empty"}
     # Exact title and artist only by default. Explicitly verified OCR may
     # supply a *visible* terminal ellipsis for one field, never fuzzy matches.
@@ -201,27 +250,89 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     # Serato BPM/key/genre remain usable immediately.
     if not current.mtime:
         current.audio_embedding=current.embedding_model=""
-    candidates=[t for t in tracks.values() if t.path!=current.path]
-    history=history_counts(history_db if history_db is not None else default_db(),
-                           (t.path for t in candidates)) if use_history else {}
-    # Rank the full indexed library in memory. Verify real local fingerprints
-    # for a bounded, diverse shortlist, trying alternatives when files are
-    # missing. Metadata-only rows can never present a stale cached AI score.
+    source_db=history_db if history_db is not None else default_db()
+    context={}
+    if use_history and roots is not None:
+        context=category_context(source_db,current.path,tracks,roots,
+            reference_portable_id=reference_portable_id,current_session_id=current_session_id,
+            file_births=imp.recent_file_births(),avoid_repeats=not include_played,
+            memory=getattr(snapshot_provider,"category_memory",None),
+            index_identity=getattr(snapshot_provider,"signature",None))
+    played=set(context.get("current_session_played",set()))
+    base["history_state"]=context.get("state","not_requested")
+    if context.get("current_session_verified") is True:
+        base["session_played_count"]=len(played)
+    excluded=played if not include_played else set()
+    candidates=[t for t in tracks.values() if t.path!=current.path and t.path not in excluded]
+    # Directional historical habits are a small bonus; use general history
+    # only as a fallback for unsupported/older databases.
+    habits=context.get("habits",{})
+    if use_history:
+        history={p:min(3,meta["count"]) for p,meta in habits.items()}
+        if not history and context.get("state")!="ready":
+            history=history_counts(source_db,(t.path for t in candidates))
+    else:history={}
     def verified_candidate(t):
         st=verified(t)
         return bool(st and (not t.mtime or (t.mtime==st.st_mtime_ns and t.size==st.st_size)))
     ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history)
     matches=verified_live_matches(ranked,verified_candidate,limit=24)
+    by_match={m.track.path:m for m,identity in ranked}
     def brief(t):
         return {"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
                 "title":t.title, "artist":t.artist, "bpm":t.bpm if positive_bpm(t.bpm) else None,
                 "key":t.key,"genre":t.genre}
+    def fit_score(path):
+        m=by_match.get(path)
+        return m.score if m else 0
+    def row_for(path,meta,kind):
+        t=tracks.get(path); m=by_match.get(path)
+        if t is None:return None
+        reason=m.reason if m else "不在当前 AI 匹配范围，接歌前试听 / Outside current musical fit; audition"
+        row={**brief(t),"score":m.score if m else 0,"audio_similarity":m.ai_similarity if m else None}
+        if kind=="habits":
+            count=meta["count"]; stamp=meta["last_transition_at"]
+            row.update(history_count=count,last_transition_at=stamp,
+                       reason=f"历史相邻接歌 {count} 次 · "+reason)
+        elif kind=="new":
+            source=meta["source"]; stamp=meta["added_at"]
+            row.update(added_at=stamp,added_source=source,
+                       reason=("近15天加入Serato" if source=="serato_added" else "近15天文件创建")+" · "+reason)
+        else:
+            count=meta["play_count"]; stamp=meta["last_played_at"]
+            row.update(play_count=count,last_played_at=stamp,
+                       reason=f"距上次记录 {meta['days_since_played']} 天 · Serato 播放计数 {count} · "+reason)
+        return row
+    def collect(kind,items):
+        out=[];attempts=0
+        for path,meta in items:
+            if path in excluded or path==current.path or path not in tracks:continue
+            if len(out)>=24 or attempts>=128:break
+            attempts+=1
+            track=tracks[path]
+            if not verified_candidate(track):continue
+            if kind=="new" and meta["source"]=="file_birthtime" and not birthtime_still_matches(meta,verified(track)):
+                continue
+            row=row_for(path,meta,kind)
+            if row is not None:out.append(row)
+        return out
+    def dormant_priority(item):
+        path,meta=item
+        # Favor tracks that were actually played, but cap outlier counts and
+        # make elapsed time the primary signal. Music fit only assists.
+        return (60*min(365,meta["days_since_played"])/365+
+                25*math.log1p(min(meta["play_count"],100))/math.log1p(100)+
+                15*fit_score(path)/100)
     base["reference"]=brief(current)
     base["matches"]=[{**brief(m.track),"score":m.score,"reason":m.reason,
-                      "audio_similarity":m.ai_similarity} for m in matches]
+                      "audio_similarity":m.ai_similarity,
+                      **({"history_count":habits[m.track.path]["count"],"last_transition_at":habits[m.track.path]["last_transition_at"]} if m.track.path in habits else {})} for m in matches]
+    base["habits"]=collect("habits",sorted(habits.items(),key=lambda kv:(-kv[1]["count"],-kv[1]["last_transition_at"],-fit_score(kv[0]),kv[0])))
+    base["new_tracks"]=collect("new",sorted(context.get("new",{}).items(),key=lambda kv:(-kv[1]["added_at"],-fit_score(kv[0]),kv[0])))
+    base["dormant"]=collect("dormant",sorted(context.get("dormant",{}).items(),key=lambda kv:(-dormant_priority(kv),kv[0])))
     return {**base,"state":"ready" if matches else "no_candidates"}
 
-def main(argv=None):
+def parse_args(argv=None):
     p=argparse.ArgumentParser(description="Read-only local library recommendation worker")
     p.add_argument("--status",action="store_true")
     p.add_argument("--title",default="")
@@ -231,17 +342,19 @@ def main(argv=None):
     p.add_argument("--no-history",action="store_true",help="Use musical content without optional history preference")
     p.add_argument("--allow-ellipsized-ocr",action="store_true",help="Allow unique explicitly truncated verified OCR identity")
     p.add_argument("--reference-portable-id",default=None,help="Exact local path from confirmed Serato deck asset")
-    args=p.parse_args(argv)
+    p.add_argument("--current-session-id",type=int,default=None,help="Exact verified open Serato session ID")
+    p.add_argument("--include-played",action="store_true",help="Include prior recorded tracks in this session")
+    p.add_argument("--prepare-categories",action="store_true",help="Warm metadata summary only; requires status mode")
+    p.add_argument("--browse-categories",action="store_true",help="Browse new and dormant without a reference track")
+    return p.parse_args(argv)
+
+def main(argv=None):
+    args=parse_args(argv)
     # The local worker is lower priority than the DJ's audio application.
     # No process priority change in imported helpers, tests or other tools.
     try: os.nice(5)
     except (AttributeError,OSError): pass
-    try:
-        result=response_for(Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr,reference_portable_id=args.reference_portable_id)
-    except Exception:
-        # Only a generic error exits this process; paths or private track names
-        # are never included in diagnostic output.
-        result={"ok":False,"state":"cache_error","count":0,"audio_count":0,"reference":None,"matches":[]}
+    result=run(args)
     payload=json.dumps(result,ensure_ascii=False,allow_nan=False) + "\n"
     if sys.stdout is None:
         # PyInstaller --windowed may leave sys.stdout unset even with a pipe.
@@ -250,3 +363,14 @@ def main(argv=None):
     else:
         sys.stdout.write(payload); sys.stdout.flush()
     return 0 if result["ok"] else 1
+
+
+def run(args,store=None,snapshot_provider=None):
+    try:
+        result=response_for(store or Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr,reference_portable_id=args.reference_portable_id,snapshot_provider=snapshot_provider,
+                            current_session_id=args.current_session_id,include_played=args.include_played,prepare_categories=args.prepare_categories,browse_categories=args.browse_categories)
+    except Exception:
+        # Only a generic error exits this process; paths or private track names
+        # are never included in diagnostic output.
+        result={"ok":False,"state":"cache_error","count":0,"audio_count":0,"reference":None,"matches":[]}
+    return result

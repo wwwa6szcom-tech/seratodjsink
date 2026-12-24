@@ -46,9 +46,10 @@ URL_RE = re.compile(r"file:///[^\x00-\x1f\x7f\ufffd\"'<>]{1,2048}?/(?:background
 
 
 class SkinError(RuntimeError):
-    def __init__(self,message,code="unsafe"):
+    def __init__(self,message,code="unsafe",details=None):
         super().__init__(message)
         self.code=code
+        self.details=details or {}
 
 
 def digest(data: bytes) -> str:
@@ -319,6 +320,9 @@ class Prepared:
     background: Path | None
     platter: Path | None
     platter_ambiguous: bool = False
+    cache_count: int = 0
+    reference_cache_count: int = 0
+    orphan_image_count: int = 0
 
     @property
     def assets(self):
@@ -358,7 +362,7 @@ def find_references(home: Path, app: Path = APP) -> Prepared:
                 message="未发现已准备的原生主题目录；原版 Serato 不能由本工具自动初始化 / No prepared theme directory; stock initialization unsupported"
             raise SkinError(message,code)
     refs = set()
-    total = count = 0
+    total = count = reference_cache_count = 0
     try:
         for p in cache.iterdir():
             if p.suffix.lower() != ".qmlc":
@@ -370,15 +374,28 @@ def find_references(home: Path, app: Path = APP) -> Prepared:
             total += len(data)
             if total > MAX_CACHE_TOTAL:
                 raise SkinError("QML 缓存总大小超限 / Cache scan limit exceeded")
-            refs.update(referenced_assets(data,directory))
+            found=referenced_assets(data,directory)
+            if found: reference_cache_count+=1
+            refs.update(found)
     except (SkinError,OSError) as e:
         raise SkinError(f"缓存引用无法安全读取 / Cannot safely read existing references: {e}","cache_unreadable") from e
     background = directory/"background.png" if "background.png" in refs else None
     platter_names = sorted(name for name in refs if asset_name("platter",name))
     platter = directory/platter_names[0] if len(platter_names)==1 else None
+    # Count leftover files without inspecting their contents. Their presence
+    # does not prove an active native reference, and we never overwrite them.
+    orphan_images=0
+    try:
+        for i,p in enumerate(directory.iterdir()):
+            if i>=MAX_CACHE_COUNT:break
+            if (asset_name("background",p.name) or asset_name("platter",p.name)) and p.name not in refs:
+                if stat.S_ISREG(p.lstat().st_mode): orphan_images+=1
+    except OSError: pass
+    details=dict(cache_count=count,reference_cache_count=reference_cache_count,
+                 orphan_image_count=orphan_images)
     if not background and not platter:
-        raise SkinError("当前 Serato 没有已验证的原生 PNG 引用。即使存在旧壁纸文件，原版界面也不会自动读取。DJ NB 未验证独立原版初始化，不能通过修复创建引用；预览仍可使用 / No verified native PNG references. A leftover wallpaper alone cannot initialize stock Serato; independent initialization is unsupported.","no_references")
-    return Prepared(directory,background,platter,len(platter_names)>1)
+        raise SkinError("当前 Serato 没有已验证的原生 PNG 引用。残留图片不是可用皮肤；原版初始化仍未验证，不能通过修复创建引用。预览与导出仍可使用 / No verified native PNG references; a leftover wallpaper alone cannot activate a skin. Stock initialization unverified; preview/export remain available.","no_references",details)
+    return Prepared(directory,background,platter,len(platter_names)>1,count,reference_cache_count,orphan_images)
 
 
 def detect(home: Path, app: Path = APP) -> Prepared:
@@ -438,10 +455,16 @@ def validate_manifest(m):
 
 
 class NativeSkin:
-    def __init__(self, home: Path | None = None, app: Path = APP, guard=lambda:None):
+    def __init__(self, home: Path | None = None, app: Path = APP, guard=lambda:None, state_override=None):
         self.home=absolute(home or Path.home())
         self.app=absolute(app)
-        self.state=self.home/"Library"/"Application Support"/"DJ NB"/"NativeSkin"
+        self.base_state=self.home/"Library"/"Application Support"/"DJ NB"/"NativeSkin"
+        self.state=self.base_state
+        if state_override is not None:
+            candidate=absolute(state_override)
+            if self.base_state not in candidate.parents:
+                raise SkinError("本机配置图片备份目录无效 / Invalid local profile image state")
+            self.state=candidate
         self.manifest=self.state/"manifest.json"
         self.guard=guard
 
@@ -513,7 +536,8 @@ class NativeSkin:
             layout=find_references(self.home,self.app)
             dimensions,missing=self.check_assets(m,layout)
             info.update(prepared=not missing,native_route="prepared_repair" if missing else "prepared_assets",
-                        background="background" in dimensions,
+                        cache_count=layout.cache_count,reference_cache_count=layout.reference_cache_count,
+                        orphan_image_count=layout.orphan_image_count,background="background" in dimensions,
                         platter="platter" in dimensions,
                         platter_experimental="platter" in dimensions,
                         backup_complete=not missing and bool(m["assets"]) and set(layout.assets)==set(m["assets"]))
@@ -537,6 +561,7 @@ class NativeSkin:
                 info["message"]+="；唱盘引用不唯一，禁用唱盘 / Ambiguous platter disabled"
         except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
             code=getattr(e,"code","unsafe")
+            info.update(getattr(e,"details",{}))
             info.update(prepared=False,native_route="unavailable",backup_complete=False,background_regions_baked=False,
                         repair_available=False,repair_action="none",diagnosis_code=code,message=str(e))
             if code=="backup_invalid": info["has_backup"]=False
@@ -603,8 +628,11 @@ class NativeSkin:
     def locked(self):
         # Check again before even creating the DJ NB state/lock directory.
         self.guard()
+        create_dirs(self.base_state)
         create_dirs(self.state)
-        lock=self.state/"operation.lock"
+        # All profile transitions and per-profile image adapters share a
+        # single global NativeSkin lock, even when backups are independent.
+        lock=self.base_state/"operation.lock"
         safe_path(lock,allow_missing=True)
         flags=os.O_RDWR|os.O_CREAT|getattr(os,"O_NOFOLLOW",0)
         try: fd=os.open(lock,flags,0o600)
@@ -831,7 +859,8 @@ def empty_report():
             "stock_initialization_supported":False,"native_route":"unavailable",
             "stock_initialization_reason":"未验证原版 Serato 加载自定义主题的官方接口；现有 PNG 适配不能创建原生引用 / No verified stock theme-loading interface; prepared PNG adapter cannot create native references",
             "native_platter_text_color":False,
-            "native_platter_pointer_color":False}
+            "native_platter_pointer_color":False,
+            "cache_count":None,"reference_cache_count":None,"orphan_image_count":None}
 
 
 def ensure_apps_closed():
@@ -873,6 +902,9 @@ def main(argv=None):
         commands=parser.add_subparsers(dest="command",required=True)
         commands.add_parser("inspect",add_help=False)
         commands.add_parser("repair",add_help=False)
+        for profile_command in ("profile-capture-stock","profile-capture-prepared","profile-activate","profile-restore","profile-recover"):
+            profile_parser=commands.add_parser(profile_command,add_help=False)
+            profile_parser.add_argument("--confirmed",action="store_true")
         apply=commands.add_parser("apply",add_help=False)
         group=apply.add_mutually_exclusive_group(required=True)
         group.add_argument("--background");group.add_argument("--platter")
@@ -883,8 +915,35 @@ def main(argv=None):
         group.add_argument("--background",action="store_true");group.add_argument("--platter",action="store_true")
         args=parser.parse_args(argv)
         if sys.platform!="darwin":raise SkinError("原生换肤仅支持 macOS / macOS only")
+        from .native_profile import NativeProfile
         adapter=NativeSkin(guard=ensure_apps_closed)
-        if args.command=="inspect":result=adapter.inspect()
+        profile=NativeProfile(home=adapter.home,app=adapter.app,guard=ensure_apps_closed)
+        explicit=args.command.startswith("profile-")
+        if explicit:
+            if args.command=="profile-capture-stock":profile_info=profile.capture_stock(args.confirmed)
+            elif args.command=="profile-capture-prepared":profile_info=profile.capture_prepared(args.confirmed)
+            elif args.command=="profile-activate":profile_info=profile.switch("prepared",args.confirmed)
+            elif args.command=="profile-restore":profile_info=profile.switch("stock",args.confirmed)
+            else:profile_info=profile.recover(args.confirmed)
+        else:
+            profile_info=profile.inspect()
+        # Independent image backup namespace only for a verified complete
+        # local profile. Unknown or interrupted profile states fail closed.
+        profile_blocked=profile_info.get("profile_pending") or (
+            profile_info.get("profile_stock_saved") and not profile_info.get("ok"))
+        if profile_info.get("profile_state")=="prepared":
+            state=profile.image_state_path()
+            if state is not None:
+                adapter=NativeSkin(home=adapter.home,app=adapter.app,guard=ensure_apps_closed,state_override=state)
+        if explicit or args.command=="inspect":
+            result=adapter.inspect()
+            if explicit:
+                result.update(ok=profile_info["ok"],message=profile_info["profile_message"])
+            if profile_blocked:
+                result.update(prepared=False,repair_available=False,repair_action="none",
+                              message=profile_info["profile_message"])
+        elif profile_blocked:
+            raise SkinError(profile_info["profile_message"],"profile_blocked")
         elif args.command=="repair":result=adapter.repair()
         elif args.command=="apply":
             result=adapter.apply("background",args.background) if args.background else adapter.apply("platter",args.platter)
@@ -892,9 +951,10 @@ def main(argv=None):
             result=adapter.apply_theme({k:v for k,v in (("background",args.background),("platter",args.platter)) if v})
         else:
             result=adapter.restore("background" if args.background else "platter" if args.platter else None)
+        result.update({k:v for k,v in profile_info.items() if k.startswith("profile_") or k=="local_profile_only"})
         emit_result(result)
         return 0 if result["ok"] else 1
-    except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
+    except (SkinError,OSError,ValueError,plistlib.InvalidFileException,subprocess.SubprocessError) as e:
         report=empty_report();report.update(ok=False,message=str(e),diagnosis_code=getattr(e,"code","unsafe"));emit_result(report)
         return 1
 

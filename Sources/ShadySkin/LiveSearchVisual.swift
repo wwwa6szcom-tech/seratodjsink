@@ -21,7 +21,8 @@ enum LiveSearchVisual {
         let r:Int,g:Int,b:Int
         var dark:Bool { max(r,g,b)<75 }
         var neutralBright:Bool { min(r,g,b)>115 && max(r,g,b)-min(r,g,b)<40 }
-        var blue:Bool { b>105 && b>r+45 && g>r+20 && b>=g }
+        var scopeFill:Bool { max(r,g,b)>75 }
+        var selectedFill:Bool { neutralBright || (max(r,g,b)>125 && max(r,g,b)-min(r,g,b)>45) }
     }
     private struct Pixels {
         let width:Int,height:Int
@@ -44,10 +45,22 @@ enum LiveSearchVisual {
             let offset=(y*width+x)*4
             return .init(r:Int(bytes[offset]),g:Int(bytes[offset+1]),b:Int(bytes[offset+2]))
         }
-        var blueFraction:Double {
-            var count=0
-            for y in 0..<height { for x in 0..<width where at(x,y).blue { count+=1 } }
-            return Double(count)/Double(width*height)
+        /// The active All scope is a filled button. Do not hard-code blue:
+        /// custom Serato skins can make the confirmed button gray/red/etc.
+        /// An outline plus text on black cannot fill most interior pixels.
+        var scopeFilled:Bool {
+            guard width>=8,height>=8 else { return false }
+            var lit=0,total=0,filledRows=0
+            for y in 2..<(height-2) {
+                var row=0
+                for x in 2..<(width-2) {
+                    total+=1
+                    if at(x,y).scopeFill { lit+=1;row+=1 }
+                }
+                if Double(row)/Double(width-4)>0.75 { filledRows+=1 }
+            }
+            return total>0 && Double(lit)/Double(total)>0.62 &&
+                Double(filledRows)/Double(height-4)>0.48
         }
         /// Selection is a solid highlighted strip, not a string of white
         /// letters. Require a broad run on at least several adjacent rows.
@@ -58,7 +71,7 @@ enum LiveSearchVisual {
             for y in 0..<height {
                 var start:Int?=nil,runs:[ClosedRange<Int>]=[]
                 for x in 0...width {
-                    if x<width,at(x,y).neutralBright { if start==nil { start=x } }
+                    if x<width,at(x,y).selectedFill { if start==nil { start=x } }
                     else if let s=start { if x-s>=minWidth { runs.append(s...(x-1)) };start=nil }
                 }
                 if !runs.isEmpty && (previous.isEmpty || runs.contains(where: { r in previous.contains(where: { $0.overlaps(r) }) })) {
@@ -146,7 +159,7 @@ enum LiveSearchVisual {
         let crop=CGRect(x:width*0.53,y:height*0.27,width:width*0.47,height:height*0.57)
         guard let field=SearchVisualEvidence.locate(read(image,rect:crop),width:width,height:height),
               let badge=Pixels(image,rect:field.all.insetBy(dx:-field.glyphHeight*0.24,dy:-field.glyphHeight*0.25)),
-              badge.blueFraction>0.27 else { return nil }
+              badge.scopeFilled else { return nil }
         return .init(image:image,windowID:w.windowID,field:field,stamp:stamp)
     }
 

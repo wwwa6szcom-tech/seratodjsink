@@ -32,6 +32,20 @@ private struct NativeSkinReport: Decodable, Sendable {
     let stockInitializationSupported: Bool?
     let nativePlatterTextColor: Bool?
     let nativePlatterPointerColor: Bool?
+    let cacheCount: Int?
+    let referenceCacheCount: Int?
+    let orphanImageCount: Int?
+    let stockInitializationReason: String?
+    let profileStockSaved: Bool?
+    let profilePreparedSaved: Bool?
+    let profileState: String?
+    let profileTargetCount: Int?
+    let profileCanCaptureStock: Bool?
+    let profileCanCapturePrepared: Bool?
+    let profileCanActivate: Bool?
+    let profileCanRestore: Bool?
+    let profilePending: Bool?
+    let profileMessage: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, message, prepared, background, platter, version
@@ -44,6 +58,12 @@ private struct NativeSkinReport: Decodable, Sendable {
         case diagnosisCode = "diagnosis_code", repairAvailable = "repair_available", repairAction = "repair_action"
         case stockInitializationSupported = "stock_initialization_supported"
         case nativePlatterTextColor = "native_platter_text_color", nativePlatterPointerColor = "native_platter_pointer_color"
+        case cacheCount = "cache_count", referenceCacheCount = "reference_cache_count", orphanImageCount = "orphan_image_count"
+        case stockInitializationReason = "stock_initialization_reason"
+        case profileStockSaved="profile_stock_saved",profilePreparedSaved="profile_prepared_saved",profileState="profile_state"
+        case profileTargetCount="profile_target_count",profileCanCaptureStock="profile_can_capture_stock"
+        case profileCanCapturePrepared="profile_can_capture_prepared",profileCanActivate="profile_can_activate"
+        case profileCanRestore="profile_can_restore",profilePending="profile_pending",profileMessage="profile_message"
     }
 }
 
@@ -52,10 +72,21 @@ private enum NativeSkinAction: Sendable {
     case apply(background: Data?, upper: Double, lower: Double, width: Int?, height: Int?, platter: PlatterAsset?)
     case restore
     case repair
+    case profileCaptureStock
+    case profileCapturePrepared
+    case profileActivate
+    case profileRestore
+    case profileRecover
 
     var writesAssets: Bool {
         if case .inspect = self { return false }
         return true
+    }
+    var changesDisplay:Bool {
+        switch self {
+        case .inspect,.profileCaptureStock,.profileCapturePrepared:return false
+        default:return true
+        }
     }
 }
 
@@ -74,6 +105,11 @@ private enum NativeSkinCLI {
             arguments.append("restore")
         case .repair:
             arguments.append("repair")
+        case .profileCaptureStock: arguments += ["profile-capture-stock","--confirmed"]
+        case .profileCapturePrepared: arguments += ["profile-capture-prepared","--confirmed"]
+        case .profileActivate: arguments += ["profile-activate","--confirmed"]
+        case .profileRestore: arguments += ["profile-restore","--confirmed"]
+        case .profileRecover: arguments += ["profile-recover","--confirmed"]
         case let .apply(background, upper, lower, width, height, platter):
             guard background != nil || platter != nil else { throw NativeSkinCLIError.invalidReport }
             let directory = FileManager.default.temporaryDirectory
@@ -202,7 +238,7 @@ private final class NativeSkinController: ObservableObject {
                     self.result = response.message
                     if case .repair = action {
                         if initialRepairAction != "snapshot" { self.restartPending = true }
-                    } else if action.writesAssets { self.restartPending = true }
+                    } else if action.changesDisplay { self.restartPending = true }
                 } else {
                     self.error = response.message
                 }
@@ -568,6 +604,15 @@ struct NativeSkinPanel: View {
                     Text(diagnosisLabel(code)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
             }
+            if let total=controller.report?.cacheCount,let referenced=controller.report?.referenceCacheCount {
+                Text(t("已检测 \(total) 个界面缓存 · \(referenced) 个包含有效图片引用", "Inspected \(total) UI cache files · \(referenced) contain verified image references"))
+                    .font(.caption.monospacedDigit()).foregroundStyle(referenced>0 ? Color.green : Color.orange)
+                if let orphan=controller.report?.orphanImageCount,orphan>0 {
+                    Text(t("另有 \(orphan) 张残留图片未被当前界面引用，不会替换。","\(orphan) leftover images are not referenced; they will not be replaced."))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            localProfilePanel
             Text(t("仅修复本工具可核验的准备布局图片：未初始化或外部改动的布局不会自动覆盖。",
                    "Repair only verifies prepared image references and trusted DJ NB backups. Stock or foreign changes are never overwritten."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -598,6 +643,45 @@ struct NativeSkinPanel: View {
                     .font(.caption).foregroundStyle(.orange)
             }
         }.padding(12).background(panel, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var localProfilePanel: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Label(t("一次性本机皮肤配置","One-time local skin profile"),systemImage:"archivebox")
+                .font(.subheadline.weight(.semibold))
+            Text(t("首次保存官方状态与已生效配置。之后 DJ NB 直接更换图片，已捕获的引用布局可在同一台 Mac、同一版 Serato 上切换，无需每次打开 SSkin。",
+                   "Capture the stock and working local states once. Then DJ NB can replace images and switch the captured references on the same Mac and Serato build without reopening SSkin."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack(spacing:12) {
+                capability(t("默认引用备份","Stock reference backup"),controller.report?.profileStockSaved==true)
+                capability(t("本机配置已保存","Local profile saved"),controller.report?.profilePreparedSaved==true)
+                if let count=controller.report?.profileTargetCount,count>0 {
+                    Text(t("\(count) 个已验证引用缓存","\(count) verified reference caches")).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button(t("1. 保存官方状态","1. Capture stock")) { confirm(.profileCaptureStock) }
+                    .buttonStyle(.bordered).disabled(controller.busy || controller.blocked || controller.report?.profileCanCaptureStock != true)
+                Button(t("2. 保存已生效配置","2. Capture working profile")) { confirm(.profileCapturePrepared) }
+                    .buttonStyle(.bordered).disabled(controller.busy || controller.blocked || controller.report?.profileCanCapturePrepared != true)
+            }
+            HStack {
+                Button(t("启用本机配置","Enable local profile")) { confirm(.profileActivate) }
+                    .buttonStyle(.borderedProminent).tint(red).disabled(controller.busy || controller.blocked || controller.report?.profileCanActivate != true)
+                Button(t("还原原始引用","Restore original references")) { confirm(.profileRestore) }
+                    .buttonStyle(.bordered).disabled(controller.busy || controller.blocked || controller.report?.profileCanRestore != true)
+                if controller.report?.profilePending==true {
+                    Button(t("恢复中断事务","Recover transaction")) { confirm(.profileRecover) }
+                        .buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
+                }
+            }
+            if let message=controller.report?.profileMessage,!message.isEmpty {
+                Text(message).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+            Text(t("只备份本机实际加载的已验证引用缓存，不导入外部缓存、不修改签名应用或绕过 Qt 校验。初次建立原生引用仍需一次准备；其他未验证的主题色等不属于此还原范围。",
+                   "Only snapshot locally active verified reference caches. No foreign cache import, app bundle changes or validation bypass. First-time reference preparation is still required; unverified accent and other assets are outside this restore scope."))
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }.padding(10).background(Color.white.opacity(0.035),in:RoundedRectangle(cornerRadius:7))
     }
 
     private func capability(_ title: String, _ available: Bool) -> some View {
@@ -635,10 +719,14 @@ struct NativeSkinPanel: View {
     private func confirm(_ action: NativeSkinAction) {
         controller.refreshProcesses()
         guard !controller.busy, !controller.blocked else { return }
-        if case .repair = action {
-            guard controller.report?.repairAvailable == true else { return }
-        } else {
-            guard controller.prepared else { return }
+        switch action {
+        case .repair: guard controller.report?.repairAvailable == true else { return }
+        case .profileCaptureStock: guard controller.report?.profileCanCaptureStock == true else { return }
+        case .profileCapturePrepared: guard controller.report?.profileCanCapturePrepared == true else { return }
+        case .profileActivate: guard controller.report?.profileCanActivate == true else { return }
+        case .profileRestore: guard controller.report?.profileCanRestore == true else { return }
+        case .profileRecover: guard controller.report?.profilePending == true else { return }
+        default: guard controller.prepared else { return }
         }
         pending = action
         confirmation = true
@@ -668,6 +756,20 @@ struct NativeSkinPanel: View {
         case .some(.restore):
             return t("恢复本工具备份的准备布局图片，不恢复出厂资源，不撤销第三方准备步骤。",
                      "Restore prepared images backed up by this tool; does not restore factory resources or undo third-party preparation.")
+        case .some(.profileCaptureStock):
+            return t("确认当前 Serato 是官方默认皮肤且已经退出？仅保存本机原始界面缓存，不修改 Serato。",
+                     "Confirm stock Serato appearance and that it has quit? Save the local stock cache only; no changes to Serato.")
+        case .some(.profileCapturePrepared):
+            return t("确认你刚刚亲眼看到本机皮肤背景和唱盘已经正常生效，并退出 Serato 与准备工具？仅保存已生效的本机引用及其图片，用于本机以后独立切换，不会打包或导出第三方缓存。",
+                     "Confirm you actually saw the working background/platter on this Mac and quit Serato and the preparation tool? Capture the local verified references and images only, for local switching; no cache distribution.")
+        case .some(.profileActivate):
+            return t("启用本机之前验证并保存的图片引用缓存。仅在相同安装与已知哈希匹配时恢复精确备份；不改 Serato 应用、不绕过 Qt 的检查。重新打开 Serato 后检查显示。",
+                     "Restore the exact locally captured reference cache only on this matching build and known source hashes. No app bundle changes or Qt bypass; reopen Serato and verify.")
+        case .some(.profileRestore):
+            return t("还原保存的原始引用缓存，仅恢复已核验的图片引用范围，不保证还原其他工具修改的全部主题色。当前图片原文件与备份保留。",
+                     "Restore the original verified reference cache scope, not unrelated accent changes. Existing image files and backups are preserved.")
+        case .some(.profileRecover):
+            return t("确认使用本机事务记录安全恢复中断的引用配置切换？不会覆盖未知外部修改。","Recover a locally recorded interrupted profile switch? Unknown foreign changes are not overwritten.")
         case .some(.repair):
             switch controller.report?.repairAction {
             case "snapshot":

@@ -1,6 +1,6 @@
 """Read-only library discovery and resumable local index for the native UI."""
 from __future__ import annotations
-import argparse, fcntl, hashlib, json, os, sqlite3, stat, sys, tempfile, time
+import argparse, fcntl, hashlib, json, math, os, sqlite3, stat, sys, tempfile, time
 from pathlib import Path
 from dataclasses import replace
 from urllib.parse import urlparse, unquote
@@ -209,6 +209,27 @@ class Importer:
     def active_paths(self):
         if not self.snapshot.exists(): return None
         return set(json.loads(self.snapshot.read_text())["paths"])
+    def recent_file_births(self,days=15,now=None):
+        """Only return actual cached filesystem creation times for the same
+        authorized Serato index. Never use mtime/ctime as a download date.
+        The background verifier collects these only when Serato is closed.
+        """
+        now=time.time() if now is None else now
+        if days!=15 or not math.isfinite(now): return {}
+        try:
+            info=json.loads(self.snapshot.read_text())
+            saved=json.loads(self.availability.read_text())
+            if (not info.get("signature") or saved.get("signature")!=info["signature"]
+                    or saved.get("roots")!=sorted(map(str,self.roots()))):
+                return {}
+            active=set(info["paths"])
+            result={}
+            for p,value in saved.get("file_births",{}).items():
+                if (p in active and isinstance(value,(int,float)) and not isinstance(value,bool)
+                        and math.isfinite(value) and now-days*86400<=value<=now):
+                    result[p]=float(value)
+            return result
+        except (OSError,ValueError,TypeError,AttributeError,KeyError): return {}
     def status(self,tracks=None,roots=None,**kw):
         tracks=self.store.load() if tracks is None else tracks
         roots=self.roots() if roots is None else roots
@@ -275,8 +296,15 @@ class Importer:
             return {**result,"state":"authorization_required"}
         available=unavailable=0
         signature=path_signature(active)
+        births={}; now=time.time()
         for i,p in enumerate(sorted(active)):
-            if safe_stat(p,roots): available+=1
+            st=safe_stat(p,roots)
+            if st:
+                available+=1
+                birth=getattr(st,"st_birthtime",None)
+                if (isinstance(birth,(int,float)) and math.isfinite(birth)
+                        and now-15*86400<=birth<=now):
+                    births[p]=float(birth)
             else: unavailable+=1
             # Yield periodically during large libraries to keep live decks fluid.
             if i and i%128==0: time.sleep(0.015)
@@ -286,9 +314,9 @@ class Importer:
             return {**result,"ok":False,"state":"verification_stale"}
         checked=dict(signature=signature,roots=sorted(map(str,roots)),
                      available_count=available,file_unavailable_count=unavailable,
-                     verified_count=available+unavailable,verified_at=time.time())
+                     verified_count=available+unavailable,verified_at=time.time(),file_births=births)
         atomic_json(self.availability,checked)
-        return {**result,**{k:v for k,v in checked.items() if k not in ("signature","roots")}}
+        return {**result,**{k:v for k,v in checked.items() if k not in ("signature","roots","file_births")}}
     def analyze(self,limit):
         from .audio import LocalGenreModel,bundled_model,analyze,analyze_ai
         if not 1<=limit<=100: raise ValueError("分析批次须为 1–100 首")

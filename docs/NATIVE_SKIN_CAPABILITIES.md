@@ -52,7 +52,7 @@ retained after restore. If external changes or loss of the prepared reference
 prevent recovery, the adapter must report that it cannot safely overwrite
 those files rather than force a restore.
 
-No code in this path modifies Serato's executable, app bundle, QML cache,
+The image-only path does not modify Serato's executable, app bundle, QML cache,
 license, music library, track metadata, track DJ colour labels, key, cue points,
 or playback. This scope deliberately avoids claiming global native colour
 changes or a full factory-restoration capability that have not been validated.
@@ -121,3 +121,26 @@ demonstrating both native rendering and full safe restoration. On the
 current evidence no such hook is established. The project therefore reports
 this state honestly rather than mislabelling a preview, old prepared PNG,
 or existing cache as an independently initialized skin.
+
+
+## 0.3.5 local captured-state profile (hardware test pending)
+
+The profile is separate from the image adapter. Capture a visually confirmed
+stock installation with both applications closed, then prepare once with the
+existing tool and visually verify the wallpaper and shared platter. Quit both
+applications and explicitly capture the working local profile. Only exact
+stock/prepared bytes for up to two verified active reference anchors can be
+restored, on the same signed 4.0.0.2697 installation, same machine and matching
+runtime identity. Each transition verifies original hashes and journals its
+writes; no unknown external changes are overwritten. Ordinary unrelated cache
+regeneration is not included. There is no cache import/export, seed, compiled
+code manipulation or validator bypass. The profile is local, not shared in
+the installer. It does not guarantee factory accent colors or fresh stock
+initialization. On hardware, verify both activation and restoration, including
+after normal restart; stop if validation fails.
+
+CLI profile commands (explicit confirmation required):
+`profile-capture-stock --confirmed`, `profile-capture-prepared --confirmed`,
+`profile-activate --confirmed`, `profile-restore --confirmed`,
+`profile-recover --confirmed`. Inspect includes the separate profile
+capability flags, and matching prepared profiles isolate PNG backups.

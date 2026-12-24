@@ -17,9 +17,17 @@ struct LiveMatch: Decodable, Identifiable, Equatable, Sendable {
     let score: Int
     let reason: String
     let audioSimilarity: Double?
+    let historyCount: Int?
+    let lastTransitionAt: Double?
+    let addedAt: Double?
+    let addedSource: String?
+    let playCount: Int?
+    let lastPlayedAt: Double?
     enum CodingKeys: String, CodingKey {
         case id,title,artist,bpm,key,genre,score,reason
         case audioSimilarity="audio_similarity"
+        case historyCount="history_count",lastTransitionAt="last_transition_at"
+        case addedAt="added_at",addedSource="added_source",playCount="play_count",lastPlayedAt="last_played_at"
     }
 }
 
@@ -29,9 +37,36 @@ private struct LiveLibraryReport: Decodable, Sendable {
     let audioCount: Int
     let state: String
     let matches: [LiveMatch]
+    let habits: [LiveMatch]?
+    let newTracks: [LiveMatch]?
+    let dormant: [LiveMatch]?
+    let sessionPlayedCount: Int?
+    let historyState: String?
     enum CodingKeys: String,CodingKey {
         case ok,count,state,matches
         case audioCount="audio_count"
+        case habits,newTracks="new_tracks",dormant,sessionPlayedCount="session_played_count",historyState="history_state"
+    }
+}
+
+enum LiveCategory: String, CaseIterable, Identifiable, Sendable {
+    case ai,habits,new,dormant
+    var id: String { rawValue }
+    func label(_ english:Bool)->String {
+        switch self {
+        case .ai: return english ? "AI picks" : "AI 推荐"
+        case .habits: return english ? "Frequent transitions" : "常接歌曲"
+        case .new: return english ? "New · 15 days" : "新歌"
+        case .dormant: return english ? "Long unplayed" : "久未播放"
+        }
+    }
+    func explanation(_ english:Bool)->String {
+        switch self {
+        case .ai:return english ? "Tempo, key, style, energy and local audio evidence" : "BPM、调性、风格、能量和已分析音频综合排序"
+        case .habits:return english ? "Earlier adjacent tracks in the same completed session, following this track" : "当前基准后曾经相邻的历史曲目，按接歌方向和次数排序"
+        case .new:return english ? "Verified additions in Serato or on this Mac within the last 15 days" : "最近 15 天加入 Serato 或创建的已授权音乐文件（文件时间非演出核验）"
+        case .dormant:return english ? "Previously played tracks with verified last-play dates and counts" : "至少 30 天未有播放历史的曾播曲目，结合 Serato 次数和最后记录日期"
+        }
     }
 }
 
@@ -75,7 +110,7 @@ enum LiveWorker {
         env["PYTHONDONTWRITEBYTECODE"]="1"
         env["HF_HUB_OFFLINE"]="1"
         env["TRANSFORMERS_OFFLINE"]="1"
-        if arguments.first=="--live-recommend" {
+        if arguments.first=="--live-recommend" || arguments.first=="--live-server" {
             // Small, bounded vector operations on a single worker during DJ
             // playback; don't let BLAS reserve every core on Apple Silicon.
             for key in ["OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","VECLIB_MAXIMUM_THREADS","NUMEXPR_NUM_THREADS"] {
@@ -106,7 +141,7 @@ enum LiveWorker {
         if payload.decks.contains(where:{$0.loaded && ($0.eventID==nil || $0.loadedAt==nil)}) { return nil }
         let decks=payload.decks.sorted{$0.number<$1.number}.map { row in
             LiveDeck(number:row.number,title:row.title,artist:row.artist,
-                transport:row.loaded ? .unknown : .stopped,bpm:row.bpm,
+                transport:row.loaded ? .unknown : .stopped,bpm:row.bpm,key:row.key,
                 identityVerified:row.loaded && !row.title.isEmpty && (!row.artist.isEmpty || !row.portableID.isEmpty),
                 isEmptyVerified:!row.loaded,isLoadedVerified:row.loaded,
                 portableID:row.loaded && !row.portableID.isEmpty ? row.portableID : nil,
@@ -117,7 +152,16 @@ enum LiveWorker {
                      databaseSessionID:sid,lastLoadedNumber:payload.lastLoaded)
     }
 
-    fileprivate static func query(_ deck: LiveDeck?, mode: LiveMode) throws -> LiveLibraryReport {
+    fileprivate static func prewarm(sessionID:Int64,token:UInt64) {
+        // Both native DB decks must be verified empty before the model calls
+        // this; low-priority process warms only metadata. Failure is optional.
+        let result:LiveLibraryReport?=try? LiveRecommendationProcess.shared.query(
+            arguments:["--status","--prepare-categories","--current-session-id=\(sessionID)"],
+            token:token,as:LiveLibraryReport.self)
+        _=result
+    }
+
+    fileprivate static func query(_ deck: LiveDeck?, mode: LiveMode, avoidRepeats:Bool=true, residentToken:UInt64, currentSessionID:Int64?=nil, browseCategories:Bool=false) throws -> LiveLibraryReport {
         var arguments=["--live-recommend"]
         if let deck {
             arguments += ["--title=\(deck.title)", "--artist=\(deck.artist)", "--mode=\(mode.rawValue)"]
@@ -126,7 +170,23 @@ enum LiveWorker {
                 arguments.append("--reference-portable-id=\(portable)")
             }
             if deck.fromVisual { arguments.append("--allow-ellipsized-ocr") }
-        } else { arguments.append("--status") }
+        } else {
+            arguments.append("--status")
+            if browseCategories { arguments.append("--browse-categories") }
+        }
+        if !avoidRepeats { arguments.append("--include-played") }
+        if let currentSessionID { arguments.append("--current-session-id=\(currentSessionID)") }
+        if deck != nil || browseCategories {
+            do {
+                return try LiveRecommendationProcess.shared.query(arguments:Array(arguments.dropFirst()),token:residentToken,as:LiveLibraryReport.self)
+            } catch LiveRecommendationProcess.Failure.cancelled {
+                throw LiveRecommendationProcess.Failure.cancelled
+            } catch {
+                guard LiveRecommendationProcess.shared.stillCurrent(residentToken) else { throw LiveRecommendationProcess.Failure.cancelled }
+                // Retry once via the existing one-shot worker if the local
+                // demand-only helper has exited or index generation changed.
+            }
+        }
         let process=try child(arguments:arguments)
         let stdout=Pipe()
         process.standardOutput=stdout
@@ -164,6 +224,49 @@ final class LiveSessionModel: ObservableObject {
     @Published private(set) var referenceStale=false
     @Published private(set) var manualDeck:Int?
     @Published private(set) var matches: [LiveMatch]=[]
+    @Published private(set) var habitMatches: [LiveMatch]=[]
+    @Published private(set) var newMatches: [LiveMatch]=[]
+    @Published private(set) var dormantMatches: [LiveMatch]=[]
+    @Published private(set) var sessionPlayedCount:Int?
+    @Published private(set) var historyState:String?
+    @Published var selectedCategory:LiveCategory = .ai {
+        didSet {
+            // New/long-unplayed can be browsed even before a track is
+            // loaded. Changing tabs with a reference uses shared results.
+            if oldValue != selectedCategory && referenceDeck==nil && browsesWithoutDeck {
+                queryCurrent(force:true)
+            }
+        }
+    }
+    private var browsesWithoutDeck:Bool {
+        selectedCategory == .new || selectedCategory == .dormant
+    }
+    @Published var avoidRepeats=true { didSet { if oldValue != avoidRepeats { queryCurrent(force:true) } } }
+    var displayMatches:[LiveMatch] {
+        switch selectedCategory {
+        case .ai:return matches
+        case .habits:return habitMatches
+        case .new:return newMatches
+        case .dormant:return dormantMatches
+        }
+    }
+    func emptyCategoryText(_ english:Bool)->String {
+        if referenceDeck==nil && !browsesWithoutDeck { return english ? "Waiting for verified deck" : "等待确认当前唱盘" }
+        if queryInFlight { return english ? "Matching library…" : "正在匹配曲库…" }
+        if selectedCategory != .ai,let historyState,historyState != "ready" {
+            return english ? "History / date metadata not verified yet" : "历史或日期资料暂未核验"
+        }
+        switch selectedCategory {
+        case .ai:return recommendationStatus
+        case .habits:return english ? "No verified adjacent history for this track" : "暂无此曲真实的历史接歌记录"
+        case .new:return english ? "No verified available additions in the last 15 days" : "暂无符合近 15 天条件的可用新歌"
+        case .dormant:return english ? "No verified long-unplayed matches" : "暂无符合条件的久未播放歌曲"
+        }
+    }
+    private func clearMatches() {
+        matches=[];habitMatches=[];newMatches=[];dormantMatches=[]
+        sessionPlayedCount=nil;historyState=nil
+    }
     @Published private(set) var libraryCount=0
     @Published private(set) var audioCount=0
     @Published private(set) var status="未开始实时识别 / Live detection off"
@@ -191,6 +294,7 @@ final class LiveSessionModel: ObservableObject {
     private var visualPollInFlight=false
     private var visualCache:(report:LiveDeckReport,signature:String,date:Date)?
     private var databaseSessionID:Int64?
+    private var prewarmedSession:String?
     private var generation=UUID()
     private var queryGeneration=UUID()
     private var queryInFlight=false
@@ -259,7 +363,7 @@ final class LiveSessionModel: ObservableObject {
         guard !preparationRunning else { return }
         // The direct importer already sends authoritative counts; status-only
         // re-reads are unnecessary when a usable index is present.
-        if referenceDeck==nil && libraryCount>0 { return }
+        if referenceDeck==nil && libraryCount>0 && !browsesWithoutDeck { return }
         queryCurrent(force:true)
     }
 
@@ -362,9 +466,11 @@ final class LiveSessionModel: ObservableObject {
                             self.knownDecks[value.number]=(value,now)
                         }
                         if self.referenceDeck != nil { self.lastReferenceAt=now }
+                        self.warmEmptyDecks(database)
                         return
                     }
                     self.consume(database)
+                    self.warmEmptyDecks(database)
                     return
                 }
                 if needsFallback { self.lastFallbackProbe=Date() }
@@ -386,6 +492,17 @@ final class LiveSessionModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func warmEmptyDecks(_ database:LiveDeckReport) {
+        guard database.databaseVerified,database.decks.allSatisfy({$0.isEmptyVerified}),
+              let sid=database.databaseSessionID,let session=database.session,
+              !queryInFlight,libraryCount>0 else { return }
+        let marker=session+"|"+String(sid)
+        guard prewarmedSession != marker else { return }
+        prewarmedSession=marker
+        let token=LiveRecommendationProcess.shared.lifecycleToken()
+        io.async { LiveWorker.prewarm(sessionID:sid,token:token) }
     }
 
     @available(macOS 14.0,*)
@@ -456,11 +573,12 @@ final class LiveSessionModel: ObservableObject {
     }
 
     private func clearReferenceState() {
-        activeDeck=nil;referenceDeck=nil;referenceStale=false;latestIdentity=nil;matches=[]
+        LiveRecommendationProcess.shared.stop()
+        activeDeck=nil;referenceDeck=nil;referenceStale=false;latestIdentity=nil;clearMatches()
         referenceLabel="等待唱盘 / Waiting for deck"
         queryGeneration=UUID();queryPending=false;retryAfter=nil
         knownDecks=[:];lastReport=nil;lastReferenceAt=nil;manualDeck=nil;tracker.reset()
-        sessionToken=nil;databaseSessionID=nil;visualCache=nil
+        sessionToken=nil;databaseSessionID=nil;visualCache=nil;prewarmedSession=nil
     }
 
     func selectReferenceDeck(_ number:Int?) {
@@ -559,8 +677,10 @@ final class LiveSessionModel: ObservableObject {
                 queryGeneration=UUID();queryPending=false
                 return
             }
-            if latestIdentity != nil || !matches.isEmpty { queryGeneration=UUID();matches=[];latestIdentity=nil;queryPending=false }
+            let hadReference=latestIdentity != nil || !matches.isEmpty || !habitMatches.isEmpty
+            if hadReference { queryGeneration=UUID();clearMatches();latestIdentity=nil;queryPending=false }
             referenceDeck=nil;referenceStale=false;lastReferenceAt=nil
+            if hadReference && browsesWithoutDeck { queryCurrent(force:true) }
             referenceLabel="请选择已确认的唱盘 / Select a verified deck"
             recommendationStatus="等待确认歌曲，或手动选择已载入唱盘 / Waiting for verified header or manual deck selection"
             return
@@ -572,7 +692,7 @@ final class LiveSessionModel: ObservableObject {
         let identity="\(a.number)|\(a.identity ?? "")|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
         if latestIdentity != identity {
             latestIdentity=identity
-            matches=[]
+            clearMatches()
             queryCurrent(force:true)
         } else if wasStale {
             if matches.isEmpty { queryCurrent(force:true) }
@@ -595,28 +715,42 @@ final class LiveSessionModel: ObservableObject {
         queryGeneration=token
         let deck=referenceDeck
         let currentMode=mode
+        let currentAvoidRepeats=avoidRepeats
+        let currentSessionID=databaseSessionID
+        let browseCategories=deck==nil && browsesWithoutDeck
+        let residentToken=LiveRecommendationProcess.shared.lifecycleToken()
         let identityAtRequest=latestIdentity
         if deck != nil {
             recommendationStatus="正在匹配 Serato 曲库 / Matching Serato library"
         }
         io.async { [weak self] in
-            let result=Result { try LiveWorker.query(deck,mode:currentMode) }
+            let result=Result { try LiveWorker.query(deck,mode:currentMode,avoidRepeats:currentAvoidRepeats,residentToken:residentToken,currentSessionID:currentSessionID,browseCategories:browseCategories) }
             Task { @MainActor in
                 guard let self else { return }
                 self.queryInFlight=false
                 if self.queryGeneration==token && !self.preparationRunning {
                     switch result {
-                    case .failure: self.recommendationStatus="本地分析服务不可用，请检查完整安装包 / Local engine unavailable"; self.matches=[]; self.retryAfter=Date().addingTimeInterval(30)
+                    case .failure: self.recommendationStatus="本地分析服务不可用，请检查完整安装包 / Local engine unavailable"; self.clearMatches(); self.retryAfter=Date().addingTimeInterval(30)
                     case .success(let report):
                         self.libraryCount=report.count
                         self.audioCount=report.audioCount
                         // Status-only output cannot populate a live list.
                         if deck != nil, self.latestIdentity==identityAtRequest, self.referenceDeck != nil,!self.referenceStale {
                             self.matches=report.ok ? report.matches : []
+                            self.habitMatches=report.ok ? report.habits ?? [] : []
+                            self.newMatches=report.ok ? report.newTracks ?? [] : []
+                            self.dormantMatches=report.ok ? report.dormant ?? [] : []
+                            self.sessionPlayedCount=report.sessionPlayedCount
+                            self.historyState=report.historyState
                             self.recommendationStatus=self.describe(report.state)
                             if ["not_indexed","cache_error","stale_reference"].contains(report.state) {
                                 self.retryAfter=Date().addingTimeInterval(30)
                             }
+                        } else if browseCategories && self.referenceDeck==nil && !self.referenceStale {
+                            self.newMatches=report.ok ? report.newTracks ?? [] : []
+                            self.dormantMatches=report.ok ? report.dormant ?? [] : []
+                            self.sessionPlayedCount=report.sessionPlayedCount
+                            self.historyState=report.historyState
                         } else if report.count==0 {
                             self.recommendationStatus="本地曲库为空，请先准备音乐 / Local library is empty"
                         }
@@ -641,7 +775,9 @@ final class LiveSessionModel: ObservableObject {
 
     func copyAndSearch(_ track: LiveMatch, fromOverlay: Bool) {
         // Ensure stale on-screen actions cannot act on a previous generation.
-        guard referenceDeck != nil,!referenceStale,matches.contains(track),!preparationRunning else {
+        guard !referenceStale,(referenceDeck != nil || (browsesWithoutDeck && latestIdentity==nil)),
+              (matches.contains(track) || habitMatches.contains(track) || newMatches.contains(track) || dormantMatches.contains(track)),
+              !preparationRunning else {
             feedback="推荐已更新，请重新选择 / Recommendation changed"; return
         }
         guard !searchInFlight else {
@@ -709,7 +845,7 @@ final class LiveSessionModel: ObservableObject {
     }
     private func resizePanel() {
         guard let p=panel else { return }
-        let size=collapsed ? NSSize(width:60,height:60) : NSSize(width:360,height:272)
+        let size=collapsed ? NSSize(width:60,height:60) : NSSize(width:360,height:320)
         let old=p.frame
         var frame=NSRect(x:old.maxX-size.width,y:old.maxY-size.height,width:size.width,height:size.height)
         if let screen=p.screen ?? NSScreen.main {

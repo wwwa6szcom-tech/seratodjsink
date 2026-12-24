@@ -12,6 +12,7 @@ struct LiveDeck: Equatable, Sendable {
     let artist: String
     let transport: Transport
     let bpm: Double?
+    let key: String
     let fromVisual: Bool
     /// Positive header identity can be verified independently of transport.
     let identityVerified: Bool
@@ -22,10 +23,10 @@ struct LiveDeck: Equatable, Sendable {
     let portableID:String?
     let loadEventID:Int64?
     let loadedAt:Double?
-    init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,
+    init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,key:String="",
          fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false,
          isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil) {
-        self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.fromVisual=fromVisual
+        self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.key=key;self.fromVisual=fromVisual
         self.identityVerified=identityVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
         self.isEmptyVerified=isEmptyVerified;self.isStale=isStale
         self.isLoadedVerified=isLoadedVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
@@ -41,12 +42,12 @@ struct LiveDeck: Equatable, Sendable {
     var identity:String? { isStale ? nil : displayIdentity }
     var knownHeader:Bool { identityVerified || isEmptyVerified || isLoadedVerified }
     func staleCopy() -> Self {
-        .init(number:number,title:title,artist:artist,transport:.unknown,bpm:bpm,
+        .init(number:number,title:title,artist:artist,transport:.unknown,bpm:bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true,
               isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt)
     }
     func withTransport(_ transport:Transport,bpm:Double?=nil)->Self {
-        .init(number:number,title:title,artist:artist,transport:transport,bpm:bpm ?? self.bpm,
+        .init(number:number,title:title,artist:artist,transport:transport,bpm:bpm ?? self.bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:isStale,
               isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt)
     }

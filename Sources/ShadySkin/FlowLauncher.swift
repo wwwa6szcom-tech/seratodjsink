@@ -332,8 +332,12 @@ private struct LiveMainPage: View {
             header
             liveStatus
             HStack(alignment:.top,spacing:12) {
+                ForEach(model.decks,id:\.number) { deck in deckCard(deck) }
+            }
+            HStack(alignment:.top,spacing:12) {
                 deckColumn
                 matchesColumn
+                transitionMemory
             }
             settings
             if !model.feedback.isEmpty {
@@ -379,7 +383,18 @@ private struct LiveMainPage: View {
 
     private var deckColumn: some View {
         VStack(alignment:.leading,spacing:13) {
-            ForEach(model.decks,id:\.number) { deck in deckCard(deck) }
+            VStack(alignment:.leading,spacing:7) {
+                Text(t("选曲分类","Track categories")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(LiveCategory.allCases) { category in
+                    Button { model.selectedCategory=category } label: {
+                        HStack(spacing:8) {
+                            Image(systemName:category == .ai ? "waveform.path" : category == .habits ? "arrow.triangle.swap" : category == .new ? "sparkles" : "clock.arrow.circlepath")
+                            Text(category.label(english)).font(.caption.weight(.semibold))
+                            Spacer()
+                        }.padding(8).background(model.selectedCategory==category ? red.opacity(0.23) : Color.clear,in:RoundedRectangle(cornerRadius:7))
+                    }.buttonStyle(.plain).help(category.explanation(english))
+                }
+            }.padding(10).background(panel,in:RoundedRectangle(cornerRadius:9))
             VStack(alignment:.leading,spacing:9) {
                 Label(t("本地曲库","Local library"),systemImage:"internaldrive").font(.headline)
                 HStack {
@@ -418,11 +433,56 @@ private struct LiveMainPage: View {
             .background(panel,in:RoundedRectangle(cornerRadius:10))
             .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(stroke))
             Spacer(minLength:0)
-        }.frame(width:275)
+        }.frame(width:215)
+    }
+
+    private var transitionMemory: some View {
+        VStack(alignment:.leading,spacing:10) {
+            Label(t("我的接歌记忆","My transition memory"),systemImage:"arrow.triangle.swap").font(.subheadline.weight(.semibold))
+            Text(t("历史相邻曲目记录","Earlier adjacent track records")).font(.caption2).foregroundStyle(.secondary)
+            if let ref=model.referenceDeck,!model.referenceStale {
+                VStack(alignment:.leading,spacing:4) {
+                    Text(t("当前基准","Reference")).font(.caption2).foregroundStyle(.secondary)
+                    Text(ref.title).font(.caption.weight(.semibold)).lineLimit(2)
+                    Text(ref.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.white.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
+                if let next=model.habitMatches.first {
+                    Image(systemName:"arrow.down").foregroundStyle(red).font(.caption).frame(maxWidth:.infinity)
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(next.title).font(.caption.weight(.semibold)).lineLimit(2)
+                        Text(next.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        if let count=next.historyCount {
+                            Text(t("曾相邻 ","Adjacent ")+String(count)+t(" 次"," times")).font(.caption.weight(.semibold)).foregroundStyle(red)
+                        }
+                        if let stamp=next.lastTransitionAt {
+                            Text(t("最近：","Last: ")+DateFormatter.localizedString(from:Date(timeIntervalSince1970:stamp),dateStyle:.short,timeStyle:.none)).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.white.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
+                    Button(t("查看全部常接歌曲","View frequent transitions")) { model.selectedCategory = .habits }
+                        .buttonStyle(.bordered).font(.caption)
+                } else {
+                    Text(t("暂无确认的历史接歌","No confirmed adjacent history")).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            if let count=model.sessionPlayedCount {
+                Label(t("本场已记录 ","Session recorded ")+String(count)+t(" 首"," tracks"),systemImage:"list.bullet").font(.caption)
+            } else {
+                Text(t("本场记录未确认","Session records unverified")).font(.caption2).foregroundStyle(.secondary)
+            }
+            Toggle(t("防重复推荐","Avoid repeats"),isOn:$model.avoidRepeats).toggleStyle(.switch).tint(red).font(.caption)
+                .help(t("仅排除本场已结束且满足历史记录条件的歌曲，不把刚载入的曲目当作已播放。","Only exclude completed qualifying history entries in this session; a loaded track is not a confirmed play."))
+            Spacer(minLength:0)
+        }.padding(12).frame(width:192).frame(maxHeight:.infinity,alignment:.topLeading)
+        .background(panel,in:RoundedRectangle(cornerRadius:10))
+        .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(stroke))
     }
 
     private var matchesColumn: some View {
         VStack(alignment:.leading,spacing:11) {
+            Picker(t("推荐分类","Category"),selection:$model.selectedCategory) {
+                ForEach(LiveCategory.allCases) { category in Text(category.label(english)).tag(category) }
+            }.pickerStyle(.segmented).labelsHidden()
             HStack {
                 Picker(t("接歌策略","Strategy"),selection:$model.mode) {
                     ForEach(LiveMode.allCases) { mode in Text(mode.label(english)).tag(mode) }
@@ -438,29 +498,33 @@ private struct LiveMainPage: View {
                 Button(t("自动基准","Automatic")) { model.selectReferenceDeck(nil) }
                     .buttonStyle(.bordered).font(.caption).disabled(model.manualDeck == nil)
             }
-            Text(text(model.recommendationStatus)).font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Text(model.selectedCategory.explanation(english)).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+                Spacer(minLength:4)
+                Text(String(model.displayMatches.count)+t(" 首 · 滚动查看"," tracks · Scroll")).font(.caption2).foregroundStyle(.secondary)
+            }
             HStack(spacing:7) {
                 Text("#").frame(width:24,alignment:.leading)
                 Text(t("歌曲 / 艺人","Track / Artist")).frame(maxWidth:.infinity,alignment:.leading)
                 Text("BPM").frame(width:47)
                 Text("Key").frame(width:42)
-                Text(t("匹配分","Fit")).frame(width:54)
+                Text(model.selectedCategory == .habits ? t("接歌次数","Uses") : t("匹配分","Fit")).frame(width:54)
                 Text(t("理由","Reason")).frame(width:145,alignment:.leading)
                 Text(t("操作","Action")).frame(width:90)
             }.font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal,8).padding(.vertical,7)
             Divider()
-            if model.matches.isEmpty {
+            if model.displayMatches.isEmpty {
                 VStack(spacing:10) {
                     Image(systemName:"waveform.circle").font(.system(size:38)).foregroundStyle(.secondary)
-                    Text(t("等待可验证的实时唱盘","Waiting for verified live deck")).font(.headline)
-                    Text(t("不会用历史记录、手动输入或演示数据替代实时状态。","No history, manual track input or demo data substitutes for real transport state."))
+                    Text(text(model.emptyCategoryText(english))).font(.headline)
+                    Text(t("不会用历史记录或演示数据替代实时状态。","History and demo data never substitute for real transport state."))
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing:5) {
-                        ForEach(Array(model.matches.enumerated()),id:\.offset){ index,match in
+                        ForEach(Array(model.displayMatches.enumerated()),id:\.offset){ index,match in
                             matchRow(index:index,match:match)
                         }
                     }
@@ -497,61 +561,52 @@ private struct LiveMainPage: View {
     private func deckCard(_ deck: LiveDeck) -> some View {
         let active=model.referenceDeck?.number==deck.number
         let transport=deck.transport
-        let color = active ? red : Color.secondary
-        let target=model.referenceDeck.map { $0.number != deck.number } ?? false
-        return VStack(alignment:.leading,spacing:10) {
-            HStack {
-                Image(systemName:transport == .playing ? "play.fill" : (transport == .stopped ? "pause.fill" : "questionmark.circle"))
-                    .foregroundStyle(transport == .playing ? Color.green : Color.secondary)
-                Text("DECK \(deck.number)").font(.headline)
-                Spacer()
-                Text(deck.isStale ? t("上次确认","Stale") : transport == .playing ? t("正在播放","Playing") : transport == .stopped ? (target ? t("待接歌","Standby") : t("暂停","Stopped")) : deck.identityVerified ? t("已载入","Loaded") : t("未验证","Unverified"))
-                    .font(.caption.weight(.semibold)).foregroundStyle(color)
-            }
-            Divider()
-            if !deck.title.isEmpty {
-                HStack(alignment:.top,spacing:11) {
-                    Image(systemName:"opticaldisc").font(.system(size:40)).foregroundStyle(color).frame(width:48,height:48)
-                    VStack(alignment:.leading,spacing:5) {
-                        Text(deck.title).font(.headline).lineLimit(2)
-                        Text(deck.artist).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                        Text(deck.bpm.map { String(format:"%.1f BPM",$0) } ?? "BPM —").font(.caption.monospacedDigit())
-                    }
-                }
-            } else {
-                HStack(spacing:12) {
-                    Image(systemName:"music.note").font(.title).foregroundStyle(.secondary).frame(width:44,height:44)
-                    Text(target ? t("等待下一首接歌","Waiting for next track") : t("暂无可确认歌曲","No verified track"))
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        let color=active ? red : Color.secondary
+        return VStack(alignment:.leading,spacing:7) {
+            HStack(spacing:7) {
+                Text("DECK \(deck.number)").font(.caption.weight(.bold))
+                    .padding(.horizontal,7).padding(.vertical,4).background(color.opacity(0.17),in:RoundedRectangle(cornerRadius:4))
+                Text(deck.isStale ? t("上次确认","Stale") : transport == .playing ? t("正在播放","Playing") : deck.isEmptyVerified ? t("空盘","Empty") : deck.isLoadedVerified ? t("已载入","Loaded") : t("未验证","Unverified"))
+                    .font(.caption2.weight(.semibold)).foregroundStyle(transport == .playing ? Color.green : Color.secondary)
+                if active { Text(t("当前基准","Reference")).font(.caption2.weight(.semibold)).foregroundStyle(red) }
+                Spacer(minLength:6)
+                if deck.identityVerified && !deck.isStale {
+                    Button(model.manualDeck==deck.number ? t("自动","Auto") : t("设为基准","Set reference")) {
+                        model.selectReferenceDeck(model.manualDeck==deck.number ? nil : deck.number)
+                    }.buttonStyle(.bordered).font(.caption2)
                 }
             }
-            if deck.identityVerified && !deck.isStale && !deck.title.isEmpty {
-                Button(model.manualDeck==deck.number ? t("恢复自动","Return to auto") : t("设为推荐基准","Set as reference")) {
-                    model.selectReferenceDeck(model.manualDeck==deck.number ? nil : deck.number)
-                }.buttonStyle(.bordered).font(.caption)
+            HStack(spacing:11) {
+                Image(systemName:"opticaldisc").font(.title2).foregroundStyle(color).frame(width:32)
+                VStack(alignment:.leading,spacing:3) {
+                    Text(deck.title.isEmpty ? t("等待确认歌曲","Waiting for track") : deck.title).font(.headline).lineLimit(1)
+                    Text(deck.artist.isEmpty ? "—" : deck.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                Text(deck.bpm.map { String(format:"%.0f BPM",$0) } ?? "BPM —").font(.subheadline.monospacedDigit().weight(.semibold)).lineLimit(1)
+                Text(deck.key.isEmpty ? "—" : deck.key).font(.caption.weight(.semibold)).padding(5).background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:5))
             }
-            if active, let other=model.decks.first(where:{ $0.number != deck.number }) {
-                Label("DECK \(deck.number) → DECK \(other.number)",systemImage:"arrow.right.circle")
-                    .font(.caption.weight(.semibold)).foregroundStyle(red)
-            }
-        }
-        .padding(14).frame(maxWidth:.infinity,alignment:.leading)
-        .background(panel,in:RoundedRectangle(cornerRadius:10))
-        .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(active ? red : stroke,lineWidth:active ? 1.5 : 1))
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+        .background(panel,in:RoundedRectangle(cornerRadius:9))
+        .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(active ? red : stroke,lineWidth:active ? 1.5 : 1))
     }
 
     private func matchRow(index:Int,match:LiveMatch)->some View {
         HStack(spacing:7) {
             Text("\(index+1)").font(.caption.monospacedDigit()).frame(width:24,alignment:.leading)
             VStack(alignment:.leading,spacing:3) {
-                Text(match.title).font(.callout.weight(.semibold)).lineLimit(1)
-                Text(match.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text(match.title).font(.callout.weight(.semibold)).lineLimit(1).help(match.title)
+                Text(match.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(match.artist)
             }.frame(maxWidth:.infinity,alignment:.leading)
             Text(match.bpm.map{String(format:"%.1f",$0)} ?? "—").font(.caption.monospacedDigit()).frame(width:47)
             Text(match.key.isEmpty ? "—" : match.key).font(.caption).frame(width:42)
             VStack(spacing:1) {
-                Text("\(match.score)").font(.headline.monospacedDigit()).foregroundStyle(red)
-                Text(match.audioSimilarity == nil ? t("规则","Rules") : "AI").font(.caption2).foregroundStyle(.secondary)
+                if model.selectedCategory == .habits,let count=match.historyCount {
+                    Text("\(count)").font(.headline.monospacedDigit()).foregroundStyle(red)
+                    Text(t("曾接","History")).font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Text(match.score>0 ? String(match.score) : "—").font(.headline.monospacedDigit()).foregroundStyle(red)
+                    Text(match.score==0 ? t("待试听","Audition") : match.audioSimilarity == nil ? t("规则","Rules") : "AI").font(.caption2).foregroundStyle(.secondary)
+                }
             }.frame(width:54)
             Text(match.reason).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                 .frame(width:145,alignment:.leading).help(match.reason)

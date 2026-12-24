@@ -102,7 +102,7 @@ env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:
 # No prepared Serato asset layout is expected on a CI machine.
 SKIN_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
   "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" --native-skin inspect || true)"
-"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert isinstance(v.get("ok"),bool); assert v.get("prepared") is False; print("Prepared-skin probe: safe unsupported result")' "$SKIN_PROBE"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert isinstance(v.get("ok"),bool); assert v.get("prepared") is False; assert isinstance(v.get("profile_state"),str); print("Prepared-skin probe: safe unsupported result")' "$SKIN_PROBE"
 # Exercise the real frozen recommendation bridge without loading Serato or a GUI.
 LIVE_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
   "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" --live-recommend --status)"
@@ -125,15 +125,19 @@ a=home/"test-music/reference.wav"; b=home/"test-music/candidate.wav"
 a.touch(); b.touch()
 with sqlite3.connect(db) as con:
     con.executescript("""
-    CREATE TABLE asset(id INTEGER PRIMARY KEY,location_id INTEGER,portable_id TEXT,file_name TEXT,name TEXT,artist TEXT,bpm REAL,key TEXT,genre TEXT,file_size INTEGER,is_missing INTEGER,type TEXT);
+    CREATE TABLE asset(id INTEGER PRIMARY KEY,location_id INTEGER,portable_id TEXT,file_name TEXT,name TEXT,artist TEXT,bpm REAL,key TEXT,genre TEXT,file_size INTEGER,is_missing INTEGER,type TEXT,time_added INTEGER,dj_play_count INTEGER);
     CREATE TABLE history_session(id INTEGER PRIMARY KEY,start_time INTEGER,end_time INTEGER);
     CREATE TABLE history_entry(id INTEGER PRIMARY KEY,session_id INTEGER,asset_id INTEGER,deck TEXT,start_time INTEGER,end_time INTEGER,played INTEGER,name TEXT,artist TEXT,portable_id TEXT,bpm REAL,key TEXT);
     """)
-    con.executemany("INSERT INTO asset VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",[
-        (1,1,str(a),a.name,"Fixture Current","Fixture Artist",80,"7A","Hip Hop",0,0,"audio"),
-        (2,1,str(b),b.name,"Fixture Candidate","Fixture Artist B",81,"7A","Hip Hop",0,0,"audio")])
-    con.execute("INSERT INTO history_session VALUES(1,?,-1)",(stamp,))
-    con.execute("INSERT INTO history_entry VALUES(1,1,1,'1',?,-1,1,'Fixture Current','Fixture Artist',?,80,'7A')",(stamp,str(a)))
+    con.executemany("INSERT INTO asset VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",[
+        (1,1,str(a),a.name,"Fixture Current","Fixture Artist",80,"7A","Hip Hop",0,0,"audio",stamp-86400*365,10),
+        (2,1,str(b),b.name,"Fixture Candidate","Fixture Artist B",81,"7A","Hip Hop",0,0,"audio",stamp-3600,2)])
+    old=stamp-86400*40
+    con.execute("INSERT INTO history_session VALUES(1,?,?)",(old,old+500))
+    con.execute("INSERT INTO history_entry VALUES(1,1,1,'1',?,?,1,'Fixture Current','Fixture Artist',?,80,'7A')",(old+10,old+110,str(a)))
+    con.execute("INSERT INTO history_entry VALUES(2,1,2,'2',?,?,1,'Fixture Candidate','Fixture Artist B',?,81,'7A')",(old+80,old+200,str(b)))
+    con.execute("INSERT INTO history_session VALUES(2,?,-1)",(stamp,))
+    con.execute("INSERT INTO history_entry VALUES(3,2,1,'1',?,-1,1,'Fixture Current','Fixture Artist',?,80,'7A')",(stamp,str(a)))
 PY_FIXTURE
 LIBRARY_AUTH="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import authorize --root "$SMOKE_HOME/test-music")"
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and len(v["roots"])==1' "$LIBRARY_AUTH"
@@ -143,6 +147,31 @@ DECK_REPORT="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TM
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["last_loaded"]==1 and v["decks"][0]["title"]=="Fixture Current" and v["decks"][1]["loaded"] is False; print("Current session probe: loaded deck and empty deck verified")' "$DECK_REPORT"
 MATCH_REPORT="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --live-recommend --title="Fixture Current" --artist="Fixture Artist" --reference-portable-id="$SMOKE_HOME/test-music/reference.wav" --no-history)"
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["state"]=="ready" and v["matches"][0]["title"]=="Fixture Candidate"; print("Integrated recommendation probe: current-session identity to metadata-only match")' "$MATCH_REPORT"
+# Verify availability separately and exercise the packaged resident protocol,
+# including historical directional count and addition date. No music is read.
+CHECK_REPORT="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import verify)"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["available_count"]==2 and v["verified_count"]==2 and v["file_unavailable_count"]==0; print("Physical availability probe: two existing fixture paths")' "$CHECK_REPORT"
+"$PY" - "$LIBRARY_BIN" "$SMOKE_HOME" "${TMPDIR:-/tmp}" <<'PY_RESIDENT'
+from pathlib import Path
+import json,os,subprocess,sys
+exe,home,tmp=sys.argv[1:]
+env={"HOME":home,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","TMPDIR":tmp,
+     "OMP_NUM_THREADS":"1","OPENBLAS_NUM_THREADS":"1","VECLIB_MAXIMUM_THREADS":"1"}
+requests=[{"id":1,"args":["--status","--prepare-categories","--current-session-id=2"]},
+          {"id":2,"args":["--title=Fixture Current","--artist=Fixture Artist",
+            "--reference-portable-id="+str(Path(home)/"test-music/reference.wav"),"--current-session-id=2"]}]
+raw="".join(json.dumps(x)+"\n" for x in requests).encode()
+p=subprocess.run([exe,"--live-server"],input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=45,check=True)
+replies=[json.loads(l) for l in p.stdout.splitlines() if l]
+assert [r["id"] for r in replies]==[1,2]
+assert replies[0]["result"]["ok"] and replies[0]["result"]["history_state"]=="ready"
+v=replies[1]["result"]
+assert v["ok"] and v["matches"][0]["title"]=="Fixture Candidate"
+assert v["habits"][0]["title"]=="Fixture Candidate" and v["habits"][0]["history_count"]==1
+assert v["new_tracks"][0]["title"]=="Fixture Candidate"
+assert v["dormant"][0]["title"]=="Fixture Candidate" and v["session_played_count"]==0
+print("Frozen resident probe: frame IDs, cached warmup, AI and three historical categories verified")
+PY_RESIDENT
 test -s "$APP/Contents/Resources/AppIcon.icns"
 STAGE="$WORK/dmg-$MODE"
 mkdir -p "$STAGE"

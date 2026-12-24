@@ -40,6 +40,9 @@ if __name__=="__main__":
     elif len(sys.argv) > 1 and sys.argv[1] == "--live-decks":
         from shadyflow.deck_state import main as deck_main
         sys.exit(deck_main(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--live-server":
+        from shadyflow.live_server import main as server_main
+        sys.exit(server_main())
     elif len(sys.argv) > 1 and sys.argv[1] == "--live-recommend":
         from shadyflow.live import main as live_main
         sys.exit(live_main(sys.argv[2:]))

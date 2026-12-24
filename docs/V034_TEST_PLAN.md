@@ -1,10 +1,10 @@
-# DJ NB 0.3.4 — 实机验收
+# DJ NB 0.3.5 — 实机验收
 0.3.3 confirmed direct local metadata entries and loaded-deck recommendations. Qt's AX tree only exposed its standard window even after
 the documented Ctrl+F highlighted the All-library query. This build adds
 an explicit visual search verification toggle, independent from Deck visual
 recognition. Only on a Copy & Search click, with Screen Recording permission
 and the same verified Serato 4.0.0 PID/main window, read the search toolbar
-locally. Require Files/Prepare/History/All alignment, filled blue scope badge
+locally. Require Files/Prepare/History/All alignment, filled scope badge independent of accent hue
 and selection or empty caret, not raw coordinates. Paste title+artist only
 after verification; keep full title + artist in the clipboard. Never load or
 play. When a custom theme or different localization prevents verification,

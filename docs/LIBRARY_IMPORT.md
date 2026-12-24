@@ -1,4 +1,4 @@
-# Direct Serato music library import (0.3.4)
+# Direct Serato music library import (0.3.5)
 
 Import the actual Serato 4 library list from the read-only SQLite asset table
 (including WAL entries while Serato runs). When no modern database is present,
@@ -51,7 +51,7 @@ Do not run the legacy Tk library writer simultaneously with the native helper.
 The native helper serializes mutations and atomically replaces its cache;
 no Serato DB or music file writes.
 
-## 0.3.4 physical file verification
+## 0.3.5 physical file verification
 Metadata sync publishes the list immediately. A separate, lower-priority, read-only
 `--library-import verify` process checks the exact authorized indexed paths only when Serato is not running, without
 reading audio contents or walking folders. It returns available_count, verified_count

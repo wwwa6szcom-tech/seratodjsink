@@ -13,8 +13,9 @@ public enum LiveDeckSQLite {
         public let artist: String
         public let portableID: String
         public let bpm: Double?
+        public let key: String
         fileprivate static func empty(_ n: Int) -> Self {
-            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil)
+            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil,key:"")
         }
     }
     public struct Snapshot: Equatable, Sendable {
@@ -94,7 +95,7 @@ public enum LiveDeckSQLite {
                 return .init(number:n,loaded:true,eventID:integer(stmt,0),loadedAt:number(stmt,2),
                              title:text(stmt,3,limit:500),artist:text(stmt,4,limit:500),
                              portableID:text(stmt,5,limit:4096,trim:false),
-                             bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil })
+                             bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil },key:text(stmt,7,limit:64))
             }
             guard rows.count<=2 else { return .unavailable("decks_ambiguous") }
             var opened:[Int:Row]=[:]
