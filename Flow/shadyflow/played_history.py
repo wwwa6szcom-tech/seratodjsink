@@ -56,6 +56,7 @@ class RecordedEvent:
     genre: str
     started_at: int
     ended_at: int
+    deck: str=""
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,47 @@ class PlayedSession:
     events: tuple=()
     db: Path|None=None
     home: Path|None=None
+    observed_at: int|None=None
+
+    def recent_tracks(self,tracks,current_path,*,limit=5,max_gap=15*60):
+        """Recent qualified *closed* plays for set context only.
+
+        Use exact indexed paths; skip contradictory, unplayed, very short,
+        open, stale, ambiguous simultaneous rows and same-recording reloads.
+        Keep the separately displayed history/count intact.
+        """
+        if self.state!="ready":return ()
+        from dataclasses import replace
+        from .live_rank import recording_identity,same_recording
+        # Load/start order approximates adjacent selections more accurately
+        # than close/end time when two decks overlap.
+        ordered=sorted(self.events,key=lambda e:(e.started_at,e.ended_at),reverse=True)
+        qualifying=[]
+        for event in ordered:
+            if event.ended_at-event.started_at<30 or event.path not in tracks:continue
+            track=tracks[event.path]
+            if current_path==event.path:continue
+            qualifying.append((event,track))
+        if not qualifying:return ()
+        last=qualifying[0][0].started_at
+        if self.observed_at and self.observed_at-qualifying[0][0].ended_at>max_gap:return ()
+        recent=[];seen=[]
+        from itertools import groupby
+        for begin,group in groupby(qualifying,key=lambda pair:pair[0].started_at):
+            if last-begin>max_gap:break
+            batch=list(group)
+            # Identical path duplicates are harmless; competing simultaneous
+            # candidates cannot establish an ordered stage history.
+            if len({e.path for e,t in batch})!=1:continue
+            event,track=batch[0]
+            identity=recording_identity(track)
+            if any(same_recording(identity,p) for p in seen):continue
+            seen.append(identity)
+            # History BPM/key are explicitly recorded metadata, not evidence
+            # of live pitch; where valid, use the historical tag in context.
+            recent.append(replace(track,bpm=event.bpm if event.bpm else track.bpm))
+            if len(recent)>=limit:break
+        return tuple(recent)
 
     def payload(self,tracks,roots,verify=None,*,current_path=None,reference_portable_id=None):
         result={"played_history_state":self.state,"played_tracks":[],
@@ -164,23 +206,26 @@ def read_played_session(db,current_session_id,*,now=None,home=None):
         join=bool({"id","portable_id"}.issubset(ac))
         fallback="substr(a.portable_id,1,4097)" if join else "NULL"
         expressions=["h.id","substr(h.portable_id,1,4097)",fallback,field(title),field(artist),
-            ("h."+q(bpm)) if bpm else "NULL",field(key),field(genre),"h.start_time","h.end_time"]
+            ("h."+q(bpm)) if bpm else "NULL",field(key),field(genre),"h.start_time","h.end_time",field(first(hc,"deck"),8)]
         sql="SELECT "+",".join(expressions)+" FROM history_entry h"
         if join:sql+=" LEFT JOIN asset a ON a.id=h.asset_id"
         sql+=" WHERE "+predicate+" ORDER BY h.end_time DESC,h.start_time DESC,h.id DESC LIMIT ?"
         records=[]
         for row in con.execute(sql,params+(MAX_PREVIOUS_SEARCH,)):
             if time.monotonic()>deadline:raise TimeoutError
-            eid,raw,fallback_raw,name,performer,tempo,key_value,style,begin,end=row
+            eid,raw,fallback_raw,name,performer,tempo,key_value,style,begin,end,deck=row
             if type(eid) is not int or eid<1:continue
             if raw not in (None,""):
                 path=_path(raw,db,home)
+                # A contradictory indexed asset ID isn't reliable evidence.
+                linked=_path(fallback_raw,db,home)
+                if linked and linked!=path:path=None
             else:
                 path=_path(fallback_raw,db,home)
             identity=hashlib.sha256(f"recorded:{sid}:{eid}".encode()).hexdigest()[:24]
             records.append(RecordedEvent(identity,path,_text(name),_text(performer),
-                positive_bpm(tempo) or None,_text(key_value),_text(style),int(begin),int(end)))
-        return PlayedSession("ready",count,tuple(records),Path(db),home)
+                positive_bpm(tempo) or None,_text(key_value),_text(style),int(begin),int(end),str(deck or "")[:8]))
+        return PlayedSession("ready",count,tuple(records),Path(db),home,int(now))
     except TimeoutError:
         return PlayedSession("deadline")
     except sqlite3.OperationalError:

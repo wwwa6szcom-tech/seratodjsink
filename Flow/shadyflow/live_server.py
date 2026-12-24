@@ -29,6 +29,8 @@ class SnapshotProvider:
         self.signature=None
         self.snapshot=None
         self.category_memory=CategoryMemory()
+        self._metadata_warm_iterator=None
+        self._metadata_warm_count=0
 
     def fingerprint(self):
         result=[]
@@ -44,6 +46,8 @@ class SnapshotProvider:
     def clear(self):
         self.signature=self.snapshot=None
         self.category_memory=CategoryMemory()
+        self._metadata_warm_iterator=None
+        self._metadata_warm_count=0
 
     def load(self):
         from .live import _valid_embedding
@@ -61,7 +65,23 @@ class SnapshotProvider:
         if self.fingerprint()!=before: raise ValueError("Index changed while loading")
         self.signature=before
         self.snapshot=snap
+        # Only exact in-memory metadata is warmed; no decoding, scans of
+        # media files, or background activity. Limit total cache occupancy.
+        if len(tracks)<=32768:
+            self._metadata_warm_iterator=iter(tracks.values())
         return snap
+
+    def prepare_metadata(self,budget=.8):
+        """Bounded prewarm on an explicit status/preparation request only."""
+        from .live_rank import recording_identity
+        from .genre import style_evidence,edition_evidence
+        if self._metadata_warm_iterator is None:return
+        deadline=time.monotonic()+budget
+        for i,t in enumerate(self._metadata_warm_iterator):
+            recording_identity(t);style_evidence(t);edition_evidence(str(t.title or ""))
+            self._metadata_warm_count+=1
+            if i%128==0 and time.monotonic()>deadline:return
+        self._metadata_warm_iterator=None
 
     def stable(self):
         return self.signature is not None and self.fingerprint()==self.signature

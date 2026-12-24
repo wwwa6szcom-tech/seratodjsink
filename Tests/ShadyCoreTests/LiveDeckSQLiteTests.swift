@@ -71,6 +71,25 @@ final class LiveDeckSQLiteTests: XCTestCase {
         sql("UPDATE history_entry SET deck='3',end_time=-1 WHERE id=11;")
         XCTAssertEqual(read().state,"deck_unverified")
     }
+    func testHardwareDeviceAndRepeatedSameTimestampLoadsUseNewestEvent() {
+        sql("ALTER TABLE history_entry ADD COLUMN device TEXT;")
+        sql("""
+        INSERT INTO history_entry VALUES(10,2,1,'1',1700000015,-1,1,'Same title','Artist','Music/1.mp3',110,'8A','PIONEER DJM-S11');
+        INSERT INTO history_entry VALUES(11,2,2,'1',1700000015,-1,0,'Same title','Artist','Music/2.mp3',120,'8A','PIONEER DJM-S11');
+        INSERT INTO history_entry VALUES(12,2,3,'2',1700000015,-1,1,'Other deck','Artist','Music/1.mp3',110,'8A','PIONEER DJM-S11');
+        """)
+        let s=read()
+        XCTAssertTrue(s.ok)
+        XCTAssertEqual(s.decks[0].eventID,11)
+        XCTAssertEqual(s.decks[0].markedPlayed,false)
+        XCTAssertEqual(s.decks[0].device,"PIONEER DJM-S11")
+        XCTAssertEqual(s.decks[1].eventID,12)
+        XCTAssertEqual(s.lastLoaded,2)
+        sql("UPDATE history_entry SET played=1 WHERE id=11;")
+        XCTAssertEqual(read().decks[0].markedPlayed,true)
+        sql("UPDATE history_entry SET end_time=1700000040 WHERE id=11;")
+        XCTAssertFalse(read().decks[0].loaded)
+    }
     func testReadonlyMissingFileDoesNotCreate() {
         let missing=path!.appendingPathExtension("missing")
         XCTAssertFalse(LiveDeckSQLite.read(url:missing,launchTime:launch,now:launch+1000).ok)

@@ -325,3 +325,63 @@ final class LiveReferenceTrackerTests:XCTestCase {
         XCTAssertEqual(t.choose([mixer(1,"A",.audible),mixer(2,"B",.audible)])?.number,2)
     }
 }
+
+final class HardwareSessionRecognitionTests:XCTestCase {
+    private func event(_ deck:Int,_ id:String,_ mark:Bool,_ motion:LiveVisualTransport = .unknown,
+                       meter:LiveChannelSignal = .unknown,route:LiveVisualOutput = .unknown,
+                       hardware:Bool=true)->LiveReferenceTracker.Observation {
+        .init(number:deck,identity:id,emptyVerified:false,transport:motion,output:route,
+              channelSignal:meter,recordedPlayed:mark,s11Recorded:hardware)
+    }
+    private func empty(_ deck:Int)->LiveReferenceTracker.Observation {
+        .init(number:deck,identity:nil,emptyVerified:true,transport:.stopped)
+    }
+    func testHardwareFreshMarkNotMereLoadSelectsFastAndNeverClaimsOutput() {
+        var tracker=LiveReferenceTracker()
+        XCTAssertNil(tracker.choose([event(1,"db:1",false),empty(2)],currentSessionVerified:true,recordedLastLoaded:1))
+        XCTAssertEqual(tracker.choose([event(1,"db:1",true),empty(2)],currentSessionVerified:true)?.reason,.recordedPlay)
+        for n in 2...4 {
+            // Hardware cue/audition, both actual timers/meter indicators may
+            // advance; the standby candidate is not the recommendation basis.
+            XCTAssertEqual(tracker.choose([event(1,"db:1",true,.playing,meter:.present),
+                                          event(2,"db:\(n)",false,.playing,meter:.present)],currentSessionVerified:true)?.identity,"db:1")
+        }
+        // Same exact event acquires a played marker during overlap.
+        let after=tracker.choose([event(1,"db:1",true,.playing,meter:.present),
+                                  event(2,"db:4",true,.playing,meter:.present)],currentSessionVerified:true)
+        XCTAssertEqual(after?.identity,"db:4");XCTAssertEqual(after?.reason,.recordedPlay)
+        // Clock jumps/occlusions don't erase the current playback-history reference.
+        XCTAssertEqual(tracker.choose([event(1,"db:5",false,.playing,meter:.present),
+                                      event(2,"db:4",true)],currentSessionVerified:true)?.identity,"db:4")
+        XCTAssertEqual(tracker.choose([event(1,"db:6",true),event(2,"db:4",true)],currentSessionVerified:true)?.identity,"db:6")
+    }
+    func testUnverifiedOfflineMarkersAndAmbiguousHardwareStartupWait() {
+        var tracker=LiveReferenceTracker()
+        XCTAssertNil(tracker.choose([event(1,"db:a",true,hardware:false),empty(2)],currentSessionVerified:true))
+        XCTAssertNil(tracker.choose([event(1,"db:a",true),event(2,"db:b",true)],currentSessionVerified:true,recordedLastLoaded:2))
+        XCTAssertNil(tracker.choose([event(1,"db:c",true),event(2,"db:d",true)],currentSessionVerified:true,recordedLastLoaded:2))
+        tracker.reset()
+        XCTAssertNil(tracker.choose([event(1,"db:e",true),empty(2)],currentSessionVerified:false))
+    }
+    func testKnownS11OutputRoutesOutrankNewPlayedMarker() {
+        var tracker=LiveReferenceTracker()
+        XCTAssertEqual(tracker.choose([event(1,"db:a",true,.playing,route:.audible),
+                                     event(2,"db:b",false,.playing,route:.silent)],currentSessionVerified:true)?.reason,.audible)
+        XCTAssertEqual(tracker.choose([event(1,"db:a",true,.playing,route:.audible),
+                                     event(2,"db:b",true,.playing,route:.silent)],currentSessionVerified:true)?.identity,"db:a")
+        // Real handoff may occur while both transports still rotate.
+        XCTAssertEqual(tracker.choose([event(1,"db:a",true,.playing,route:.silent),
+                                     event(2,"db:b",true,.playing,route:.audible)],currentSessionVerified:true)?.identity,"db:b")
+    }
+    func testClockPointerAndLiveBPMGeometry() {
+        let a=LiveTrackClockEvidence.Token(seconds:20.1,rect:CGRect(x:0.393,y:0.854,width:0.054,height:0.016))
+        let b=LiveTrackClockEvidence.Token(seconds:179.9,rect:CGRect(x:0.393,y:0.834,width:0.054,height:0.016))
+        let pair=LiveTrackClockEvidence.locate([a,b],deck:1)!
+        let rest=LiveTrackClockEvidence.Token(seconds:171.4,rect:b.rect)
+        XCTAssertEqual(LiveTrackClockEvidence.recoverPartial([rest],prior:pair)?.elapsed ?? -1,28.6,accuracy:0.001)
+        XCTAssertNil(LiveTrackClockEvidence.recoverPartial([.init(seconds:20,rect:CGRect(x:0.42,y:0.844,width:0.054,height:0.016))],prior:pair))
+        XCTAssertEqual(LiveTrackClockEvidence.liveTempo(["128.3","+6.9%","±16","BPM"]),128.3)
+        XCTAssertNil(LiveTrackClockEvidence.liveTempo(["128.3","120.0"]))
+        XCTAssertNil(LiveTrackClockEvidence.liveTempo(["+6.9%","±16"]))
+    }
+}

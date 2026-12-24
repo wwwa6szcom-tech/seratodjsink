@@ -11,6 +11,9 @@ GENRE_RULES = [
     ("Brazilian Funk", r"\b(?:baile[ -]?funk|brazilian[ -]?funk|funk carioca|funk brasileiro|favela funk|mandel[aã]o)\b"),
     ("Latin Trap", r"\b(?:latin[ -]?trap|trap latino|trap en espa[nñ]ol)\b"),
     ("Afro House", r"\bafro[ -]?house\b"),
+    ("Afro Trap", r"\bafro[ -]?trap\b"),
+    ("Moombahton", r"\bmoombah[ -]?ton\b"),
+    ("K-pop", r"\bk[ -]?pop\b|\bkorean[ -]?pop\b|韩流|韩语流行"),
     ("Commercial Hip-Hop", r"\b(?:commercial|mainstream|club|pop)[ -]?(?:hip[ -]?hop|rap)\b"),
     ("G-Funk", r"\bg[ -]?funk\b"), ("Boom Bap", r"\bboom[ -]?bap\b"),
     ("Trap", r"\btrap\b"), ("Drill", r"\bdrill\b"),
@@ -37,6 +40,8 @@ def classify_many(text: str) -> list[str]:
     if any(g in result for g in ("Brazilian Funk","G-Funk")) and "Disco / Funk" in result:
         result.remove("Disco / Funk")
     if "Afro House" in result and "House" in result:result.remove("House")
+    if any(g in result for g in ("Afro Trap","Latin Trap")) and "Trap" in result:result.remove("Trap")
+    if "K-pop" in result and "Pop" in result:result.remove("Pop")
     if "Commercial Hip-Hop" in result and "Pop" in result:result.remove("Pop")
     return result
 
@@ -49,6 +54,10 @@ FAMILIES = [
     {"Jersey Club","Baltimore Club","Commercial Hip-Hop"},
     {"Jersey Club","Baltimore Club","UK Garage"},
     {"Afrobeats","Amapiano","Afro House"},
+    {"Afro Trap","Afrobeats","Dancehall","Hip-Hop","Trap","Latin Trap"},
+    {"Moombahton","Dancehall","Reggaeton","Latin","Brazilian Funk"},
+    {"Moombahton","EDM","House"},
+    {"K-pop","Pop","R&B","Commercial Hip-Hop"},
     {"Afrobeats","Dancehall","Reggaeton","Reggae"},
     {"Reggaeton","Latin","Latin Trap","Brazilian Funk"},
     {"Brazilian Funk","Jersey Club"},

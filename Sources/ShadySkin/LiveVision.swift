@@ -41,6 +41,10 @@ actor LiveVisionObserver {
     private var clockMode:LiveVisualLayout?
     private var clockModeProbe:Double?
     private var clockGeometryProven=false
+    private var clockBoundsAt:[Int:Double]=[:]
+    private var tempoSamples:[Int:(identity:String,value:Double,stamp:Double,count:Int)]=[:]
+    private var tempoProbeAt:Double?
+
     private var meterState:[Int:(identity:String,mode:LiveVisualLayout,signal:LiveChannelSignal,stamp:Double,count:Int)]=[:]
     /// Decode once per frame using explicit byte order and color space.
     /// Pixel sampling is in top-origin CGImage coordinates, never screen
@@ -88,7 +92,7 @@ actor LiveVisionObserver {
         func grid(x:CGFloat,y:CGFloat,halfWidth:CGFloat,halfHeight:CGFloat,w:Int,h:Int)->[LiveVisualRGB]? {
             let x0=(x-halfWidth)*CGFloat(width),x1=(x+halfWidth)*CGFloat(width)
             let y0=(1-y-halfHeight)*CGFloat(fullHeight),y1=(1-y+halfHeight)*CGFloat(fullHeight)
-            guard x0>=0,x1<CGFloat(width),y0>=0,y1<CGFloat(height),w>0,h>0 else { return nil }
+            guard x0>=0,x1<CGFloat(width),y0>=0,y1<=CGFloat(height),w>0,h>0 else { return nil }
             var result:[LiveVisualRGB]=[];result.reserveCapacity(w*h)
             for row in 0..<h {
                 let topY=Int(y0+(CGFloat(row)+0.5)*(y1-y0)/CGFloat(h))
@@ -104,7 +108,7 @@ actor LiveVisionObserver {
     }
     private let contrastContext=CIContext(options:nil)
     func reset() {
-        samples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
+        samples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
         databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil;transportCaptureWidth=1920;transportDiagnostic="";lastAnchorDiagnostic="";raster=nil
     }
 
@@ -125,7 +129,7 @@ actor LiveVisionObserver {
         }
         if database != nil && exactDatabase==nil { reset();return unavailable("当前唱盘会话待验证 / Deck session unverified") }
         if databaseSessionID != exactDatabase?.databaseSessionID {
-            samples=[:];meterState=[:];clockSamples=[:];clockBounds=[:];clockMode=nil;clockGeometryProven=false;headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
+            samples=[:];meterState=[:];clockSamples=[:];clockBounds=[:];clockMode=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;headers=[:];databaseSessionID=exactDatabase?.databaseSessionID
         }
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
@@ -234,7 +238,7 @@ actor LiveVisionObserver {
     private func transportOnly(_ database:LiveDeckReport,image:CGImage,wallTime:Double)->LiveDeckReport {
         let frame=CGSize(width:CGFloat(image.width),height:CGFloat(image.height))
         if lastFrameSize != frame {
-            samples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
+            samples=[:];meterState=[:];clockBounds=[:];clockSamples=[:];clockMode=nil;clockModeProbe=nil;clockGeometryProven=false;clockBoundsAt=[:];tempoSamples=[:];tempoProbeAt=nil;lastAnchor=nil;lastLayout=nil;lastTransportAnchorAttempt=nil;lastFrameSize=frame
         }
         // Read the actual dual channel LED meters independently of button
         // glyphs. The two-frame result is separate from transport and cannot
@@ -244,7 +248,7 @@ actor LiveVisionObserver {
         // primary independent observation, not a load marker or skin hue.
         observeTrackClocks(database,image:image,wallTime:wallTime)
         let metered=channelSignals(database,wallTime:wallTime,modeHint:clockMode)
-        let positioned=positionTransport(metered)
+        let positioned=applyLiveTempos(positionTransport(metered,wallTime:wallTime),image:image,wallTime:wallTime)
         let meterConfirmed=positioned.allSatisfy{$0.isEmptyVerified || $0.channelSignal != .unknown}
         let positionConfirmed=positioned.allSatisfy{$0.isEmptyVerified || $0.transport != .unknown}
         let clockDetail=positioned.map { row in
@@ -252,6 +256,15 @@ actor LiveVisionObserver {
         }.joined(separator:" · ")
         if positionConfirmed {
             return .init(decks:positioned,status:"唱盘实时位置已确认 · \(clockDetail) / Live deck position verified",
+                         capability:true,session:database.session,databaseSessionID:database.databaseSessionID,
+                         lastLoadedNumber:database.lastLoadedNumber)
+        }
+        // On a verified hardware session, playback-history changes already
+        // provide a provisional reference. If channel geometry also works,
+        // avoid repeatedly searching the transport row; the independent
+        // clock and meter samples can enrich (not prove) that reference.
+        if meterConfirmed,positioned.contains(where:{$0.s11Recorded && $0.markedPlayed==true}) {
+            return .init(decks:positioned,status:"硬件会话 · 唱盘信号已识别 / Hardware session; channel signals observed",
                          capability:true,session:database.session,databaseSessionID:database.databaseSessionID,
                          lastLoadedNumber:database.lastLoadedNumber)
         }
@@ -297,7 +310,8 @@ actor LiveVisionObserver {
             }
             if anchor==nil { anchor=pixelLayout(image,words:[],allowOCR:false) }
             if let found=anchor,!geometry(found) { anchor=nil }
-            if anchor==nil,transportCaptureWidth<2880 { transportCaptureWidth=2880 }
+            if anchor==nil,transportCaptureWidth<2880,
+               !database.decks.contains(where:{$0.s11Recorded && $0.markedPlayed==true}) { transportCaptureWidth=2880 }
         }
         guard let anchor else {
             samples=[:]
@@ -353,81 +367,144 @@ actor LiveVisionObserver {
 
     private func observeTrackClocks(_ database:LiveDeckReport,image:CGImage,wallTime:Double) {
         var pairs:[Int:LiveTrackClockEvidence.Pair]=[:]
+        var fullPairs=Set<Int>()
         var placeholders:[Int:CGRect]=[:]
-        for deck in database.decks where deck.isLoadedVerified && deck.identity != nil {
+        let reacquire=clockModeProbe.map{wallTime-$0>=4} ?? true
+        for deck in database.decks {
             let number=deck.number
+            guard deck.isLoadedVerified,let identity=deck.identity else {
+                clockSamples[number]=nil;tempoSamples[number]=nil
+                continue
+            }
+            // A cached clock geometry describes the same layout, but its
+            // total duration is valid only for the exact same load event.
+            if clockSamples[number]?.last?.identity != identity { clockSamples[number]=nil }
+            if let at=clockBoundsAt[number],wallTime-at>8 {
+                clockBounds[number]=nil;clockBoundsAt[number]=nil;clockSamples[number]=nil
+            }
             let cached=clockBounds[number]
-            let initial=CGRect(x:number==1 ? 0.20 : 0.52,y:0.61,width:0.28,height:0.27)
-            let region=cached.map { $0.insetBy(dx:-0.024,dy:-0.020).intersection(initial) } ?? initial
+            let broad=CGRect(x:number==1 ? 0.20 : 0.52,y:0.61,width:0.28,height:0.27)
+            let mode=clockMode ?? lastLayout ?? .extended
+            let center=mode.platterCenter(syncX:number==1 ? mode.syncCenters.left : mode.syncCenters.right,number:number)
+            let narrow=CGRect(x:center-0.062,y:broad.minY,width:0.124,height:broad.height).intersection(broad)
+            let region=cached.map { $0.insetBy(dx:-0.025,dy:-0.022).intersection(broad) } ?? narrow
             let words=clockWords(image,rect:region)
             if let pair=LiveTrackClockEvidence.locate(words,deck:number,previous:cached) {
-                pairs[number]=pair
+                pairs[number]=pair;fullPairs.insert(number)
             } else if let ended=LiveTrackClockEvidence.placeholderBounds(words,deck:number) {
                 placeholders[number]=ended;clockSamples[number]=nil
-            } else {
-                clockBounds[number]=nil;clockSamples[number]=nil
-                // Broader accurate OCR only during reacquisition; no
-                // repeated title/header or library recognition.
-                if cached==nil,clockModeProbe.map({wallTime-$0>=4}) ?? true,
-                   let pair=LiveTrackClockEvidence.locate(clockWords(image,rect:initial,accurate:true),deck:number) {
-                    pairs[number]=pair
+            } else if clockGeometryProven,let last=clockSamples[number]?.last,last.identity==identity,
+                      wallTime-last.wallTime<=5.5,
+                      let pair=LiveTrackClockEvidence.recoverPartial(words,prior:last.pair) {
+                pairs[number]=pair
+            } else if cached==nil,reacquire {
+                let accurate=clockWords(image,rect:broad,accurate:true)
+                if let pair=LiveTrackClockEvidence.locate(accurate,deck:number) {
+                    pairs[number]=pair;fullPairs.insert(number)
+                } else if let ended=LiveTrackClockEvidence.placeholderBounds(accurate,deck:number) {
+                    placeholders[number]=ended
                 }
             }
         }
         if let left=pairs[1]?.bounds ?? placeholders[1],let right=pairs[2]?.bounds ?? placeholders[2] {
-            guard !pairs.isEmpty,LiveTrackClockEvidence.compatible(left,right) else {
-                clockBounds=[:];clockSamples=[:];clockMode=nil;clockGeometryProven=false;return
+            if !pairs.isEmpty,LiveTrackClockEvidence.compatible(left,right) {
+                clockGeometryProven=true
+                clockMode=LiveTrackClockEvidence.mode(left:left,right:right) ?? clockMode
+            } else {
+                // Actual incompatible geometry (layout change) requires
+                // reacquisition; don't reuse one deck's old timing.
+                clockBounds=[:];clockBoundsAt=[:];clockSamples=[:];clockMode=nil;clockGeometryProven=false
+                return
             }
-            clockGeometryProven=true
-            clockMode=LiveTrackClockEvidence.mode(left:left,right:right)
         } else if !clockGeometryProven || !pairs.keys.allSatisfy({clockBounds[$0] != nil}) {
-            // A lone timestamp pair could be two cue labels. Localize
-            // only using the actual layout dropdown and expected position.
-            // The loaded opposite deck remains unknown, not stopped.
-            if pairs.count==1,let (number,pair)=pairs.first {
-                let words=localizedWords(image,rect:CGRect(x:0.035,y:0.905,width:0.15,height:0.092),
-                                          languages:["zh-Hans","en-US"])
-                let modes=Set(words.compactMap{modeLabel($0.content)})
-                if modes.count==1,let mode=modes.first,
-                   abs(pair.x-mode.platterCenter(syncX:number==1 ? mode.syncCenters.left : mode.syncCenters.right,number:number))<=0.045 {
+            // Confirm lone geometry by the actual layout selector or
+            // already localized controls. Never accept cue labels merely
+            // because the opposite header happens to be empty.
+            if pairs.count==1,let (number,pair)=pairs.first,fullPairs.contains(number) {
+                var mode=lastAnchor?.mode ?? clockMode
+                if mode==nil,reacquire {
+                    let words=localizedWords(image,rect:CGRect(x:0.035,y:0.905,width:0.15,height:0.092),
+                                             languages:["zh-Hans","en-US"])
+                    let modes=Set(words.compactMap{modeLabel($0.content)})
+                    if modes.count==1 { mode=modes.first }
+                }
+                if let mode,abs(pair.x-mode.platterCenter(syncX:number==1 ? mode.syncCenters.left : mode.syncCenters.right,number:number))<=0.042 {
                     clockGeometryProven=true;clockMode=mode
-                } else { pairs=[:];clockGeometryProven=false;clockMode=nil }
-            } else { pairs=[:];clockGeometryProven=false;clockMode=nil }
+                } else { pairs=[:];fullPairs=[] }
+            } else { pairs=[:];fullPairs=[] }
         }
-        if clockModeProbe.map({wallTime-$0>=4}) ?? true { clockModeProbe=wallTime }
-        for (number,bounds) in placeholders where clockGeometryProven { clockBounds[number]=bounds }
+        if reacquire { clockModeProbe=wallTime }
+        for (number,bounds) in placeholders where clockGeometryProven {
+            clockBounds[number]=bounds;clockBoundsAt[number]=wallTime
+        }
         for deck in database.decks {
-            guard clockGeometryProven,let pair=pairs[deck.number],let identity=deck.identity,!deck.isEmptyVerified else {
+            guard clockGeometryProven,let identity=deck.identity,!deck.isEmptyVerified else {
                 clockSamples[deck.number]=nil
-                if deck.isEmptyVerified { clockBounds[deck.number]=nil }
                 continue
             }
             var history=clockSamples[deck.number] ?? []
+            guard let pair=pairs[deck.number] else {
+                // An occluded pointer is a missing sample, not stopped.
+                // Keep geometry briefly, but don't publish stale motion.
+                if let last=history.last,wallTime-last.wallTime>5.5 { clockSamples[deck.number]=nil }
+                continue
+            }
             if let last=history.last,last.identity != identity ||
                 abs(last.pair.x-pair.x)>0.022 || abs(last.pair.y-pair.y)>0.024 ||
-                !(0.65...4.5).contains(wallTime-last.wallTime) { history=[] }
+                !(0.45...5.5).contains(wallTime-last.wallTime) { history=[] }
             history.append(.init(identity:identity,pair:pair,wallTime:wallTime))
             clockSamples[deck.number]=Array(history.suffix(3))
-            clockBounds[deck.number]=pair.bounds
+            if fullPairs.contains(deck.number) {
+                clockBounds[deck.number]=pair.bounds;clockBoundsAt[deck.number]=wallTime
+            }
         }
-        if pairs.isEmpty {
-            clockGeometryProven=false;clockBounds=[:];clockSamples=[:];clockMode=nil
+        if clockBounds.isEmpty { clockGeometryProven=false;clockMode=nil }
+    }
+
+    // Read the decimal BPM in the top of a previously localized platter,
+    // never the fixed title-row tempo or an arbitrary cue-pad number.
+    // Two nearby observations are required; retain a short exact-event cache.
+    private func applyLiveTempos(_ decks:[LiveDeck],image:CGImage,wallTime:Double)->[LiveDeck] {
+        let due=tempoProbeAt.map{wallTime-$0>=2} ?? true
+        if due { tempoProbeAt=wallTime }
+        return decks.map { deck in
+            guard let id=deck.identity,let bounds=clockBounds[deck.number],
+                  let at=clockBoundsAt[deck.number],wallTime-at<=8 else {
+                tempoSamples[deck.number]=nil;return deck
+            }
+            if tempoSamples[deck.number]?.identity != id { tempoSamples[deck.number]=nil }
+            if due {
+                let area=CGRect(x:bounds.midX-0.043,y:bounds.maxY+0.022,width:0.086,height:0.057)
+                    .intersection(CGRect(x:0,y:0,width:1,height:1))
+                let words=localizedWords(image,rect:area,languages:["en-US"],gamma:1)
+                let text=words.filter{abs($0.rect.midX-bounds.midX)<=0.028}.map(\.content)
+                if let value=LiveTrackClockEvidence.liveTempo(text) {
+                    let prior=tempoSamples[deck.number]
+                    let count=prior.map{wallTime-$0.stamp<=6 && abs($0.value-value)<=1.5 ? min(3,$0.count+1) : 1} ?? 1
+                    tempoSamples[deck.number]=(id,value,wallTime,count)
+                }
+            }
+            guard let sample=tempoSamples[deck.number],sample.count>=2,wallTime-sample.stamp<=8 else { return deck }
+            return deck.withTransport(deck.transport,bpm:sample.value,liveTempoVerified:true)
         }
     }
 
-    private func positionTransport(_ decks:[LiveDeck])->[LiveDeck] {
+    private func positionTransport(_ decks:[LiveDeck],wallTime:Double)->[LiveDeck] {
         var states:[Int:LiveVisualTransport]=[:]
         for deck in decks {
             if deck.isEmptyVerified { states[deck.number] = .stopped;continue }
-            states[deck.number]=LiveTrackClockEvidence.transport(clockSamples[deck.number] ?? [],signal:deck.channelSignal)
+            let recent=clockSamples[deck.number] ?? []
+            states[deck.number]=recent.last.map { wallTime-$0.wallTime<=0.01 } == true ?
+                LiveTrackClockEvidence.transport(recent,signal:deck.channelSignal) : .unknown
         }
         // Static paired clocks are only a positive stopped observation
         // if the same captures show the opposite deck actually advancing,
         // or the independently localized meter is quiet.
         for deck in decks where states[deck.number] == .unknown {
             let opposite=deck.number==1 ? 2 : 1
-            states[deck.number]=LiveTrackClockEvidence.transport(clockSamples[deck.number] ?? [],
-                signal:deck.channelSignal,otherFrameMoving:states[opposite] == .playing)
+            let recent=clockSamples[deck.number] ?? []
+            states[deck.number]=recent.last.map { wallTime-$0.wallTime<=0.01 } == true ?
+                LiveTrackClockEvidence.transport(recent,signal:deck.channelSignal,otherFrameMoving:states[opposite] == .playing) : .unknown
         }
         return decks.map { deck in
             switch states[deck.number] ?? .unknown {
@@ -473,32 +550,42 @@ actor LiveVisionObserver {
     private func channelSignals(_ database:LiveDeckReport,wallTime:Double,modeHint:LiveVisualLayout?=nil)->[LiveDeck] {
         guard let raster else { meterState=[:];return database.decks }
         var candidates:[(LiveVisualLayout,LiveChannelSignal,LiveChannelSignal)]=[]
-        // Relative geometry of the meter columns for the three actual Serato
-        // modes; the segmented two-column structure must be present. Small
-        // offsets absorb window dimensions and UI scaling differences.
+        // Full screen with hardware removes the software mix strip. In the
+        // observed S11 extended layout the LED center is y≈.855, while
+        // windowed/offline captures are closer to .81. Use known platter
+        // geometry and a small calibrated set of meter bands; require the
+        // true dual segmented meter shape, not wallpaper or waveform color.
         for mode in modeHint.map({[$0]}) ?? LiveVisualLayout.allCases {
             let center:Double = mode == .extended ? 0.484 : mode == .vertical ? 0.394 : 0.345
-            let y:Double = mode == .extended ? 0.809 : 0.702
-            let hh:Double = mode == .extended ? 0.061 : 0.087
+            let fixed:[Double] = mode == .extended ? [0.855,0.809,0.832] : [0.702,0.744]
+            let hh:Double = mode == .extended ? 0.061 : 0.082
             func reading(_ number:Int)->LiveChannelSignal {
                 if database.decks.contains(where:{$0.number==number && $0.isEmptyVerified}) { return .quiet }
                 let x=number==1 ? center : 1-center
-                var values:[LiveChannelSignal]=[]
-                for dx in [0.0,-0.0025,0.0025] {
-                    for dy in [0.0,-0.012,0.012] {
-                        if let pixels=raster.grid(x:CGFloat(x+dx),y:CGFloat(y+dy),halfWidth:0.009,halfHeight:CGFloat(hh),w:32,h:112) {
+                let anchored=clockBounds[number].map{Double($0.midY)+0.014}
+                let rows=anchored.map{[$0]+fixed} ?? fixed
+                // Try centered probes before offsets. Distinct valid
+                // readings in one band are ambiguous, but don't let a
+                // later crop extending into another control cancel a
+                // positively localized earlier meter.
+                for y in rows {
+                    var values:[LiveChannelSignal]=[]
+                    for dx in [0.0,-0.0025,0.0025] {
+                        if let pixels=raster.grid(x:CGFloat(x+dx),y:CGFloat(y),halfWidth:0.009,halfHeight:CGFloat(hh),w:32,h:112) {
                             let result=LivePlaybackEvidence.channelMeter(pixels,width:32,height:112)
                             if result != .unknown { values.append(result) }
                         }
                     }
+                    if values.contains(.present),!values.contains(.quiet) { return .present }
+                    if values.contains(.quiet),!values.contains(.present) { return .quiet }
                 }
-                // Contradictory valid probes leave the channel unknown.
-                if values.contains(.present),!values.contains(.quiet) { return .present }
-                if values.contains(.quiet),!values.contains(.present) { return .quiet }
                 return .unknown
             }
             let l=reading(1),r=reading(2)
-            if l != .unknown,r != .unknown { candidates.append((mode,l,r)) }
+            if (l != .unknown && r != .unknown) ||
+                (modeHint==mode && (l != .unknown || r != .unknown)) {
+                candidates.append((mode,l,r))
+            }
         }
         guard candidates.count==1,let chosen=candidates.first else {
             meterState=[:];return database.decks
@@ -507,13 +594,15 @@ actor LiveVisionObserver {
             if row.isEmptyVerified { meterState[row.number]=nil;return row.withTransport(.stopped,channelSignal:.quiet) }
             guard row.isLoadedVerified,let identity=row.identity else { meterState[row.number]=nil;return row }
             let signal=row.number==1 ? chosen.1 : chosen.2
+            guard signal != .unknown else { meterState[row.number]=nil;return row }
             let prior=meterState[row.number]
             let consecutive=prior?.identity==identity && prior?.mode==chosen.0 && prior?.signal==signal &&
-                prior.map{(0.5...5.5).contains(wallTime-$0.stamp)}==true
+                prior.map{(0.4...5.5).contains(wallTime-$0.stamp)}==true
             let count=consecutive ? min(3,(prior?.count ?? 0)+1) : 1
             meterState[row.number]=(identity,chosen.0,signal,wallTime,count)
-            // A short musical break is not positive silence; require
-            // three observed quiet meter frames before a handoff.
+            // One visible signal may be a preview; require two frames for
+            // positive meter evidence and three for quiet. Never claim
+            // hardware output from a meter.
             return row.withTransport(row.transport,channelSignal:count >= (signal == .quiet ? 3 : 2) ? signal : .unknown)
         }
     }

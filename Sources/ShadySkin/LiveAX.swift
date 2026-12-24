@@ -15,6 +15,8 @@ struct LiveDeck: Equatable, Sendable {
     let output:LiveVisualOutput
     let channelSignal:LiveChannelSignal
     let bpm: Double?
+    /// Decimal platter tempo from fresh, same-event visual samples.
+    let liveTempoVerified:Bool
     let key: String
     let fromVisual: Bool
     /// Positive header identity can be verified independently of transport.
@@ -27,15 +29,17 @@ struct LiveDeck: Equatable, Sendable {
     let loadEventID:Int64?
     let loadedAt:Double?
     let markedPlayed:Bool?
+    let device:String?
+    var s11Recorded:Bool { device.map(DJMS11MixerEvidence.isExactModel) ?? false }
     init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,key:String="",
          fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false,
          isLoadedVerified:Bool?=nil,portableID:String?=nil,loadEventID:Int64?=nil,loadedAt:Double?=nil,
-         output:LiveVisualOutput = .unknown,markedPlayed:Bool?=nil,channelSignal:LiveChannelSignal = .unknown) {
+         output:LiveVisualOutput = .unknown,markedPlayed:Bool?=nil,channelSignal:LiveChannelSignal = .unknown,device:String?=nil,liveTempoVerified:Bool=false) {
         self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.key=key;self.fromVisual=fromVisual
         self.identityVerified=identityVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
         self.isEmptyVerified=isEmptyVerified;self.isStale=isStale
         self.isLoadedVerified=isLoadedVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
-        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt;self.output=output;self.markedPlayed=markedPlayed;self.channelSignal=channelSignal
+        self.portableID=portableID;self.loadEventID=loadEventID;self.loadedAt=loadedAt;self.output=output;self.markedPlayed=markedPlayed;self.channelSignal=channelSignal;self.device=device;self.liveTempoVerified=liveTempoVerified
     }
     var displayIdentity:String? {
         guard identityVerified,!isEmptyVerified else { return nil }
@@ -49,12 +53,12 @@ struct LiveDeck: Equatable, Sendable {
     func staleCopy() -> Self {
         .init(number:number,title:title,artist:artist,transport:.unknown,bpm:bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true,
-              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,markedPlayed:markedPlayed)
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,markedPlayed:markedPlayed,device:device)
     }
-    func withTransport(_ transport:Transport,bpm:Double?=nil,output:LiveVisualOutput?=nil,channelSignal:LiveChannelSignal?=nil)->Self {
+    func withTransport(_ transport:Transport,bpm:Double?=nil,output:LiveVisualOutput?=nil,channelSignal:LiveChannelSignal?=nil,liveTempoVerified:Bool?=nil)->Self {
         .init(number:number,title:title,artist:artist,transport:transport,bpm:bpm ?? self.bpm,key:key,
               fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:isStale,
-              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,output:output ?? self.output,markedPlayed:markedPlayed,channelSignal:channelSignal ?? self.channelSignal)
+              isLoadedVerified:isLoadedVerified,portableID:portableID,loadEventID:loadEventID,loadedAt:loadedAt,output:output ?? self.output,markedPlayed:markedPlayed,channelSignal:channelSignal ?? self.channelSignal,device:device,liveTempoVerified:liveTempoVerified ?? self.liveTempoVerified)
     }
     static func unknown(_ number: Int) -> Self {
         .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil,identityVerified:false)

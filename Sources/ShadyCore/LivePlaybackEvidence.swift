@@ -163,6 +163,45 @@ public enum LiveTrackClockEvidence {
         }
         return candidates.count==1 ? candidates[0] : nil
     }
+    /// One line can be hidden by the platter pointer. Recover elapsed or
+    /// remaining only from a previously localized pair of the SAME track
+    /// and a uniquely positioned timestamp. Do not establish a new clock
+    /// geometry using one line. Prior total is track duration, not wall time.
+    public static func recoverPartial(_ tokens:[Token],prior:Pair)->Pair? {
+        let duration=prior.elapsed+prior.remaining
+        guard duration.isFinite,duration>6,prior.bounds.height>0 else { return nil }
+        let valid=tokens.filter { t in
+            t.seconds.isFinite && abs(t.seconds)<=duration+1 &&
+            abs(t.rect.midX-prior.bounds.midX)<=0.016 &&
+            (0.005...0.038).contains(Double(t.rect.height)) &&
+            (0.015...0.13).contains(Double(t.rect.width)) &&
+            prior.bounds.insetBy(dx:-0.016,dy:-0.008).contains(CGPoint(x:t.rect.midX,y:t.rect.midY))
+        }
+        guard valid.count==1,let v=valid.first else { return nil }
+        let dy=Double(v.rect.midY-prior.bounds.midY)
+        // Reject a combined/centered OCR observation instead of guessing
+        // which timer it represents.
+        guard abs(dy)>=0.005 else { return nil }
+        if dy>0 {
+            guard v.seconds>=0 else { return nil }
+            return Pair(elapsed:v.seconds,remaining:max(0,duration-v.seconds),bounds:prior.bounds)
+        }
+        return Pair(elapsed:max(0,duration-abs(v.seconds)),remaining:abs(v.seconds),bounds:prior.bounds)
+    }
+
+    /// Distinct per-platter display tempo, independent of the header BPM.
+    /// Permit a uniquely recognized decimal number in the verified
+    /// upper platter region; percentages and pitch range are not BPM.
+    public static func liveTempo(_ strings:[String])->Double? {
+        let values=strings.compactMap { raw -> Double? in
+            let text=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard text.range(of:"^[0-9]{2,3}[.,][0-9]$",options:.regularExpression) != nil,
+                  let value=Double(text.replacingOccurrences(of:",",with:".")),
+                  (30...300).contains(value) else { return nil }
+            return value
+        }
+        return values.count==1 ? values[0] : nil
+    }
     /// Serato can show elapsed over track end and a literal "--:--.-"
     /// remaining placeholder. It corroborates clock geometry only, never
     /// a stopped/quiet state. NaN is reserved for a positively OCR-read
@@ -216,7 +255,7 @@ public enum LiveTrackClockEvidence {
         let steps=zip(recent,recent.dropFirst()).map { a,b in
             (b.wallTime-a.wallTime,b.pair.elapsed-a.pair.elapsed,a.pair.remaining-b.pair.remaining)
         }
-        guard steps.allSatisfy({(0.65...4.5).contains($0.0)}) else { return .unknown }
+        guard steps.allSatisfy({(0.45...5.5).contains($0.0)}) else { return .unknown }
         let moving=steps.allSatisfy { dt,elapsed,remaining in
             (0.48...1.68).contains(elapsed/dt) &&
             (0.48...1.68).contains(remaining/dt) &&
@@ -226,7 +265,7 @@ public enum LiveTrackClockEvidence {
         // Static capture alone is not a stopped deck: require three
         // coherent frames, plus a quiet positively identified meter or
         // an independently advancing opposite deck in those fresh frames.
-        if recent.count>=3,(signal == .quiet || otherFrameMoving),
+        if recent.count>=3,signal != .present,(signal == .quiet || otherFrameMoving),
            steps.allSatisfy({abs($0.1)<=0.16 && abs($0.2)<=0.16}) { return .stopped }
         return .unknown
     }
@@ -377,7 +416,7 @@ extension LivePlaybackEvidence {
         var runs=0,breaks=0,signalRows=0,shapeRows=0,wasBar=false
         for y in 0..<height {
             let l=band(y,left),m=band(y,mid),r=band(y,right)
-            let isBar=min(l,r)>=m+3 && abs(l-r)<=max(40,max(l,r)/2)
+            let isBar=min(l,r)>=m+3
             if isBar {
                 shapeRows+=1
                 if !wasBar { runs+=1 }
@@ -588,7 +627,7 @@ extension LivePlaybackEvidence {
 /// Missing observations are never treated as ejections or load events.
 public struct LiveReferenceTracker: Sendable {
     public enum Reason: String, Equatable, Sendable {
-        case playing, audible, channelSignal, lastLoaded, soleLoaded, verifiedLoaded, manual
+        case playing, audible, channelSignal, recordedPlay, lastLoaded, soleLoaded, verifiedLoaded, manual
     }
     public struct Observation: Equatable, Sendable {
         public let number:Int
@@ -597,10 +636,14 @@ public struct LiveReferenceTracker: Sendable {
         public let transport:LiveVisualTransport
         public let output:LiveVisualOutput
         public let channelSignal:LiveChannelSignal
+        /// Per-load Serato marker, not live transport or output. Only trust
+        /// it as a provisional selection cue in a verified hardware session.
+        public let recordedPlayed:Bool?
+        public let s11Recorded:Bool
         public init(number:Int,identity:String?,emptyVerified:Bool,transport:LiveVisualTransport,output:LiveVisualOutput = .unknown,
-                    channelSignal:LiveChannelSignal = .unknown) {
+                    channelSignal:LiveChannelSignal = .unknown,recordedPlayed:Bool?=nil,s11Recorded:Bool=false) {
             self.number=number;self.identity=identity;self.emptyVerified=emptyVerified;self.transport=transport;self.output=output
-            self.channelSignal=channelSignal
+            self.channelSignal=channelSignal;self.recordedPlayed=recordedPlayed;self.s11Recorded=s11Recorded
         }
     }
     public struct Choice: Equatable, Sendable {
@@ -609,60 +652,138 @@ public struct LiveReferenceTracker: Sendable {
         public let reason:Reason
     }
     private var selected:Choice?
-    public init() {}
-    public mutating func reset() { selected=nil }
+    private struct Mark:Sendable { let identity:String;let played:Bool }
+    private var observedMarks:[Int:Mark]=[:]
+    private var hasHardwareBaseline=false
 
-    /// A load, even the most recent open DB row, never triggers automatic
-    /// recommendation. Once selected, a positively playing deck remains the
-    /// reference through overlapping playback. Switch only after the former
-    /// deck is positively stopped/ejected and the other is positively playing.
-    /// Unknown transport and ambiguous startup are not transitions.
+    public init() {}
+    public mutating func reset() {
+        selected=nil;observedMarks=[:];hasHardwareBaseline=false
+    }
+
+    /// Select a musical reference, NOT actual master sound. Verified
+    /// output route outranks the Serato marker. In an S11 history session a
+    /// new played=true event, or an observed false→true change on the same
+    /// exact load, is useful independent evidence while both decks rotate.
+    /// Simultaneous fresh marks are ambiguous. A mere new load, even with
+    /// a lit pre-fader meter, cannot displace a recorded-play reference.
     public mutating func choose(_ observations:[Observation],manual:Int?=nil,currentSessionVerified:Bool=false,
                                 recordedLastLoaded:Int?=nil) -> Choice? {
         let valid=observations.filter { $0.number==1 || $0.number==2 }
         guard Set(valid.map(\.number)).count==valid.count else { return nil }
         let loaded=valid.filter { $0.identity?.isEmpty==false && !$0.emptyVerified }
+        let hardware=currentSessionVerified && valid.count==2 &&
+            !loaded.isEmpty && valid.allSatisfy { o in
+                o.emptyVerified || (o.identity != nil && o.s11Recorded && o.recordedPlayed != nil)
+            }
+        let hadBaseline=hasHardwareBaseline
+        var fresh:[Observation]=[]
+        if hardware {
+            for o in valid {
+                if o.emptyVerified { observedMarks[o.number]=nil;continue }
+                guard let identity=o.identity,let mark=o.recordedPlayed else { continue }
+                let old=observedMarks[o.number]
+                if hadBaseline,mark,
+                   (old?.identity != identity || old?.played == false) {
+                    fresh.append(o)
+                }
+                observedMarks[o.number]=Mark(identity:identity,played:mark)
+            }
+            hasHardwareBaseline=true
+        } else {
+            observedMarks=[:];hasHardwareBaseline=false
+        }
         if let manual {
             guard let o=loaded.first(where:{$0.number==manual}),let id=o.identity else { return nil }
             return .init(number:o.number,identity:id,reason:.manual)
         }
-        // A verified single active channel and opposite quiet channel are
-        // direct, current evidence without requiring the transport to stop.
-        // Do not override an independently measured S11 closed output route.
-        if let signal=loaded.first(where:{$0.channelSignal == .present && $0.output != .silent}),
-           let opposite=valid.first(where:{$0.number != signal.number}),
-           opposite.channelSignal == .quiet || opposite.emptyVerified || opposite.output == .silent,
-           let id=signal.identity {
-            let reason:Reason=signal.output == .audible ? .audible : .channelSignal
-            let pick=Choice(number:signal.number,identity:id,reason:reason)
-            selected=pick;return pick
+
+        let previous=selected
+        func same(_ o:Observation)->Bool {
+            previous?.number==o.number && previous?.identity==o.identity
         }
-        if let previous=selected,let same=loaded.first(where:{$0.number==previous.number && $0.channelSignal == .present && $0.output != .silent}),let id=same.identity {
-            let pick=Choice(number:same.number,identity:id,reason:same.output == .audible ? .audible : .channelSignal)
-            selected=pick;return pick
-        }
-        let players=loaded.filter {
-            $0.output != .silent && ($0.output == .audible || $0.transport == .playing)
-        }
-        func choice(_ o:Observation)->Choice? {
+        func possible(_ o:Observation)->Bool { o.output != .silent && o.transport != .stopped }
+        func pick(_ o:Observation,_ reason:Reason)->Choice? {
             guard let id=o.identity else { return nil }
-            return .init(number:o.number,identity:id,reason:o.output == .audible ? .audible : .playing)
+            return .init(number:o.number,identity:id,reason:reason)
         }
-        if let previous=selected,
-           let sameDeck=players.first(where:{$0.number==previous.number}),
-           let stillPlaying=choice(sameDeck) {
-            // While the previous deck is positively outputting, or merely
-            // running with unknown mixer state, do not follow a cue/overlap.
-            selected=stillPlaying;return stillPlaying
+        func opposite(_ o:Observation)->Observation? { valid.first{$0.number != o.number} }
+        func distinctlyClosed(_ o:Observation)->Bool { o.emptyVerified || o.output == .silent || o.transport == .stopped }
+
+        // Explicit and verified route handoff first; marks cannot override
+        // hardware channel silence. Preserve the reference when both route
+        // observations are positive, or when the former route is unknown.
+        if let route=loaded.first(where:{o in o.output == .audible &&
+            (opposite(o).map(distinctlyClosed) ?? false)}),let c=pick(route,.audible) {
+            selected=c;return c
         }
-        guard players.count==1,let candidate=players.first,let next=choice(candidate),
-              let opposite=valid.first(where:{$0.number != next.number}) else { return nil }
-        let outputHandoff=candidate.output == .audible && (opposite.output == .silent || opposite.emptyVerified || opposite.transport == .stopped)
-        // If output/fader visibility is unavailable, only positively stopped
-        // or ejected former transport permits a conservative handoff. This
-        // choice is explicitly labeled playing rather than audible.
+        if let old=loaded.first(where:{same($0) && $0.output == .audible}),let c=pick(old,.audible) {
+            selected=c;return c
+        }
+
+        if hardware {
+            // Ignore a marked candidate that is now positively stopped or
+            // its route closed. This is a history mark, not master sound.
+            let marks=loaded.filter{$0.recordedPlayed==true && possible($0)}
+            if fresh.count==1,let event=fresh.first,possible(event),
+               let c=pick(event,.recordedPlay) {
+                selected=c;return c
+            }
+            // First verified read: only a unique marked deck is usable;
+            // never break a tie by load order. If the former reference was
+            // replaced, a unique remaining marked event is useful too.
+            if marks.count==1,let event=marks.first,
+               previous == nil || !loaded.contains(where:{same($0) && possible($0) && $0.recordedPlayed==true}),
+               let c=pick(event,.recordedPlay) {
+                selected=c;return c
+            }
+            if let event=marks.first(where: { o in
+                o.channelSignal == .present && opposite(o)?.channelSignal == .quiet
+            }),let c=pick(event,.channelSignal) {
+                selected=c;return c
+            }
+            // Retain current reference through dual transport, cue jumps,
+            // loop wraps, occluded clocks, and rapidly replaced previews.
+            // A recorded mark alone is not enough for a deck newly loaded
+            // into the same slot: compare the exact load identity.
+            if let old=marks.first(where:same),let c=pick(old,.recordedPlay) {
+                selected=c;return c
+            }
+            // Two first-observed historical marks are ambiguous. Visual
+            // evidence may disambiguate only if the other is known quiet.
+        }
+
+        func eligible(_ o:Observation)->Bool {
+            guard o.output != .silent else { return false }
+            // A verified marked-play event on the opposite hardware deck
+            // defeats audition-only evidence on an unmarked standby deck.
+            if hardware,o.recordedPlayed==false,
+               let other=opposite(o),other.recordedPlayed==true,
+               !distinctlyClosed(other),o.output != .audible { return false }
+            return true
+        }
+        if let signal=loaded.first(where:{$0.channelSignal == .present && eligible($0)}),
+           let other=opposite(signal),
+           other.channelSignal == .quiet || other.emptyVerified || other.output == .silent,
+           let c=pick(signal,signal.output == .audible ? .audible : .channelSignal) {
+            selected=c;return c
+        }
+        if let old=loaded.first(where:{same($0) && $0.channelSignal == .present && eligible($0)}),
+           let c=pick(old,old.output == .audible ? .audible : .channelSignal) {
+            selected=c;return c
+        }
+        let players=loaded.filter { eligible($0) && ($0.output == .audible || $0.transport == .playing) }
+        func transportChoice(_ o:Observation)->Choice? {
+            pick(o,o.output == .audible ? .audible : .playing)
+        }
+        if let old=players.first(where:same),let c=transportChoice(old) {
+            selected=c;return c
+        }
+        guard players.count==1,let candidate=players.first,let next=transportChoice(candidate),
+              let other=opposite(candidate) else { return nil }
+        let outputHandoff=candidate.output == .audible && distinctlyClosed(other)
         let transportHandoff=candidate.transport == .playing &&
-            (opposite.emptyVerified || opposite.transport == .stopped || opposite.channelSignal == .quiet)
+            (other.emptyVerified || other.transport == .stopped || other.channelSignal == .quiet)
         guard outputHandoff || transportHandoff else { return nil }
         selected=next;return next
     }

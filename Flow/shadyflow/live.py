@@ -17,7 +17,8 @@ import time
 import unicodedata
 from dataclasses import replace
 from .core import Store, positive_bpm, decode_embedding, path_key
-from .live_rank import rank_live, verified_live_matches
+from .live_rank import rank_live, verified_live_matches, recording_identity
+from .genre import folder_tags
 from .genre import style_payload
 from .history_categories import category_context, birthtime_still_matches
 from .played_history import read_played_session
@@ -130,7 +131,7 @@ def _available(t):
 def _valid_embedding(track):
     return bool(track.mtime and track.embedding_model and decode_embedding(track.audio_embedding))
 
-def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None, snapshot_provider=None, current_session_id=None, include_played=False, prepare_categories=False, browse_categories=False):
+def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None, snapshot_provider=None, current_session_id=None, include_played=False, prepare_categories=False, browse_categories=False, crate=""):
     imp=Importer(store)
     if snapshot_provider is not None:
         snap=snapshot_provider.load()
@@ -159,6 +160,9 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     recorded=read_played_session(source_db,current_session_id)
     base.update(recorded.payload(tracks,roots,verified,reference_portable_id=reference_portable_id))
     if status_only:
+        if prepare_categories and snapshot_provider is not None:
+            warm=getattr(snapshot_provider,"prepare_metadata",None)
+            if warm is not None:warm()
         # Optional browse requires real authorized tracks. It is independent
         # of the active Deck, so never label these results as AI matches.
         if (browse_categories or prepare_categories and snapshot_provider is not None) and roots is not None and total:
@@ -279,7 +283,24 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     if context.get("current_session_verified") is True:
         base["session_played_count"]=len(played)
     excluded=played if not include_played else set()
+    # Fast and eventual passes agree on exact qualified played paths even
+    # while the full historical-category cache is still warming.
+    if not include_played and recorded.state=="ready":
+        excluded.update(e.path for e in recorded.events if e.path in tracks and e.ended_at-e.started_at>=30)
+    blocked_tracks=[tracks[p] for p in excluded if p in tracks]
+    blocked_by_title={}
+    for t in blocked_tracks:
+        name,artists=recording_identity(t)
+        if name:blocked_by_title.setdefault(name,set()).update(artists or {""})
+    def repeated(track):
+        name,artists=recording_identity(track)
+        return bool(blocked_by_title.get(name,set()).intersection(artists or {""}))
     candidates=[t for t in tracks.values() if t.path!=current.path and t.path not in excluded]
+    # Recent style evidence comes ONLY from the verified session and exact
+    # qualified closed play metadata. This remains cheap in the fast pass.
+    recent=recorded.recent_tracks(tracks,current.path)
+    base["set_context_count"]=len(recent)
+    base["crate_style_hint"]=next(iter(folder_tags(crate[:128])),None) if isinstance(crate,str) else None
     # Directional historical habits are a small bonus; use general history
     # only as a fallback for unsupported/older databases.
     habits=context.get("habits",{})
@@ -294,7 +315,8 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
         st=verified(t)
         return bool(st and (not t.mtime or (t.mtime==st.st_mtime_ns and t.size==st.st_size)))
     ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history,expanded=True,
-                     transition_counts={p:meta["count"] for p,meta in habits.items()} if use_history else None)
+                     transition_counts={p:meta["count"] for p,meta in habits.items()} if use_history else None,
+                     recent=recent,crate=crate,avoid_recordings=blocked_tracks)
     matches=verified_live_matches(ranked,verified_candidate,limit=MAX_RECOMMENDATIONS,expanded=True)
     by_match={m.track.path:m for m,identity in ranked}
     def brief(t):
@@ -325,7 +347,7 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     def collect(kind,items):
         out=[];attempts=0
         for path,meta in items:
-            if path in excluded or path==current.path or path not in tracks:continue
+            if path in excluded or path==current.path or path not in tracks or repeated(tracks[path]):continue
             if len(out)>=MAX_RECOMMENDATIONS or attempts>=CATEGORY_VERIFY_BUDGET:break
             attempts+=1
             track=tracks[path]
@@ -358,6 +380,7 @@ def parse_args(argv=None):
     p.add_argument("--artist",default="")
     p.add_argument("--mode",choices=MODES,default="combined")
     p.add_argument("--bpm",type=float,default=None)
+    p.add_argument("--crate",default="",help="Verified selected crate name, only exact scene labels contribute")
     p.add_argument("--no-history",action="store_true",help="Use musical content without optional history preference")
     p.add_argument("--allow-ellipsized-ocr",action="store_true",help="Allow unique explicitly truncated verified OCR identity")
     p.add_argument("--reference-portable-id",default=None,help="Exact local path from confirmed Serato deck asset")
@@ -387,7 +410,7 @@ def main(argv=None):
 def run(args,store=None,snapshot_provider=None):
     try:
         result=response_for(store or Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr,reference_portable_id=args.reference_portable_id,snapshot_provider=snapshot_provider,
-                            current_session_id=args.current_session_id,include_played=args.include_played,prepare_categories=args.prepare_categories,browse_categories=args.browse_categories)
+                            current_session_id=args.current_session_id,include_played=args.include_played,prepare_categories=args.prepare_categories,browse_categories=args.browse_categories,crate=args.crate)
     except Exception:
         # Only a generic error exits this process; paths or private track names
         # are never included in diagnostic output.

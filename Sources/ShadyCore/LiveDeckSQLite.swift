@@ -16,8 +16,10 @@ public enum LiveDeckSQLite {
         public let key: String
         /// Serato's per-load ever-played marker, never a live meter.
         public let markedPlayed:Bool?
+        /// Device name as recorded for this exact load, not a MIDI endpoint.
+        public let device:String?
         fileprivate static func empty(_ n: Int) -> Self {
-            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil,key:"",markedPlayed:nil)
+            .init(number:n,loaded:false,eventID:nil,loadedAt:nil,title:"",artist:"",portableID:"",bpm:nil,key:"",markedPlayed:nil,device:nil)
         }
     }
     public struct Snapshot: Equatable, Sendable {
@@ -65,13 +67,14 @@ public enum LiveDeckSQLite {
             try execute(db,"PRAGMA query_only=ON")
             try execute(db,"BEGIN")
             var hasPlayedMarker=false
+            var hasDevice=false
             for (table,required) in [
                 ("history_session",Set(["id","start_time","end_time"])),
                 ("history_entry",Set(["id","session_id","asset_id","deck","start_time","end_time","name","artist","portable_id","bpm","key"]))
             ] {
                 let fields=try query(db,"PRAGMA table_info(\(table))"){ text($0,1,limit:500).lowercased() }
                 guard required.isSubset(of:Set(fields)) else { return .unavailable("schema_unverified") }
-                if table=="history_entry" { hasPlayedMarker=fields.contains("played") }
+                if table=="history_entry" { hasPlayedMarker=fields.contains("played");hasDevice=fields.contains("device") }
             }
             struct Session {
                 let id:Int64?
@@ -88,6 +91,7 @@ public enum LiveDeckSQLite {
             let current=try query(db,"SELECT id FROM history_session WHERE end_time=-1 AND start_time>=? LIMIT 2",bind:{ sqlite3_bind_double($0,1,launchTime-2) }){ integer($0,0) }
             guard current.count==1,current[0]==sid else { return .unavailable("session_ambiguous") }
             let playedExpression=hasPlayedMarker ? "played" : "NULL"
+            let deviceExpression=hasDevice ? "device" : "NULL"
             // Serato 4.0.0 may leave older load records open after another
             // track is loaded into the same deck. Read the newest event for
             // each deck, including a closed newest event, so an old orphan
@@ -100,13 +104,14 @@ public enum LiveDeckSQLite {
                     let row:Row
                     let end:Double?
                 }
-                let events=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key,\(playedExpression),end_time FROM history_entry WHERE session_id=? AND CAST(deck AS TEXT)='\(n)' ORDER BY id DESC LIMIT 1",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Event in
+                let events=try query(db,"SELECT id,deck,start_time,name,artist,portable_id,bpm,key,\(playedExpression),end_time,\(deviceExpression) FROM history_entry WHERE session_id=? AND CAST(deck AS TEXT)='\(n)' ORDER BY id DESC LIMIT 1",bind:{ sqlite3_bind_int64($0,1,sid) }){ stmt -> Event in
                     let tempo=number(stmt,6)
                     let row=Row(number:n,loaded:true,eventID:integer(stmt,0),loadedAt:number(stmt,2),
                                 title:text(stmt,3,limit:500),artist:text(stmt,4,limit:500),
                                 portableID:text(stmt,5,limit:4096,trim:false),
                                 bpm:tempo.flatMap { (30...300).contains($0) ? $0 : nil },key:text(stmt,7,limit:64),
-                                markedPlayed:integer(stmt,8).flatMap { $0==0 ? false : $0==1 ? true : nil })
+                                markedPlayed:integer(stmt,8).flatMap { $0==0 ? false : $0==1 ? true : nil },
+                                device:sqlite3_column_type(stmt,10)==SQLITE_TEXT ? text(stmt,10,limit:128) : nil)
                     return Event(row:row,end:number(stmt,9))
                 }
                 guard let event=events.first else { continue }

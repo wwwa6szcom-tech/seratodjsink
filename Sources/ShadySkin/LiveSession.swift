@@ -181,18 +181,19 @@ enum LiveWorker {
                 identityVerified:row.loaded && !row.title.isEmpty && (!row.artist.isEmpty || !row.portableID.isEmpty),
                 isEmptyVerified:!row.loaded,isLoadedVerified:row.loaded,
                 portableID:row.loaded && !row.portableID.isEmpty ? row.portableID : nil,
-                loadEventID:row.eventID,loadedAt:row.loadedAt,markedPlayed:row.markedPlayed)
+                loadEventID:row.eventID,loadedAt:row.loadedAt,markedPlayed:row.markedPlayed,device:row.device)
         }
         return .init(decks:decks,status:"Serato 当前会话 · 实时载入状态 / Serato current loaded decks",
                      capability:decks.allSatisfy{$0.transport != .unknown},session:token,
                      databaseSessionID:sid,lastLoadedNumber:payload.lastLoaded)
     }
 
-    fileprivate static func prewarm(sessionID:Int64,token:UInt64) {
-        // Both native DB decks must be verified empty before the model calls
-        // this; low-priority process warms only metadata. Failure is optional.
+    fileprivate static func prewarm(token:UInt64) {
+        // Verified session waiting for a reference. Warm the same resident
+        // metadata snapshot used by the first recommendation. No history,
+        // media-file decoding, or background analysis. Failure is optional.
         let result:LiveLibraryReport?=try? LiveRecommendationProcess.shared.query(
-            arguments:["--status","--current-session-id=\(sessionID)"],
+            arguments:["--status","--no-history"],
             token:token,as:LiveLibraryReport.self)
         _=result
     }
@@ -362,10 +363,6 @@ final class LiveSessionModel: ObservableObject {
     @Published private(set) var s11Status="DJM-S11 监听未开启 / S11 MIDI monitor off"
     @Published private(set) var s11Snapshot=DJMS11MixerEvidence().snapshot
     private let s11=DJMS11Input()
-    private var markerSession:String?
-    private var priorPlayedFlags:[String:Bool]=[:]
-    private var freshPlayedMarks:[String:Date]=[:]
-
     func setS11Monitoring(_ enabled:Bool) {
         s11Monitoring=enabled
         UserDefaults.standard.set(enabled,forKey:"DJNB.s11.monitor")
@@ -384,40 +381,21 @@ final class LiveSessionModel: ObservableObject {
         if s11Snapshot != s11.snapshot { s11Snapshot=s11.snapshot }
         if s11Status != s11.status { s11Status=s11.status }
     }
-    private func observePlayedMarks(_ database:LiveDeckReport) {
-        let session=database.session.map { "\($0)|\(database.databaseSessionID ?? 0)" }
-        if markerSession != session {
-            markerSession=session;priorPlayedFlags=[:];freshPlayedMarks=[:]
-        }
-        var active=Set<String>()
-        let now=Date()
-        for deck in database.decks {
-            guard let id=deck.identity,let mark=deck.markedPlayed else { continue }
-            active.insert(id)
-            if priorPlayedFlags[id]==false && mark { freshPlayedMarks[id]=now }
-            priorPlayedFlags[id]=mark
-        }
-        priorPlayedFlags=priorPlayedFlags.filter { active.contains($0.key) }
-        freshPlayedMarks=freshPlayedMarks.filter { active.contains($0.key) && now.timeIntervalSince($0.value)<=12 }
-    }
     private func applyS11Routes(_ report:LiveDeckReport)->LiveDeckReport {
         guard report.databaseVerified,s11Monitoring,s11Snapshot.connected,s11Snapshot.routingConfirmed else { return report }
         let mapped=report.decks.map { deck -> LiveDeck in
             if deck.isEmptyVerified { return deck.withTransport(.stopped,output:.silent) }
+            guard deck.s11Recorded else { return deck }
             switch s11Snapshot.route(for:deck.number) {
             case .closed:
                 // Physically closed channel route, regardless of transport.
                 return deck.withTransport(deck.transport,output:.silent)
             case .open:
-                if deck.transport == .playing {
+                if deck.transport == .playing || deck.channelSignal == .present {
                     return deck.withTransport(deck.transport,output:.audible)
                 }
-                // A same-event fresh Serato played transition is independent
-                // playback evidence; a previously true flag alone is not.
-                if deck.transport == .unknown,let id=deck.identity,
-                   let date=freshPlayedMarks[id],Date().timeIntervalSince(date)<=12 {
-                    return deck.withTransport(deck.transport,output:.audible)
-                }
+                // A fresh playback marker alone remains a provisional musical
+                // reference; never promote it to measured audible output.
                 return deck.withTransport(deck.transport,output:.unknown)
             case .unknown:
                 return deck.withTransport(deck.transport,output:.unknown)
@@ -477,6 +455,7 @@ final class LiveSessionModel: ObservableObject {
     private var pollInFlight=false
     private var lastFallbackProbe:Date?
     private var visualPollInFlight=false
+    private var lastVisualStarted:Date?
     private var visualCache:(report:LiveDeckReport,signature:String,date:Date)?
     private var databaseSessionID:Int64?
     private var prewarmedSession:String?
@@ -522,6 +501,8 @@ final class LiveSessionModel: ObservableObject {
         }
     }
     private var latestIdentity: String?
+    private var referenceTempo:Double?
+    private var referenceTempoIdentity:String?
     private var sessionToken:String?
     private var tracker=LiveReferenceTracker()
     private var lastReport:LiveDeckReport?
@@ -681,7 +662,6 @@ final class LiveSessionModel: ObservableObject {
                 }
                 if let database,database.databaseVerified {
                     self.refreshS11Snapshot()
-                    self.observePlayedMarks(database)
                     // The database authenticates exact loaded identities, not
                     // transport. Reuse fresh evidence only for the same event;
                     // changing a standby candidate must not erase the active
@@ -702,7 +682,7 @@ final class LiveSessionModel: ObservableObject {
                         }
                         if self.referenceDeck != nil { self.lastReferenceAt=now }
                     } else { self.consume(observed) }
-                    self.warmEmptyDecks(database)
+                    self.warmIfWaiting(database)
                     if self.visualEnabled,database.decks.contains(where:{$0.isLoadedVerified}),#available(macOS 14.0,*) {
                         self.startVisual(database,token:token)
                     } else if !self.visualEnabled && self.referenceDeck==nil &&
@@ -732,20 +712,25 @@ final class LiveSessionModel: ObservableObject {
         }
     }
 
-    private func warmEmptyDecks(_ database:LiveDeckReport) {
-        guard database.databaseVerified,database.decks.allSatisfy({$0.isEmptyVerified}),
+    private func warmIfWaiting(_ database:LiveDeckReport) {
+        guard database.databaseVerified,referenceDeck==nil,!preparationRunning,
               let sid=database.databaseSessionID,let session=database.session,
               !queryInFlight,libraryCount>0 else { return }
         let marker=session+"|"+String(sid)
         guard prewarmedSession != marker else { return }
         prewarmedSession=marker
         let token=LiveRecommendationProcess.shared.lifecycleToken()
-        io.async { LiveWorker.prewarm(sessionID:sid,token:token) }
+        io.async { LiveWorker.prewarm(token:token) }
     }
 
     @available(macOS 14.0,*)
     private func startVisual(_ base:LiveDeckReport,token:UUID) {
         guard !visualPollInFlight,base.session != nil else { return }
+        // Native DB still polls at 1.5s. Limit expensive visual enrichment
+        // once a hardware playback marker already supplies a reference.
+        if base.decks.contains(where:{$0.s11Recorded && $0.markedPlayed==true}),
+           lastVisualStarted.map({Date().timeIntervalSince($0)<2.5})==true { return }
+        lastVisualStarted=Date()
         visualPollInFlight=true
         let capturedSignature=base.databaseSignature
         let capturedSession=base.session
@@ -764,11 +749,13 @@ final class LiveSessionModel: ObservableObject {
                   let current=self.lastReport,current.session==capturedSession,
                   visual.session==capturedSession else { return }
             if current.databaseVerified {
-                // Reject old OCR when either deck was replaced/ejected, even
-                // if the replacement has the same visible title.
+                // Refresh the current session. Merge only exact matching load
+                // events per deck; an unrelated standby change must not
+                // erase valid evidence from the unchanged playing deck.
                 guard let capturedSignature,let refreshed,refreshed.databaseVerified,
-                      refreshed.session==capturedSession,refreshed.databaseSignature==capturedSignature,
-                      current.databaseSignature==capturedSignature else {
+                      refreshed.session==capturedSession,refreshed.databaseSessionID==base.databaseSessionID,
+                      current.databaseSessionID==base.databaseSessionID,
+                      current.databaseSignature==refreshed.databaseSignature else {
                     self.status="唱盘载入状态在读取期间变化，正在重新核验 / Deck changed during capture; retrying"
                     return
                 }
@@ -777,7 +764,6 @@ final class LiveSessionModel: ObservableObject {
                     return
                 }
                 self.visualCache=(visual,capturedSignature,started)
-                self.observePlayedMarks(refreshed)
                 self.refreshS11Snapshot()
                 self.consume(self.applyS11Routes(self.mergeDatabase(refreshed,evidence:visual)))
             } else if capturedSignature==nil {
@@ -793,12 +779,12 @@ final class LiveSessionModel: ObservableObject {
                   let other=evidence.decks.first(where:{$0.number==row.number && $0.identityVerified && !$0.isStale}),
                   other.identity==row.identity,other.loadEventID==row.loadEventID,
                   other.portableID==row.portableID,
-                  other.transport != .unknown || other.output != .unknown || other.channelSignal != .unknown
+                  other.transport != .unknown || other.output != .unknown || other.channelSignal != .unknown || other.liveTempoVerified
             else { return row }
             // Conflicting positive transport cues are not combined. The
             // loaded identity and its exact local portable ID remain intact.
             let transport:LiveDeck.Transport=row.transport != .unknown && other.transport != .unknown && row.transport != other.transport ? .unknown : other.transport
-            return row.withTransport(transport,bpm:other.bpm,output:other.output,channelSignal:other.channelSignal)
+            return row.withTransport(transport,bpm:other.bpm,output:other.output,channelSignal:other.channelSignal,liveTempoVerified:other.liveTempoVerified)
         }
         let allKnown=combined.allSatisfy{$0.transport != .unknown}
         // Expose the actual capture/control verification step rather than
@@ -830,16 +816,15 @@ final class LiveSessionModel: ObservableObject {
 
     private func clearReferenceState() {
         LiveRecommendationProcess.shared.stop()
-        activeDeck=nil;referenceDeck=nil;referenceStale=false;latestIdentity=nil;clearMatches()
+        activeDeck=nil;referenceDeck=nil;referenceStale=false;latestIdentity=nil;referenceTempo=nil;referenceTempoIdentity=nil;clearMatches()
         referenceLabel="等待唱盘 / Waiting for deck"
         queryGeneration=UUID();queryPending=false;retryAfter=nil
         cancelHistoryRetry()
         knownDecks=[:];lastReport=nil;lastReferenceAt=nil;manualDeck=nil;tracker.reset()
-        sessionToken=nil;databaseSessionID=nil;visualCache=nil;prewarmedSession=nil;quickSessionMarker=nil
+        sessionToken=nil;databaseSessionID=nil;visualCache=nil;lastVisualStarted=nil;prewarmedSession=nil;quickSessionMarker=nil
         playedTracks=[];sessionRecordedCount=nil;playedHistoryState=nil;lastHistoryTrack=nil
         previousDeck=nil;previousDeckGenre=nil;lastReferenceReason=nil
         lastConfirmedAutomaticDeck=nil;lastConfirmedAutomaticGenre=nil
-        markerSession=nil;priorPlayedFlags=[:];freshPlayedMarks=[:]
     }
 
     func selectReferenceDeck(_ number:Int?) {
@@ -859,6 +844,7 @@ final class LiveSessionModel: ObservableObject {
         case .audible:return s11Monitoring && s11Snapshot.routingConfirmed ?
             "S11 推子与播放证据（主输出推断） / S11 fader + play evidence" :
             "软件混音通路已确认 / Mixer route verified"
+        case .recordedPlay:return "Serato 播放记录推断 · 主输出未验证 / Serato played marker; provisional reference"
         case .lastLoaded:return "最后载入 / Last loaded"
         case .soleLoaded:return "已载入（待播放） / Loaded (before playback)"
         case .verifiedLoaded:return "已确认载入 · 另一唱盘待确认 / Verified loaded deck"
@@ -880,6 +866,29 @@ final class LiveSessionModel: ObservableObject {
         if let last=lastReport,last.databaseVerified != report.databaseVerified { tracker.reset() }
         lastReport=report
         status=report.status
+        if report.databaseVerified,report.decks.contains(where:{$0.s11Recorded}) {
+            let labels=report.decks.map { deck -> String in
+                let state:String
+                if deck.isEmptyVerified { state="空盘" }
+                else if deck.output == .silent { state="通路关闭" }
+                else if deck.output == .audible { state="通路+播放证据" }
+                else if deck.markedPlayed==true { state="已记播放" }
+                else if deck.transport == .playing || deck.channelSignal == .present { state="试听/接歌待确认" }
+                else { state="已载入" }
+                return "D\(deck.number) \(state)"
+            }.joined(separator:" · ")
+            let englishLabels=report.decks.map { deck -> String in
+                let state:String
+                if deck.isEmptyVerified { state="empty" }
+                else if deck.output == .silent { state="route closed" }
+                else if deck.output == .audible { state="route + play" }
+                else if deck.markedPlayed==true { state="recorded play" }
+                else if deck.transport == .playing || deck.channelSignal == .present { state="cue or transition?" }
+                else { state="loaded" }
+                return "D\(deck.number) \(state)"
+            }.joined(separator:" · ")
+            status=labels+"（主输出未实测） / "+englishLabels+" (master unmeasured)"
+        }
         guard report.session != nil else {
             decks=[.unknown(1),.unknown(2)]
             recommendationStatus="等待 Serato / Waiting for Serato"
@@ -912,7 +921,8 @@ final class LiveSessionModel: ObservableObject {
             case .unknown:transport = .unknown
             }
             return .init(number:value.number,identity:value.identity,
-                         emptyVerified:value.isEmptyVerified && !value.isStale,transport:transport,output:value.output,channelSignal:value.channelSignal)
+                         emptyVerified:value.isEmptyVerified && !value.isStale,transport:transport,output:value.output,channelSignal:value.channelSignal,
+                         recordedPlayed:value.markedPlayed,s11Recorded:value.s11Recorded)
         }
         let picked=tracker.choose(observations,manual:manualDeck,currentSessionVerified:report.databaseVerified,
                                   recordedLastLoaded:report.lastLoadedNumber)
@@ -957,7 +967,13 @@ final class LiveSessionModel: ObservableObject {
         lastReferenceReason=picked.reason
         referenceDeck=a;referenceStale=false;lastReferenceAt=now
         referenceLabel=referenceText(picked.reason)
-        let bpm=a.bpm.map { String(format:"%.0f",$0) } ?? ""
+        let tempoIdentity="\(a.number)|\(a.identity ?? "")"
+        if referenceTempoIdentity != tempoIdentity {
+            referenceTempoIdentity=tempoIdentity;referenceTempo=a.bpm
+        } else if a.liveTempoVerified,let now=a.bpm,referenceTempo.map({ abs(now-$0)>=max(2,$0*0.02) }) ?? true {
+            referenceTempo=now
+        }
+        let bpm=referenceTempo.map { String(format:"%.0f",$0) } ?? ""
         let identity="\(a.number)|\(a.identity ?? "")|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
         if latestIdentity != identity {
             latestIdentity=identity
@@ -983,7 +999,13 @@ final class LiveSessionModel: ObservableObject {
         queryPending=false
         let token=UUID()
         queryGeneration=token
-        let deck=referenceDeck
+        // If a fresh capture briefly cannot read the platter tempo,
+        // don't silently rerank to the original file BPM for the same load.
+        let deck=referenceDeck.map { value in
+            let id="\(value.number)|\(value.identity ?? "")"
+            guard id==referenceTempoIdentity,let tempo=referenceTempo else { return value }
+            return value.withTransport(value.transport,bpm:tempo)
+        }
         let currentMode=mode
         let currentAvoidRepeats=avoidRepeats
         let currentSessionID=databaseSessionID

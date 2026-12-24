@@ -272,24 +272,46 @@ class CategoryMemory:
         last_play=summary["last_play"];history_count=summary["history_count"]
         links=summary["links"]; prev=None;processed=0
         for (_session,_start),group in groupby(entries,key=lambda row:(row[0],row[1])):
-            unique=None;size=0
+            # Serato can add duplicated same-second history rows, including
+            # same-file/cross-deck reloads. A single exact path is one
+            # qualified selection; multiple competing paths remain ambiguous
+            # and interrupt directional evidence.
+            resolved={}
+            invalid=False
             for row in group:
                 processed+=1
                 if processed%256==0:check_budget()
-                size+=1
                 sid,begin,end,eid,aid,raw,deck,session_start,session_end=row
                 if (_epoch(session_start,now) is None or _epoch(session_end,now) is None
-                    or begin<session_start or session_end<end):continue
+                    or begin<session_start or session_end<end):
+                    invalid=True;continue
                 path=self._resolve_history(summary,aid,raw)
-                if path:
-                    last_play[path]=max(last_play.get(path,0),int(end))
-                    history_count[path]+=1
-                unique=(sid,int(begin),int(end),str(deck),path)
-            evt=unique if size==1 else None
-            if evt is None:
-                prev=None
-                continue
+                if not path:invalid=True;continue
+                existing=resolved.get(path)
+                if existing:
+                    # Cross-deck simultaneous same path: do not choose the
+                    # physical deck arbitrarily, but count the recording once.
+                    deck=existing[3] if existing[3]==str(deck) else ""
+                    end=max(existing[2],int(end))
+                resolved[path]=(sid,int(begin),int(end),str(deck),path)
+            for path,evt in resolved.items():
+                sid,begin,end,deck,path=evt
+                last_play[path]=max(last_play.get(path,0),end)
+                repeated=bool(prev is not None and prev[0]==sid and prev[4]==path
+                              and begin<=prev[2]+30)
+                # Adjacent overlapping/reloaded exact same path does not
+                # learn another repetition. A later deliberate repeat after
+                # a different qualified selection or real gap still counts.
+                if not repeated:history_count[path]+=1
+            if invalid or len(resolved)!=1:
+                prev=None;continue
+            evt=next(iter(resolved.values()))
             sid,begin,end,deck,path=evt
+            if prev is not None and prev[0]==sid and prev[4]==path and begin<=prev[2]+30:
+                # Carry the latest deck for a known reload; never create a
+                # self-transition. Preserve the earliest dwell start.
+                prev=(sid,prev[1],max(prev[2],end),deck,path)
+                continue
             # Store all directional links once. Lookback is then calculated
             # for the requested reference with binary search, not rescanning SQL.
             if (prev is not None and prev[0]==sid and prev[4] and path and path!=prev[4]

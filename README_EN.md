@@ -1,10 +1,10 @@
-# DJ NB 0.3.10 · Feature Test · by: ACKARY
+# DJ NB 0.3.11 · Feature Test · by: ACKARY
 
-**0.3.10 device regression candidate:** addresses reported unverified DVS playback and a global search that focused but did not paste. The misaligned visual-skin overlay is retired; prepared native assets retain guarded backups/restoration. Independent initialization from factory stock is not implemented. The user will perform live-device qualification.
+**0.3.11 hardware regression candidate:** improves reference selection and recommendation context after a real external-mixer session showed cue audition, looping, tempo changes, duplicate loads and genre segments. Actual external mixer output still needs hardware qualification. Independent native skin initialization is not implemented; existing guarded backups/restoration remain available.
 
 A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 
-[简体中文](README.md) · [Test plan](docs/LIVE_0310_ACCEPTANCE.md) · [Native adapter capabilities](docs/NATIVE_SKIN_CAPABILITIES.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
+[简体中文](README.md) · [Test plan](docs/LIVE_0311_ACCEPTANCE.md) · [Native adapter capabilities](docs/NATIVE_SKIN_CAPABILITIES.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
 
 ## SKIN
 
@@ -14,9 +14,9 @@ This is not a fresh-install bootstrap. It only replaces explicitly selected exte
 
 ## FLOW
 
-Local audio feature analysis and content-based audio embedding similarity, alongside BPM, harmonic key, genre, energy and half/double tempo rules. No previous plays are required. Confirmed recent history is optional and adds at most three points to suitable candidates; it never establishes live playback. Rule fallback is labeled. Incremental analysis, offline AST model in Full AI, native compact performance panel, transparency and collapsed circle. Calibrated vertical, horizontal and extended two-deck observation and copy-to-search require verified context; otherwise show unavailable or copy complete track title and artist only. Real macOS fullscreen/Spaces, deck monitoring and search behavior require manual qualification. Four scrollable categories (AI, historical transitions, new within 15 days, and long unplayed with known history) with up to 72 results per category, 12 per page. Lightweight resident ranking and direct SQLite deck observation reduce live CPU load. No upload of music, automatic playback, or modification of the source library.
+Local audio feature analysis and content-based audio embedding similarity, alongside BPM, harmonic key, genre, energy and half/double tempo rules. No previous plays are required. Confirmed recent history is optional and adds at most three points to suitable candidates; it never establishes live master output. Verified recent closed plays can inform the last-three-to-five track style context and explicitly labeled low-confidence tempo/genre bridges. Remix and transition editions are distinguished; verified live BPM takes priority. Automatic selected-crate identification is not yet implemented. Rule fallback is labeled. Incremental analysis, offline AST model in Full AI, native compact performance panel, transparency and collapsed circle. Calibrated vertical, horizontal and extended two-deck observation and copy-to-search require verified context; otherwise show unavailable or copy complete track title and artist only. Real macOS fullscreen/Spaces, deck monitoring and search behavior require manual qualification. Four scrollable categories (AI, historical transitions, new within 15 days, and long unplayed with known history) with up to 72 results per category, 12 per page. Lightweight resident ranking and direct SQLite deck observation reduce live CPU load. No upload of music, automatic playback, or modification of the source library.
 
-On first launch, approve detected music folders via a native authorization wizard. Serato list metadata imports directly, never recursively scans folders; automatic refresh at app or Serato launch. Audio analysis runs in local, pausable batches outside performance. Current open session records identify loaded decks, not playback itself. See [library import](docs/LIBRARY_IMPORT.md).
+On first launch, approve detected music folders via a native authorization wizard. Serato list metadata imports directly, never recursively scans folders; automatic refresh at app or Serato launch. Audio analysis runs in local, pausable batches outside performance. Current open session records identify loaded decks; fresh, exact DJM-S11 played marks can support a clearly provisional recommendation reference, but never establish actual master output. Candidate churn or a cue jump should not automatically replace that reference. See [library import](docs/LIBRARY_IMPORT.md).
 
 ## Build / install
 
