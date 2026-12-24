@@ -1,10 +1,12 @@
-# DJ NB 0.3.10 · Feature Test · by: ACKARY
+# DJ NB 0.3.11 · Feature Test · by: ACKARY
 
 **0.3.10 device regression candidate:** addresses reported unverified DVS playback and a global search that focused but did not paste. The misaligned visual-skin overlay is retired; prepared native assets retain guarded backups/restoration. Independent initialization from factory stock is not implemented. The user will perform live-device qualification.
 
+**0.3.11:** Verified output evidence cannot be overridden by a quiet-looking opposing meter. Live diagnostics copies a bounded, in-memory anonymous state-change trace (no track names, paths or images) along with permission and library counts. Actual DJM-S11/DVS validation remains outstanding.
+
 A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 
-[简体中文](README.md) · [Test plan](docs/LIVE_0310_ACCEPTANCE.md) · [Native adapter capabilities](docs/NATIVE_SKIN_CAPABILITIES.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
+[简体中文](README.md) · [Test plan](docs/LIVE_0311_ACCEPTANCE.md) · [Native adapter capabilities](docs/NATIVE_SKIN_CAPABILITIES.md) · [Audio AI design](docs/AI_CONTENT_RECOMMENDATION.md)
 
 ## SKIN
 

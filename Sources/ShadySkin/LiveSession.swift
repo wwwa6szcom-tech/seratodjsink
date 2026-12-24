@@ -275,6 +275,10 @@ final class LiveSessionModel: ObservableObject {
     @Published private(set) var previousDeckGenre:LiveGenreReference?
     @Published var showPlayedHistory=false
     private var lastReferenceReason:LiveReferenceTracker.Reason?
+    private var liveDiagnosticTrace=LiveDiagnosticTrace()
+    // Identities are compared only in RAM; only counters leave this process.
+    private var diagnosticIdentity:[Int:String]=[:]
+    private var diagnosticRevision:[Int:Int]=[:]
     private var lastConfirmedAutomaticDeck:LiveDeck?
     private var lastConfirmedAutomaticGenre:LiveGenreReference?
     var previousTrackTitle:String? { previousDeck?.title ?? lastHistoryTrack?.title }
@@ -867,6 +871,7 @@ final class LiveSessionModel: ObservableObject {
     }
 
     private func consume(_ report: LiveDeckReport) {
+        defer { recordLiveDiagnostic(report) }
         let now=Date()
         if report.session != sessionToken ||
             (report.databaseSessionID != nil && databaseSessionID != nil && report.databaseSessionID != databaseSessionID) ||
@@ -969,6 +974,49 @@ final class LiveSessionModel: ObservableObject {
         } else if let date=retryAfter,date<=Date() {
             retryAfter=nil;queryCurrent(force:true)
         }
+    }
+
+    private func recordLiveDiagnostic(_ report:LiveDeckReport) {
+        func snapshot(_ number:Int)->LiveDiagnosticTrace.Deck {
+            let d=report.decks.first(where:{$0.number==number}) ?? .unknown(number)
+            let identity:LiveDiagnosticTrace.Deck.Identity
+            if d.isStale { identity = .stale }
+            else if d.isEmptyVerified {
+                identity = .empty
+                diagnosticIdentity[number]=nil
+            } else if let id=d.identity {
+                identity = .verified
+                if diagnosticIdentity[number] != id {
+                    diagnosticRevision[number,default:0]+=1
+                    diagnosticIdentity[number]=id
+                }
+            } else { identity=d.isLoadedVerified ? .loaded : .unknown }
+            let transport:LiveVisualTransport=d.transport == .playing ? .playing : d.transport == .stopped ? .stopped : .unknown
+            return .init(identity:identity,revision:diagnosticRevision[number,default:0],
+                         transport:d.isStale ? .unknown : transport,
+                         signal:d.isStale ? .unknown : d.channelSignal,
+                         output:d.isStale ? .unknown : d.output)
+        }
+        if report.session==nil { diagnosticIdentity.removeAll() }
+        let left=snapshot(1),right=snapshot(2)
+        liveDiagnosticTrace.record(.init(left:left,right:right,session:report.session != nil,
+            database:report.databaseVerified,capability:report.capability,visual:visualEnabled,
+            s11Connected:s11Snapshot.connected,routed:s11Snapshot.routingConfirmed,
+            reference:referenceDeck?.number,stale:referenceStale,manual:manualDeck,
+            reason:referenceDeck==nil ? nil : lastReferenceReason),
+            uptime:ProcessInfo.processInfo.systemUptime)
+    }
+
+    func copyLiveDiagnostics() {
+        let version=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "development"
+        let header="DJ NB \(version) | \(ProcessInfo.processInfo.operatingSystemVersionString)\n" +
+            "AX=\(AXIsProcessTrusted()) screen=\(CGPreflightScreenCaptureAccess()) observing=\(observing) library=\(libraryCount) audio=\(audioCount)\n" +
+            "AI=\(matches.count) habits=\(habitMatches.count) new=\(newMatches.count) dormant=\(dormantMatches.count) querying=\(queryInFlight)\n"
+        let board=NSPasteboard.general
+        board.clearContents()
+        if board.setString(header+liveDiagnosticTrace.report,forType:.string) {
+            feedback="已复制匿名诊断，可粘贴发送 / Anonymous diagnostics copied"
+        } else { feedback="诊断复制失败 / Diagnostics copy failed" }
     }
 
     private func queryCurrent(force: Bool) {

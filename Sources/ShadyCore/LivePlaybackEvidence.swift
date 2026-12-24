@@ -626,11 +626,23 @@ public struct LiveReferenceTracker: Sendable {
             guard let o=loaded.first(where:{$0.number==manual}),let id=o.identity else { return nil }
             return .init(number:o.number,identity:id,reason:.manual)
         }
+        // A verified output route outranks an ambiguous visual meter.
+        // When both routes are audible, a quiet-looking meter cannot prove
+        // the other output has stopped. Preserve an established reference.
+        let audible=loaded.filter { $0.output == .audible }
+        if audible.count==1,let o=audible.first,
+           let opposite=valid.first(where:{$0.number != o.number}),
+           opposite.output == .silent || opposite.emptyVerified,
+           let id=o.identity {
+            let pick=Choice(number:o.number,identity:id,reason:.audible)
+            selected=pick;return pick
+        }
         // A verified single active channel and opposite quiet channel are
         // direct, current evidence without requiring the transport to stop.
         // Do not override an independently measured S11 closed output route.
         if let signal=loaded.first(where:{$0.channelSignal == .present && $0.output != .silent}),
            let opposite=valid.first(where:{$0.number != signal.number}),
+           opposite.output != .audible,
            opposite.channelSignal == .quiet || opposite.emptyVerified || opposite.output == .silent,
            let id=signal.identity {
             let reason:Reason=signal.output == .audible ? .audible : .channelSignal
@@ -662,7 +674,7 @@ public struct LiveReferenceTracker: Sendable {
         // or ejected former transport permits a conservative handoff. This
         // choice is explicitly labeled playing rather than audible.
         let transportHandoff=candidate.transport == .playing &&
-            (opposite.emptyVerified || opposite.transport == .stopped || opposite.channelSignal == .quiet)
+            (opposite.emptyVerified || opposite.transport == .stopped || (opposite.channelSignal == .quiet && opposite.output != .audible))
         guard outputHandoff || transportHandoff else { return nil }
         selected=next;return next
     }
