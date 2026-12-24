@@ -162,6 +162,34 @@ extension LivePlaybackEvidence {
         return left>=2 && Double(left)>Double(right)*1.4
     }
 
+    /// The preceding-track glyph immediately left of Play is a vertical bar
+    /// plus left-facing triangle. Checking both controls localizes the
+    /// transport row without relying on OCR of a logo or tiny SYNC text.
+    public static func previousGlyph(_ pixels:[LiveVisualRGB],width:Int,height:Int) -> Bool {
+        guard width>=12,height>=12,pixels.count==width*height else { return false }
+        var points:[(x:Int,y:Int)]=[]
+        for y in 0..<height { for x in 0..<width {
+            let p=pixels[y*width+x]
+            if p.high>=108,p.high-p.low<45 { points.append((x,y)) }
+        }}
+        guard let minX=points.map({$0.x}).min(),let maxX=points.map({$0.x}).max(),
+              let minY=points.map({$0.y}).min(),let maxY=points.map({$0.y}).max() else { return false }
+        let w=maxX-minX+1,h=maxY-minY+1
+        guard w>=7,h>=5,(0.25...0.88).contains(Double(w)/Double(width)),
+              (0.20...0.88).contains(Double(h)/Double(height)),
+              (0.55...1.8).contains(Double(w)/Double(h)),
+              (0.30...0.72).contains(Double(minX+maxX)/2/Double(width)),
+              (0.30...0.72).contains(Double(minY+maxY)/2/Double(height)),
+              (0.25...0.78).contains(Double(points.count)/Double(w*h)) else { return false }
+        let counts=(minX...maxX).map { x in points.filter{$0.x==x}.count }
+        let quarter=max(1,w/4)
+        guard let left=counts.prefix(quarter).max(),let right=counts.suffix(quarter).max(),
+              let middle=counts.dropFirst(quarter).dropLast(quarter).min()
+        else { return false }
+        return Double(left)>=Double(h)*0.70 && Double(right)>=Double(h)*0.58
+            && Double(middle)<=Double(h)*0.52
+    }
+
     /// Serato's top title line includes a fixed duration; use the top of the
     /// two stacked *platter* timers instead. The lower timer is remaining time.
     public static func elapsedPlatterTime(_ timers: [(value: Double, x: Double, y: Double)],
@@ -187,5 +215,109 @@ extension LivePlaybackEvidence {
             return max(0,totalDuration-abs(rest))
         }
         return nil
+    }
+}
+
+/// Select a recommendation *reference*, not mixer audibility. It remembers
+/// only positively observed headers within one running Serato session.
+/// Missing observations are never treated as ejections or load events.
+public struct LiveReferenceTracker: Sendable {
+    public enum Reason: String, Equatable, Sendable {
+        case playing, lastLoaded, soleLoaded, verifiedLoaded, manual
+    }
+    public struct Observation: Equatable, Sendable {
+        public let number:Int
+        public let identity:String?
+        public let emptyVerified:Bool
+        public let transport:LiveVisualTransport
+        public init(number:Int,identity:String?,emptyVerified:Bool,transport:LiveVisualTransport) {
+            self.number=number;self.identity=identity;self.emptyVerified=emptyVerified;self.transport=transport
+        }
+    }
+    public struct Choice: Equatable, Sendable {
+        public let number:Int
+        public let identity:String
+        public let reason:Reason
+    }
+    private enum Known: Equatable, Sendable { case empty;case loaded(String) }
+    private var known:[Int:Known]=[:]
+    private var lastLoaded:Choice?
+    public init() {}
+    public mutating func reset() { known=[:];lastLoaded=nil }
+
+    public mutating func choose(_ observations:[Observation],manual:Int?=nil) -> Choice? {
+        let valid=observations.filter { $0.number==1 || $0.number==2 }
+        guard Set(valid.map(\.number)).count==valid.count else { return nil }
+        var changes:[Choice]=[]
+        for obs in valid {
+            if obs.emptyVerified,obs.identity==nil {
+                known[obs.number] = .empty
+                if lastLoaded?.number==obs.number { lastLoaded=nil }
+            } else if let id=obs.identity,!id.isEmpty,!obs.emptyVerified {
+                let value=Known.loaded(id)
+                if let old=known[obs.number],old != value {
+                    if case let .loaded(previous)=old,Self.sameDisplay(previous,id) {
+                        // Changing layout can reveal or clip the same text.
+                        // Never invent a load event from such a display change.
+                        if lastLoaded?.number==obs.number,lastLoaded?.identity==previous {
+                            lastLoaded = .init(number:obs.number,identity:id,reason:.lastLoaded)
+                        }
+                    } else {
+                        changes.append(.init(number:obs.number,identity:id,reason:.lastLoaded))
+                    }
+                }
+                known[obs.number]=value
+                if lastLoaded?.number==obs.number,lastLoaded?.identity != id { lastLoaded=nil }
+            }
+        }
+        // Two simultaneous observations cannot establish relative load order.
+        if changes.count==1 { lastLoaded=changes[0] }
+        else if changes.count>1 { lastLoaded=nil }
+
+        let loaded=valid.filter { $0.identity?.isEmpty==false && !$0.emptyVerified }
+        if let manual {
+            guard let o=loaded.first(where:{$0.number==manual}),let id=o.identity else { return nil }
+            return .init(number:o.number,identity:id,reason:.manual)
+        }
+        let players=loaded.filter { $0.transport==.playing }
+        if players.count==1,let o=players.first,let id=o.identity,
+           valid.contains(where:{$0.number != o.number && ($0.transport == .stopped || $0.emptyVerified)}) {
+            return .init(number:o.number,identity:id,reason:.playing)
+        }
+        if let last=lastLoaded,loaded.contains(where:{$0.number==last.number && $0.identity==last.identity}) { return last }
+        // One loaded header and a positively observed empty opposite deck are
+        // enough for a pre-play reference, but not evidence of last load order.
+        if loaded.count==1,let only=loaded.first,let id=only.identity {
+            let otherEmpty=valid.contains(where:{$0.number != only.number && $0.emptyVerified})
+            return .init(number:only.number,identity:id,reason:otherEmpty ? .soleLoaded : .verifiedLoaded)
+        }
+        return nil
+    }
+
+    /// Solely suppress false load events when layouts show the same visible
+    /// prefix with an explicit ellipsis. The library worker still must
+    /// independently verify unique track identity before generating matches.
+    private static func sameDisplay(_ left:String,_ right:String)->Bool {
+        if left==right { return true }
+        let a=left.components(separatedBy:"|"),b=right.components(separatedBy:"|")
+        guard a.count==2,b.count==2 else { return false }
+        func normalize(_ value:String)->String {
+            value.precomposedStringWithCompatibilityMapping.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        }
+        func visible(_ value:String)->(String,Bool) {
+            let text=normalize(value)
+            if text.hasSuffix("...") { return (String(text.dropLast(3)).trimmingCharacters(in:.whitespaces),true) }
+            if text.hasSuffix("…") { return (String(text.dropLast()).trimmingCharacters(in:.whitespaces),true) }
+            return (text,false)
+        }
+        func equivalent(_ x:String,_ y:String)->Bool {
+            let (p,px)=visible(x),(q,qx)=visible(y)
+            if p==q { return true }
+            if px,p.filter({$0.isLetter || $0.isNumber}).count>=8,q.hasPrefix(p) { return true }
+            if qx,q.filter({$0.isLetter || $0.isNumber}).count>=8,p.hasPrefix(q) { return true }
+            return false
+        }
+        return (normalize(a[0])==normalize(b[0]) && equivalent(a[1],b[1])) ||
+               (normalize(a[1])==normalize(b[1]) && equivalent(a[0],b[0]))
     }
 }

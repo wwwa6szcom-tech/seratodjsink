@@ -15,6 +15,7 @@ actor LiveVisionObserver {
         let artist:String
         let seconds:Double?
         let button:LiveVisualSample.Button
+        let controlVerified:Bool
         let empty:Bool
         let bpm:Double?
         var identity:String { empty ? "" : title+"|"+artist }
@@ -26,24 +27,32 @@ actor LiveVisionObserver {
     private var samples:[Int:[LiveVisualSample]]=[:]
     private var lastWindow:CGWindowID?
     private var lastLayout:LiveVisualLayout?
+    private var headers:[Int:(identity:String,empty:Bool,count:Int,stamp:Double)]=[:]
+    private var lastAnchor:LayoutAnchor?
     private let contrastContext=CIContext(options:nil)
-    func reset() { samples=[:]; lastWindow=nil; lastLayout=nil }
+    func reset() { samples=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil }
 
     @available(macOS 14.0,*)
     func observe() async -> LiveDeckReport {
-        guard CGPreflightScreenCaptureAccess(),
-              let running=LiveAX.runningSerato(),running.version=="4.0.0" else {
-            reset();return .unavailable("屏幕识别仅支持已授权的 Serato 4.0.0 双唱盘布局 / Visual layout not supported")
+        guard let running=LiveAX.runningSerato() else {
+            reset();return .unavailable("未检测到 Serato / Serato unavailable")
+        }
+        let session=running.session
+        func unavailable(_ message:String)->LiveDeckReport {
+            .unavailable(message,session:session)
+        }
+        guard CGPreflightScreenCaptureAccess(),running.version=="4.0.0" else {
+            reset();return unavailable("屏幕识别仅支持已授权的 Serato 4.0.0 双唱盘布局 / Visual layout not supported")
         }
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
             let windows=content.windows.filter {
                 $0.owningApplication?.processID==running.app.processIdentifier
                     && $0.frame.width>=950 && $0.frame.height>=560
-                    && (($0.title ?? "").lowercased().contains("serato dj pro"))
+                    && (($0.title ?? "").isEmpty || ($0.title ?? "").lowercased().contains("serato dj pro"))
             }
             guard windows.count==1,let w=windows.first else {
-                reset();return .unavailable("无法唯一确认 Serato 双唱盘窗口 / No unique Serato window")
+                reset();return unavailable("无法唯一确认 Serato 双唱盘窗口 / No unique Serato window")
             }
             if lastWindow != w.windowID { reset(); lastWindow=w.windowID }
             let filter=SCContentFilter(desktopIndependentWindow:w)
@@ -64,7 +73,7 @@ actor LiveVisionObserver {
             // Explicitly map cropped bounding boxes back to the source coordinates.
             let cropHeight=Int(Double(image.height)*0.36)
             guard cropHeight>0,let top=image.cropping(to:CGRect(x:0,y:0,width:CGFloat(image.width),height:CGFloat(cropHeight))) else {
-                reset();return .unavailable("屏幕裁剪无效 / Visual layout unavailable")
+                reset();return unavailable("屏幕裁剪无效 / Visual layout unavailable")
             }
             let fraction=CGFloat(cropHeight)/CGFloat(image.height)
             try VNImageRequestHandler(cgImage:top,options:[:]).perform([request])
@@ -73,35 +82,56 @@ actor LiveVisionObserver {
                 let r=result.boundingBox
                 return .init(content:first.string.trimmingCharacters(in:.whitespacesAndNewlines),rect:CGRect(x:r.minX,y:1-fraction+r.minY*fraction,width:r.width,height:r.height*fraction))
             }
-            guard let anchor=layout(words) else {
-                reset();return .unavailable("未识别 Serato 双唱盘布局（标题栏或 SYNC 控件） / Dual-deck layout anchors unverified")
+            // Independently localize actual transport controls; neither a
+            // small decorative logo nor OCR of both dim SYNC labels is mandatory.
+            let initialAnchor=layout(words)
+            var anchor=initialAnchor
+            var detail=""
+            if anchor == nil {
+                let localized=localizedLayout(image)
+                anchor=localized.0;detail=localized.1
+            }
+            if anchor == nil { anchor=pixelLayout(image,words:words) }
+            guard let anchor else {
+                samples=[:];headers=[:];lastAnchor=nil
+                return unavailable("双唱盘布局待验证：\(detail) · 播放控件待定位 / Layout controls unverified")
             }
             if lastLayout != anchor.mode { samples=[:];lastLayout=anchor.mode }
-            let left=read(words,image:image,sync:anchor.left,logo:anchor.logo,number:1,layout:anchor.mode)
-            let right=read(words,image:image,sync:anchor.right,logo:anchor.logo,number:2,layout:anchor.mode)
-            if left == nil || right == nil {
-                let missing=left == nil && right == nil ? "1 / 2" : (left == nil ? "1" : "2")
-                reset();return .unavailable("已识别双唱盘布局，Deck \(missing) 歌曲或播放控件暂不明确 / Deck evidence unverified")
-            }
-            guard let left,let right else { return .unavailable("唱盘信息暂不明确 / Deck evidence unverified") }
+            lastAnchor=anchor
+            let left=read(words,image:image,sync:anchor.left,logo:anchor.logo,number:1,layout:anchor.mode,geometry:anchor.leftVerified)
+            let right=read(words,image:image,sync:anchor.right,logo:anchor.logo,number:2,layout:anchor.mode,geometry:anchor.rightVerified)
             let d1=consume(left,number:1,wallTime:captureTime)
             let d2=consume(right,number:2,wallTime:captureTime)
             let known=d1.transport != .unknown && d2.transport != .unknown
             let status: String
-            if !known { status="屏幕识别验证中：需要稳定歌曲标题与播放控件 / Verifying repeated visual observations" }
-            else if d1.transport == .playing && d2.transport == .playing { status="两唱盘均在播放，无法判断主唱盘 / Both decks playing" }
-            else if d1.transport == .stopped && d2.transport == .stopped { status="等待单个唱盘播放 / Waiting for one active deck" }
-            else { status="\(anchor.mode.chinese)双唱盘 · 屏幕实时识别（实验） / \(anchor.mode.rawValue) visual live detection (experimental)" }
-            return .init(decks:[d1,d2],status:status,capability:known)
+            if d1.transport == .playing && d2.transport == .playing {
+                status="两唱盘均在播放，无法判断主唱盘 / Both decks playing"
+            } else if d1.knownHeader || d2.knownHeader {
+                status="\(anchor.mode.chinese)双唱盘 · 歌曲状态独立识别 / \(anchor.mode.rawValue) deck headers observed"
+            } else {
+                status="\(anchor.mode.chinese)布局已定位，正在确认歌曲标题 / Confirming deck headers"
+            }
+            return .init(decks:[d1,d2],status:status,capability:known,session:session)
+
         } catch {
-            reset();return .unavailable("屏幕读取未验证 / Visual observation unavailable")
+            samples=[:];headers=[:];lastAnchor=nil;return unavailable("屏幕读取未验证 / Visual observation unavailable")
         }
     }
 
-    private func consume(_ seen:Seen, number:Int,wallTime:Double)->LiveDeck {
-        // read() positively checks the play glyph and theme-relative control
-        // before returning. A platter clock is corroboration when available.
-        let sample=LiveVisualSample(identity:seen.identity,empty:seen.empty,seconds:seen.seconds,wallTime:wallTime,button:seen.button,controlVerified:true)
+    private func consume(_ seen:Seen?, number:Int,wallTime:Double)->LiveDeck {
+        guard let seen else {
+            samples[number]=nil;headers[number]=nil
+            return .unknown(number)
+        }
+        // Two independent observations establish a loaded header, even if
+        // transport is stopped or color unavailable. Unknown is not empty.
+        let prior=headers[number]
+        let same=prior?.identity==seen.identity && prior?.empty==seen.empty &&
+            prior.map{ (0.5...8.0).contains(wallTime-$0.stamp) } == true
+        let count=same ? min(3,(prior?.count ?? 0)+1) : 1
+        headers[number]=(seen.identity,seen.empty,count,wallTime)
+        let sample=LiveVisualSample(identity:seen.identity,empty:seen.empty,seconds:seen.seconds,wallTime:wallTime,
+                                    button:seen.button,controlVerified:seen.controlVerified)
         var old=samples[number] ?? []
         if old.last?.identity != sample.identity || old.last?.button != sample.button { old=[] }
         old.append(sample)
@@ -112,7 +142,9 @@ actor LiveVisionObserver {
         case .stopped: state = .stopped
         case .unknown: state = .unknown
         }
-        return .init(number:number,title:seen.title,artist:seen.artist,transport:state,bpm:seen.bpm,fromVisual:true)
+        guard count>=2 else { return .unknown(number) }
+        return .init(number:number,title:seen.title,artist:seen.artist,transport:seen.empty ? .stopped : state,
+                     bpm:seen.bpm,fromVisual:true,identityVerified:!seen.empty,isEmptyVerified:seen.empty)
     }
 
     private struct LayoutAnchor {
@@ -120,6 +152,78 @@ actor LiveVisionObserver {
         let right:CGRect
         let logo:CGRect
         let mode:LiveVisualLayout
+        let leftVerified:Bool
+        let rightVerified:Bool
+        init(left:CGRect,right:CGRect,logo:CGRect,mode:LiveVisualLayout,leftVerified:Bool=true,rightVerified:Bool=true) {
+            self.left=left;self.right=right;self.logo=logo;self.mode=mode
+            self.leftVerified=leftVerified;self.rightVerified=rightVerified
+        }
+    }
+
+    /// Vision coordinates are mapped back from a top-origin image crop.
+    /// Small controls receive their own contrast-normalized recognition pass.
+    private func localizedWords(_ image:CGImage,rect:CGRect,languages:[String],
+                                gamma:Double=0.55)->[Word] {
+        let pixels=CGRect(x:rect.minX*CGFloat(image.width),
+                          y:(1-rect.maxY)*CGFloat(image.height),
+                          width:rect.width*CGFloat(image.width),
+                          height:rect.height*CGFloat(image.height)).integral
+        guard let crop=image.cropping(to:pixels),
+              let filter=CIFilter(name:"CIGammaAdjust",parameters:[
+                kCIInputImageKey:CIImage(cgImage:crop),"inputPower":gamma]),
+              let out=filter.outputImage,
+              let adjusted=contrastContext.createCGImage(out,from:out.extent) else { return [] }
+        let request=VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages=languages
+        request.usesLanguageCorrection=false
+        request.minimumTextHeight=0.015
+        do {
+            try VNImageRequestHandler(cgImage:adjusted,options:[:]).perform([request])
+            return (request.results ?? []).compactMap { r in
+                guard let candidate=r.topCandidates(1).first,candidate.confidence>=0.65 else { return nil }
+                let v=r.boundingBox
+                // Use the actual integral crop dimensions, not rounded input coordinates.
+                let width=CGFloat(image.width),height=CGFloat(image.height)
+                let box=CGRect(x:(pixels.minX+v.minX*pixels.width)/width,
+                               y:1-pixels.maxY/height+v.minY*pixels.height/height,
+                               width:v.width*pixels.width/width,height:v.height*pixels.height/height)
+                return Word(content:candidate.string.trimmingCharacters(in:.whitespacesAndNewlines),rect:box)
+            }
+        } catch { return [] }
+    }
+
+    private func localizedLayout(_ image:CGImage)->(LayoutAnchor?,String) {
+        // Window owner, identity and version were verified independently by ScreenCaptureKit.
+        // Prefer a readable mode selector and BOTH independently recognized SYNC controls
+        // rather than depending on the decorative Serato logo OCR.
+        let modeWords=localizedWords(image,rect:CGRect(x:0.035,y:0.905,width:0.15,height:0.092),
+                                     languages:["zh-Hans","en-US"])
+        let choices=modeWords.compactMap { w -> (LiveVisualLayout,CGRect)? in
+            guard let mode=modeLabel(w.content) else { return nil }
+            return (mode,w.rect)
+        }
+        guard choices.count==1,let (mode,toolbar)=choices.first else {
+            return (nil,"模式标签未识别")
+        }
+        let centers=mode.syncCenters
+        func sync(_ center:Double)->[Word] {
+            localizedWords(image,rect:CGRect(x:center-0.030,y:0.735,width:0.060,height:0.155),
+                           languages:["en-US"]).filter {
+                isSync($0.content)
+            }
+        }
+        let left=sync(centers.left),right=sync(centers.right)
+        guard left.count==1,right.count==1 else {
+            return (nil,"\(mode.chinese) · 左 SYNC \(left.count) / 右 SYNC \(right.count)")
+        }
+        let a=left[0].rect,b=right[0].rect
+        guard abs(a.midY-b.midY)<0.015,
+              (0.055...0.19).contains(toolbar.midY-a.midY),
+              LiveVisualLayout.identify(left:Double(a.midX),right:Double(b.midX),mode:mode)==mode else {
+            return (nil,"\(mode.chinese) · 控件几何未通过")
+        }
+        return (LayoutAnchor(left:a,right:b,logo:toolbar,mode:mode),"")
     }
 
     private func layout(_ words:[Word])->LayoutAnchor? {
@@ -128,10 +232,10 @@ actor LiveVisionObserver {
             return text.contains("serato") && (0.25...0.76).contains($0.rect.midX) && $0.rect.midY>0.90
         }
         let left=words.filter {
-            LiveAX.normalize($0.content)=="sync" && (0.20...0.34).contains($0.rect.midX) && (0.73...0.89).contains($0.rect.midY)
+            isSync($0.content) && (0.20...0.34).contains($0.rect.midX) && (0.73...0.92).contains($0.rect.midY)
         }
         let right=words.filter {
-            LiveAX.normalize($0.content)=="sync" && (0.60...0.77).contains($0.rect.midX) && (0.73...0.89).contains($0.rect.midY)
+            isSync($0.content) && (0.60...0.77).contains($0.rect.midX) && (0.73...0.92).contains($0.rect.midY)
         }
         guard left.count==1,right.count==1,let brand=logo.min(by:{$0.rect.midY<$1.rect.midY}),
               abs(left[0].rect.midY-right[0].rect.midY)<0.015,
@@ -153,7 +257,132 @@ actor LiveVisionObserver {
         return LayoutAnchor(left:left[0].rect,right:right[0].rect,logo:brand.rect,mode:mode)
     }
 
-    private func read(_ words:[Word],image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout)->Seen? {
+    private func isSync(_ value:String)->Bool {
+        let text=LiveAX.normalize(value)
+        // OCR may attach small adjacent letters; only a bounded control crop
+        // can contain a separated SYNC token.
+        return text.split(whereSeparator:{ !$0.isLetter }).contains("sync")
+    }
+
+    private func modeLabel(_ value:String)->LiveVisualLayout? {
+        let t=LiveAX.normalize(value)
+        let tokens=t.split(whereSeparator:{ !$0.isLetter }).map(String.init)
+        var modes:Set<LiveVisualLayout>=[]
+        if tokens.contains("vertical") || tokens.contains("vert") || t.contains("垂直") { modes.insert(.vertical) }
+        if tokens.contains("horizontal") || tokens.contains("horiz") || t.contains("水平") { modes.insert(.horizontal) }
+        if tokens.contains("extended") || t.contains("扩展") || t.contains("擴展") { modes.insert(.extended) }
+        return modes.count==1 ? modes.first : nil
+    }
+
+    /// Play + previous track glyphs, each at the observed mode-specific
+    /// positions, independently confirm transport-row geometry. A pair of
+    /// symmetric verified controls can recover mode when toolbar OCR fails.
+    /// If only one side is readable, an explicit toolbar mode still permits
+    /// that deck to be read without inventing the other.
+    private func pixelLayout(_ image:CGImage,words:[Word])->LayoutAnchor? {
+        var markers=words.filter { (0.035...0.185).contains($0.rect.midX) && $0.rect.midY>0.90 }
+        if !markers.contains(where:{ modeLabel($0.content) != nil }) {
+            markers += localizedWords(image,rect:CGRect(x:0.035,y:0.905,width:0.15,height:0.092),languages:["zh-Hans","en-US"])
+        }
+        let modes=Set(markers.compactMap{ modeLabel($0.content) })
+        guard modes.count<=1 else { return nil }
+        let explicit=modes.first
+        let toolbar=markers.first(where:{ w in modeLabel(w.content)==explicit && explicit != nil })?.rect
+
+        struct Found {
+            let x:CGFloat
+            let y:CGFloat
+            let score:Double
+        }
+        struct Candidate {
+            let anchor:LayoutAnchor
+            let score:Double
+            let pair:Bool
+        }
+        if let prior=lastAnchor,explicit==nil || explicit==prior.mode {
+            func reverify(_ sync:CGRect)->Bool {
+                let playX=sync.midX+CGFloat(prior.mode.playOffset)
+                let prev=CGFloat(prior.mode == .extended ? 0.027 : 0.024)
+                return [CGFloat(0),-0.003,0.003].contains { delta in
+                    let x=playX+delta
+                    return LivePlaybackEvidence.playGlyph(pixelGrid(image,x:x,y:sync.midY,halfWidth:0.008,halfHeight:0.010,size:24),width:24,height:24) &&
+                        LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:x-prev,y:sync.midY,halfWidth:0.010,halfHeight:0.011,size:24),width:24,height:24)
+                }
+            }
+            if reverify(prior.left),reverify(prior.right) { return prior }
+        }
+        let choices=explicit.map{[$0]} ?? LiveVisualLayout.allCases
+        var candidates:[Candidate]=[]
+        for mode in choices {
+            let centers=mode.syncCenters
+            func find(_ expected:Double)->[Found] {
+                var points:[Found]=[]
+                let px=expected+mode.playOffset
+                // A previous confirmed anchor is a speed hint only, never
+                // proof. Search both observed fullscreen/windowed rows.
+                var ys=(0...25).map{0.790+Double($0)*0.005}
+                if let hint=lastAnchor, hint.mode==mode {
+                    ys.insert(Double(hint.left.midY),at:0)
+                }
+                for y in ys {
+                    for offset in [0.0,-0.004,0.004,-0.008,0.008,-0.012,0.012] {
+                        let x=px+offset
+                        if !LivePlaybackEvidence.playGlyph(pixelGrid(image,x:CGFloat(x),y:CGFloat(y),
+                            halfWidth:0.008,halfHeight:0.010,size:24),width:24,height:24) { continue }
+                        let previousDistance=mode == .extended ? 0.027 : 0.024
+                        let preceding=[0.0,-0.003,0.003].contains { d in
+                            LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:CGFloat(x-previousDistance+d),y:CGFloat(y),
+                                halfWidth:0.010,halfHeight:0.011,size:24),width:24,height:24)
+                        }
+                        if preceding {
+                            let nominal=min(abs(y-0.842),abs(y-0.88))
+                            points.append(.init(x:CGFloat(x),y:CGFloat(y),score:abs(offset)+nominal*0.1))
+                        }
+                    }
+                }
+                // Keep independent glyphs, not dozens of overlapping samples.
+                var unique:[Found]=[]
+                for p in points.sorted(by:{$0.score<$1.score}) {
+                    if !unique.contains(where:{ abs($0.x-p.x)<0.009 && abs($0.y-p.y)<0.010 }) { unique.append(p) }
+                }
+                return Array(unique.prefix(6))
+            }
+            let l=find(centers.left),r=find(centers.right)
+            var pairs:[(Found,Found,Double)]=[]
+            for a in l { for b in r where abs(a.y-b.y)<=0.009 {
+                pairs.append((a,b,a.score+b.score))
+            }}
+            pairs.sort{$0.2<$1.2}
+            let left:Found?,right:Found?
+            let pair:Bool
+            if let best=pairs.first {
+                // Distinct equivalent-scoring rows are ambiguous.
+                if pairs.count>1,abs(pairs[1].0.y-best.0.y)>0.012,pairs[1].2-best.2<0.004 { continue }
+                left=best.0;right=best.1;pair=true
+            } else if explicit != nil,l.count==1,r.isEmpty { left=l[0];right=nil;pair=false }
+            else if explicit != nil,r.count==1,l.isEmpty { left=nil;right=r[0];pair=false }
+            else { continue }
+            guard let sample=left ?? right else { continue }
+            let rowY=sample.y
+            let inferredTop=min(CGFloat(0.984),rowY+CGFloat(rowY>0.865 ? 0.088 : 0.105))
+            let logo=toolbar ?? CGRect(x:0.49,y:inferredTop-0.001,width:0.02,height:0.002)
+            func proxy(_ point:Found?,_ syncCenter:Double)->CGRect {
+                let x=point.map{$0.x-CGFloat(mode.playOffset)} ?? CGFloat(syncCenter)
+                let y=point?.y ?? rowY
+                return CGRect(x:x-0.008,y:y-0.004,width:0.016,height:0.008)
+            }
+            let anchor=LayoutAnchor(left:proxy(left,centers.left),right:proxy(right,centers.right),
+                                    logo:logo,mode:mode,leftVerified:left != nil,rightVerified:right != nil)
+            candidates.append(.init(anchor:anchor,score:(left?.score ?? 0)+(right?.score ?? 0),pair:pair))
+        }
+        let ranked=candidates.sorted{$0.score<$1.score}
+        guard let best=ranked.first else { return nil }
+        if ranked.count>1,ranked[1].score-best.score<0.004 { return nil }
+        return best.anchor
+    }
+
+    private func read(_ words:[Word],image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout,geometry:Bool)->Seen? {
+        guard geometry else { return nil }
         let left=number==1
         let playX=sync.midX+CGFloat(layout.playOffset)
         let accentX:CGFloat=left ? 0.014 : 0.985
@@ -167,26 +396,53 @@ actor LiveVisionObserver {
             let value=buttonAt(image,x:x,y:sync.midY,accentX:accentX,accentY:accentY)
             return value == .unknown ? nil : value
         })
-        guard states.count==1,let button=states.first else { return nil }
+        let button:LiveVisualSample.Button=states.count==1 ? states.first ?? .unknown : .unknown
+        let controlVerified=states.count==1
         let startX:CGFloat=left ? 0.027 : sync.midX+CGFloat(layout.rightTitleOffset)
         let startRange=(startX-0.016)...(startX+0.020)
         let topBand=words.filter {
             $0.rect.midY > sync.midY+0.018 && $0.rect.midY < logo.midY-0.010
         }
-        let titles=topBand.filter { startRange.contains($0.rect.minX) && $0.content.count>=2 }
-        let empty=titles.contains { isEmptyPlaceholder($0.content) }
-        if button == .inactive && (empty || (titles.count<2 && readEmptyPlaceholder(image,logo:logo,startX:startX,number:number))) {
-            return Seen(title:"",artist:"",seconds:nil,button:button,empty:true,bpm:nil)
+        func identityLines(_ pool:[Word])->[Word] {
+            pool.filter { w in
+                let v=LiveAX.normalize(w.content)
+                return startRange.contains(w.rect.minX) && w.content.count>=2 &&
+                    !["tap","sync","deck","vertical","horizontal","extended"].contains(v)
+                    && parseTime(v)==nil && Double(v)==nil && !isEmptyPlaceholder(w.content)
+            }.sorted { $0.rect.midY>$1.rect.midY }
         }
-        let identity=titles.filter { word in
-            let v=LiveAX.normalize(word.content)
-            // A genuine visible terminal ellipsis is preserved for the
-            // worker's strictly bounded unique metadata match; no fuzzy OCR.
-            return !["tap","sync","deck"].contains(v) && parseTime(v)==nil && Double(v)==nil
-                && !isEmptyPlaceholder(word.content)
-        }.sorted { $0.rect.midY > $1.rect.midY }
-        guard identity.count==2,abs(identity[0].rect.minX-identity[1].rect.minX)<0.018,
-              identity[0].rect.midY-identity[1].rect.midY>0.006 else { return nil }
+        let titles=topBand.filter { startRange.contains($0.rect.minX) }
+        if titles.contains(where:{isEmptyPlaceholder($0.content)}) {
+            if button != .active { return Seen(title:"",artist:"",seconds:nil,button:.inactive,controlVerified:controlVerified,empty:true,bpm:nil) }
+            return nil
+        }
+        func good(_ lines:[Word])->Bool {
+            lines.count==2 && abs(lines[0].rect.minX-lines[1].rect.minX)<0.022 &&
+            lines[0].rect.midY-lines[1].rect.midY>0.004
+        }
+        var identity=identityLines(topBand)
+        if !good(identity) {
+            // Tight per-deck header crop excludes the BPM, duration and
+            // waveform/pad labels that merged into whole-deck OCR.
+            let bottom=sync.midY+0.017
+            let top=logo.midY-0.008
+            let endX:CGFloat=left ? sync.midX-0.024 : 0.85
+            let start=max(CGFloat(0.006),startX-0.008)
+            if top>bottom,endX>start+0.08 {
+                let header=localizedWords(image,rect:CGRect(x:start,y:bottom,width:endX-start,height:top-bottom),
+                                           languages:["en-US","zh-Hans"],gamma:0.85)
+                if header.contains(where:{isEmptyPlaceholder($0.content)}) && button != .active {
+                    return Seen(title:"",artist:"",seconds:nil,button:.inactive,controlVerified:controlVerified,empty:true,bpm:nil)
+                }
+                identity=identityLines(header)
+            }
+        }
+        if !good(identity) {
+            if button != .active && readEmptyPlaceholder(image,logo:logo,startX:startX,number:number) {
+                return Seen(title:"",artist:"",seconds:nil,button:.inactive,controlVerified:controlVerified,empty:true,bpm:nil)
+            }
+            return nil
+        }
         let timerWords=words.compactMap { word -> (value:Double,x:Double,y:Double)? in
             guard let value=parseTime(word.content) else { return nil }
             return (value,Double(word.rect.midX),Double(word.rect.midY))
@@ -200,12 +456,14 @@ actor LiveVisionObserver {
             guard let d=Double(w.content),(30...300).contains(d) else { return nil }
             return d
         }
-        return Seen(title:identity[0].content,artist:identity[1].content,seconds:elapsed,button:button,empty:false,bpm:bpms.count==1 ? bpms[0] : nil)
+        return Seen(title:identity[0].content,artist:identity[1].content,seconds:elapsed,button:button,controlVerified:controlVerified,empty:false,bpm:bpms.count==1 ? bpms[0] : nil)
     }
 
     private func isEmptyPlaceholder(_ text:String)->Bool {
         let t=LiveAX.normalize(text)
-        return t.contains("拖动曲目至此") || t.contains("拖动曲目到此") || t.contains("drag song") || t.contains("drag track")
+        return t.contains("拖动曲目至此") || t.contains("拖动曲目到此") || t.contains("拖动曲目到这里")
+            || t.contains("拖动歌曲至此") || t.contains("拖放曲目") || t.contains("drag song")
+            || t.contains("drag track") || t.contains("drag and drop a track") || t.contains("drag music here")
     }
 
     // Stock empty deck hint is very dark grey against black. Enhance only

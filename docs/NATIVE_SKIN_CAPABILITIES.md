@@ -29,6 +29,7 @@ features from supported native edits:
 | `repair_available`, `repair_action` | Repair can make an original prepared snapshot, recover a pending transaction, or recreate absent referenced PNGs from trusted matching hashes. Action values: `snapshot`, `recover`, `recreate`, `none`. |
 | `platter_width`, `platter_height` | Dimensions of the existing shared platter PNG, or null if not validated. |
 | `stock_initialization_supported`, `native_platter_text_color`, `native_platter_pointer_color` | False: not verified native operations. The independent editor may preview colors, but cannot claim to change native BPM/time text, pointer, or factory theme. |
+| `native_route`, `stock_initialization_reason` | Current route (`unavailable`, `prepared_assets`, or `prepared_repair`) and explicit reason stock initialization is unsupported. Even a successful prepared edit is not proof of stock initialization. |
 
 CLI contract (bundled helper's `--native-skin` arguments):
 
@@ -99,3 +100,24 @@ applies to apps selecting compatible Qt Quick Controls styles; there is no
 verified evidence that Serato's custom decks expose this mechanism. The
 adapter therefore does not synthesize cache references, alter QML bytecode,
 override imports, apply global theme colours, or distribute vendor code.
+
+### Stock 4.0.0 independent resource route recheck
+
+A read-only inspection on the actual stock 4.0.0 build 4.0.0.2697 showed
+a valid application signature, standard Qt 6.3 framework resources, and no
+standalone DJ-specific QML, SVG, RCC, theme, background, or platter resource
+outside the bundled standard Qt modules. Only two other PNGs belonged to
+Serato Video effects textures, not the Serato DJ interface. The stock
+runtime's 174 QML cache files did not contain the previously observed external
+prepared-asset marker. An old background PNG existed, but its presence did
+not imply a native reference. Thus the safe prepared-image route and the
+requested independent stock initialization are separate requirements.
+No signed files or runtime caches were altered; no vendor assets were copied.
+
+A verified independent implementation would require a documented or
+vendor-authorized mechanism for registering a theme/resource with the stock
+application (not merely writable files), plus a controlled stock test
+demonstrating both native rendering and full safe restoration. On the
+current evidence no such hook is established. The project therefore reports
+this state honestly rather than mislabelling a preview, old prepared PNG,
+or existing cache as an independently initialized skin.

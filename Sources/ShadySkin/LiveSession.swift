@@ -5,6 +5,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import Darwin
+import ShadyCore
 
 struct LiveMatch: Decodable, Identifiable, Equatable, Sendable {
     let id: String
@@ -115,6 +116,11 @@ enum LiveWorker {
 final class LiveSessionModel: ObservableObject {
     @Published private(set) var decks: [LiveDeck]=[.unknown(1),.unknown(2)]
     @Published private(set) var activeDeck: LiveDeck?
+    /// Recommendation reference is separate from actual uniquely verified playback.
+    @Published private(set) var referenceDeck: LiveDeck?
+    @Published private(set) var referenceLabel="等待唱盘 / Waiting for deck"
+    @Published private(set) var referenceStale=false
+    @Published private(set) var manualDeck:Int?
     @Published private(set) var matches: [LiveMatch]=[]
     @Published private(set) var libraryCount=0
     @Published private(set) var audioCount=0
@@ -142,8 +148,24 @@ final class LiveSessionModel: ObservableObject {
     private var queryPending=false
     private var retryAfter: Date?
     private var latestIdentity: String?
+    private var sessionToken:String?
+    private var tracker=LiveReferenceTracker()
+    private var lastReport:LiveDeckReport?
+    private var knownDecks:[Int:(deck:LiveDeck,date:Date)]=[:]
+    private var lastReferenceAt:Date?
+    private let staleLimit:TimeInterval=15
     private var panel: LivePanel?
     private var english=false
+    private static let visualOptInKey="DJNB.Live.VisualOptIn"
+
+    init() {
+        // Restore the user's explicit opt-in without requesting permissions,
+        // starting observation, or opening the performance window at launch.
+        if #available(macOS 14.0,*),UserDefaults.standard.bool(forKey:Self.visualOptInKey),
+           CGPreflightScreenCaptureAccess() {
+            visualEnabled=true
+        }
+    }
 
     func setLanguage(_ english: Bool) {
         self.english=english
@@ -172,8 +194,14 @@ final class LiveSessionModel: ObservableObject {
         if observing { poll() }
     }
 
-    func setVisualEnabled(_ value: Bool) {
+    /// Permission setup UI can opt in without starting observation. Existing
+    /// performance toggle retains its intentional start-on-enable behavior.
+    func requestScreenPermission() {
+        setVisualEnabled(true,autoStart:false)
+    }
+    func setVisualEnabled(_ value: Bool,autoStart:Bool=true) {
         if !value {
+            UserDefaults.standard.set(false,forKey:Self.visualOptInKey)
             visualEnabled=false
             Task { await vision.reset() }
             if observing { poll() }
@@ -183,15 +211,18 @@ final class LiveSessionModel: ObservableObject {
             status="屏幕备用识别需要 macOS 14+ / Visual fallback requires macOS 14+"
             return
         }
-        // Opt-in capture of one Serato window only; Screen Recording permission
-        // is not requested during a background poll.
+        // Remember explicit consent even if the OS requires a relaunch.
+        // The next launch checks preflight only, with no automatic prompt.
+        UserDefaults.standard.set(true,forKey:Self.visualOptInKey)
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             status="需授权屏幕录制，并可能需要重启 DJ NB / Screen Recording permission required"
             return
         }
         visualEnabled=true
-        if !observing { setObservationEnabled(true) }
-        else { poll() }
+        if autoStart {
+            if !observing { setObservationEnabled(true) }
+            else { poll() }
+        }
     }
 
     func setObservationEnabled(_ enabled: Bool) {
@@ -213,7 +244,7 @@ final class LiveSessionModel: ObservableObject {
             }
         } else {
             decks=[.unknown(1),.unknown(2)]
-            activeDeck=nil; latestIdentity=nil; matches=[]
+            clearReferenceState()
             queryGeneration=UUID(); queryPending=false
             status="实时识别已关闭 / Live detection off"
             recommendationStatus="等待实时唱盘 / Waiting for active deck"
@@ -235,7 +266,8 @@ final class LiveSessionModel: ObservableObject {
                 var final=report
                 if !report.capability, permitVisual, self.observing,
                    self.generation==token, #available(macOS 14.0,*) {
-                    final=await self.vision.observe()
+                    let visual=await self.vision.observe()
+                    final=self.merge(report,visual:visual)
                 } else {
                     await self.vision.reset()
                 }
@@ -249,31 +281,142 @@ final class LiveSessionModel: ObservableObject {
         }
     }
 
-    private func consume(_ report: LiveDeckReport) {
-        decks=report.decks
-        status=report.status
-        activeDeck=report.active
-        guard let a=report.active else {
-            if latestIdentity != nil || !matches.isEmpty {
-                queryGeneration=UUID(); matches=[]; latestIdentity=nil; queryPending=false
+    private func merge(_ semantic:LiveDeckReport,visual:LiveDeckReport)->LiveDeckReport {
+        guard semantic.session==visual.session else { return visual }
+        let combined=[1,2].map { number -> LiveDeck in
+            let ax=semantic.decks.first(where:{$0.number==number}) ?? .unknown(number)
+            let screen=visual.decks.first(where:{$0.number==number}) ?? .unknown(number)
+            if ax.knownHeader {
+                // Semantic data is preferred; never merge an inconsistent
+                // screenshot's transport onto a different song identity.
+                if let a=ax.identity,let b=screen.identity,a==b,ax.transport == .unknown {
+                    return .init(number:number,title:ax.title,artist:ax.artist,transport:screen.transport,bpm:ax.bpm ?? screen.bpm)
+                }
+                return ax
             }
-            recommendationStatus="没有唯一可确认的正在播放唱盘 / No uniquely verified active deck"
+            return screen.knownHeader || screen.transport != .unknown ? screen : ax
+        }
+        let known=combined.allSatisfy{$0.transport != .unknown}
+        let description=semantic.decks.allSatisfy{$0.knownHeader} ? semantic.status : visual.status
+        return .init(decks:combined,status:description,capability:known,session:semantic.session)
+    }
+
+    private func clearReferenceState() {
+        activeDeck=nil;referenceDeck=nil;referenceStale=false;latestIdentity=nil;matches=[]
+        referenceLabel="等待唱盘 / Waiting for deck"
+        queryGeneration=UUID();queryPending=false;retryAfter=nil
+        knownDecks=[:];lastReport=nil;lastReferenceAt=nil;manualDeck=nil;tracker.reset()
+        sessionToken=nil
+    }
+
+    func selectReferenceDeck(_ number:Int?) {
+        if let number {
+            guard decks.contains(where:{$0.number==number && $0.identity != nil && !$0.isStale}) else {
+                feedback="该唱盘歌曲尚未确认 / Deck identity not verified";return
+            }
+        }
+        manualDeck=number
+        if let lastReport { consume(lastReport) }
+    }
+
+    private func referenceText(_ reason:LiveReferenceTracker.Reason)->String {
+        switch reason {
+        case .playing:return "正在播放 / Playing"
+        case .lastLoaded:return "最后载入 / Last loaded"
+        case .soleLoaded:return "已载入（待播放） / Loaded (before playback)"
+        case .verifiedLoaded:return "已确认载入 · 另一唱盘待确认 / Verified loaded deck"
+        case .manual:return "手动指定 / Manual reference"
+        }
+    }
+
+    private func consume(_ report: LiveDeckReport) {
+        let now=Date()
+        if report.session != sessionToken {
+            clearReferenceState()
+            sessionToken=report.session
+        }
+        lastReport=report
+        status=report.status
+        guard report.session != nil else {
+            decks=[.unknown(1),.unknown(2)]
+            recommendationStatus="等待 Serato / Waiting for Serato"
             return
         }
+        let fresh=report.decks
+        activeDeck=report.active
+        decks=[1,2].map { number in
+            let value=fresh.first(where:{$0.number==number}) ?? .unknown(number)
+            if value.knownHeader && !value.isStale {
+                knownDecks[number]=(value,now)
+                return value
+            }
+            if let old=knownDecks[number],now.timeIntervalSince(old.date)<=staleLimit {
+                return old.deck.staleCopy()
+            }
+            knownDecks[number]=nil
+            return value
+        }
+        let observations=fresh.map { value -> LiveReferenceTracker.Observation in
+            let transport:LiveVisualTransport
+            switch value.transport {
+            case .playing:transport = .playing
+            case .stopped:transport = .stopped
+            case .unknown:transport = .unknown
+            }
+            return .init(number:value.number,identity:value.identity,
+                         emptyVerified:value.isEmptyVerified && !value.isStale,transport:transport)
+        }
+        var picked=tracker.choose(observations,manual:manualDeck)
+        // A disappearing header must not make us jump to an unrelated deck
+        // solely because it is the one currently readable.
+        if let choice=picked,choice.reason == .verifiedLoaded,let prior=referenceDeck,
+           prior.number != choice.number,let at=lastReferenceAt,
+           now.timeIntervalSince(at)<=staleLimit,
+           !fresh.contains(where:{$0.number==prior.number && $0.knownHeader}) {
+            picked=nil
+        }
+        guard let picked,let a=fresh.first(where:{$0.number==picked.number && $0.identity==picked.identity}) else {
+            // During mode/window transitions keep previous verified output for
+            // a short interval, explicitly stale. A confirmed unload/change,
+            // timeout or two fresh ambiguous decks clears it immediately.
+            if let previous=referenceDeck,let at=lastReferenceAt,
+               now.timeIntervalSince(at)<=staleLimit,
+               fresh.contains(where:{!$0.knownHeader}),
+               !fresh.contains(where:{ $0.number==previous.number &&
+                    ($0.isEmptyVerified || ($0.identity != nil && $0.identity != (previous.title+"|"+previous.artist))) }) {
+                referenceDeck=previous.staleCopy()
+                referenceLabel="暂存上次结果（重新确认中） / Stale previous result"
+                referenceStale=true
+                recommendationStatus="歌曲暂未重新确认，推荐仅供参考 / Waiting for fresh deck evidence"
+                // Invalidate outstanding results; keep already shown matches.
+                queryGeneration=UUID();queryPending=false
+                return
+            }
+            if latestIdentity != nil || !matches.isEmpty { queryGeneration=UUID();matches=[];latestIdentity=nil;queryPending=false }
+            referenceDeck=nil;referenceStale=false;lastReferenceAt=nil
+            referenceLabel="请选择已确认的唱盘 / Select a verified deck"
+            recommendationStatus="等待确认歌曲，或手动选择已载入唱盘 / Waiting for verified header or manual deck selection"
+            return
+        }
+        let wasStale=referenceStale
+        referenceDeck=a;referenceStale=false;lastReferenceAt=now
+        referenceLabel=referenceText(picked.reason)
         let bpm=a.bpm.map { String(format:"%.1f",$0) } ?? ""
         let identity="\(a.number)|\(a.title)|\(a.artist)|\(bpm)|\(a.fromVisual)|\(mode.rawValue)"
         if latestIdentity != identity {
             latestIdentity=identity
             matches=[]
             queryCurrent(force:true)
-        } else if let date=retryAfter, date<=Date() {
-            retryAfter=nil
-            queryCurrent(force:true)
+        } else if wasStale {
+            if matches.isEmpty { queryCurrent(force:true) }
+            else { recommendationStatus="歌曲已重新确认 / Deck reverified" }
+        } else if let date=retryAfter,date<=Date() {
+            retryAfter=nil;queryCurrent(force:true)
         }
     }
 
     private func queryCurrent(force: Bool) {
-        guard !preparationRunning else { return }
+        guard !preparationRunning,!referenceStale else { return }
         if queryInFlight {
             // Drop older result and coalesce rapidly changing observations.
             queryGeneration=UUID(); queryPending=true
@@ -283,7 +426,7 @@ final class LiveSessionModel: ObservableObject {
         queryPending=false
         let token=UUID()
         queryGeneration=token
-        let deck=activeDeck
+        let deck=referenceDeck
         let currentMode=mode
         let identityAtRequest=latestIdentity
         if deck != nil {
@@ -301,7 +444,7 @@ final class LiveSessionModel: ObservableObject {
                         self.libraryCount=report.count
                         self.audioCount=report.audioCount
                         // Status-only output cannot populate a live list.
-                        if deck != nil, self.latestIdentity==identityAtRequest, self.activeDeck != nil {
+                        if deck != nil, self.latestIdentity==identityAtRequest, self.referenceDeck != nil,!self.referenceStale {
                             self.matches=report.ok ? report.matches : []
                             self.recommendationStatus=self.describe(report.state)
                             if ["not_indexed","cache_error","stale_reference"].contains(report.state) {
@@ -331,7 +474,7 @@ final class LiveSessionModel: ObservableObject {
 
     func copyAndSearch(_ track: LiveMatch, fromOverlay: Bool) {
         // Ensure stale on-screen actions cannot act on a previous generation.
-        guard activeDeck != nil, matches.contains(track), !preparationRunning else {
+        guard referenceDeck != nil,!referenceStale,matches.contains(track),!preparationRunning else {
             feedback="推荐已更新，请重新选择 / Recommendation changed"; return
         }
         let board=NSPasteboard.general
@@ -340,10 +483,12 @@ final class LiveSessionModel: ObservableObject {
             feedback="复制失败 / Copy failed"; return
         }
         if !autoSearch { feedback="已复制歌名 / Title copied"; return }
-        let title=track.title
-        feedback="已复制，验证 Serato 搜索框 / Copied; checking search field"
+        // The user can manually paste the title if AX cannot be verified;
+        // an automatically verified search uses title + artist for precision.
+        let query=[track.title,track.artist].filter{!$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}.joined(separator:" ")
+        feedback="已复制歌名，验证 Serato 搜索框 / Copied title; checking search field"
         ax.async { [weak self] in
-            let message=LiveAX.search(title,allowActivate:!fromOverlay)
+            let message=LiveAX.search(query,allowActivate:!fromOverlay)
             Task { @MainActor in self?.feedback=message }
         }
     }

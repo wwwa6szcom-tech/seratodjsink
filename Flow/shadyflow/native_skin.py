@@ -377,7 +377,7 @@ def find_references(home: Path, app: Path = APP) -> Prepared:
     platter_names = sorted(name for name in refs if asset_name("platter",name))
     platter = directory/platter_names[0] if len(platter_names)==1 else None
     if not background and not platter:
-        raise SkinError("未检测到已准备的 PNG 引用；不能从原版 Serato 安全创建这些引用。预览仍可使用 / No prepared image references; stock initialization unsupported","no_references")
+        raise SkinError("当前 Serato 没有已验证的原生 PNG 引用。即使存在旧壁纸文件，原版界面也不会自动读取。DJ NB 未验证独立原版初始化，不能通过修复创建引用；预览仍可使用 / No verified native PNG references. A leftover wallpaper alone cannot initialize stock Serato; independent initialization is unsupported.","no_references")
     return Prepared(directory,background,platter,len(platter_names)>1)
 
 
@@ -512,7 +512,8 @@ class NativeSkin:
         try:
             layout=find_references(self.home,self.app)
             dimensions,missing=self.check_assets(m,layout)
-            info.update(prepared=not missing,background="background" in dimensions,
+            info.update(prepared=not missing,native_route="prepared_repair" if missing else "prepared_assets",
+                        background="background" in dimensions,
                         platter="platter" in dimensions,
                         platter_experimental="platter" in dimensions,
                         backup_complete=not missing and bool(m["assets"]) and set(layout.assets)==set(m["assets"]))
@@ -536,7 +537,7 @@ class NativeSkin:
                 info["message"]+="；唱盘引用不唯一，禁用唱盘 / Ambiguous platter disabled"
         except (SkinError,OSError,ValueError,plistlib.InvalidFileException) as e:
             code=getattr(e,"code","unsafe")
-            info.update(prepared=False,backup_complete=False,background_regions_baked=False,
+            info.update(prepared=False,native_route="unavailable",backup_complete=False,background_regions_baked=False,
                         repair_available=False,repair_action="none",diagnosis_code=code,message=str(e))
             if code=="backup_invalid": info["has_backup"]=False
         return info
@@ -827,7 +828,9 @@ def empty_report():
             "background_width":None,"background_height":None,
             "platter_width":None,"platter_height":None,
             "diagnosis_code":"unknown","repair_available":False,"repair_action":"none",
-            "stock_initialization_supported":False,"native_platter_text_color":False,
+            "stock_initialization_supported":False,"native_route":"unavailable",
+            "stock_initialization_reason":"未验证原版 Serato 加载自定义主题的官方接口；现有 PNG 适配不能创建原生引用 / No verified stock theme-loading interface; prepared PNG adapter cannot create native references",
+            "native_platter_text_color":False,
             "native_platter_pointer_color":False}
 
 

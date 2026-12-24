@@ -10,9 +10,144 @@ final class FlowLauncher: ObservableObject {
     @Published private(set) var errorMessage: String?
     let live=LiveSessionModel()
     private var process: Process?
+    @Published var librarySheet=false
+    @Published private(set) var libraryBusy=false
+    @Published private(set) var authorizedRoots:[String]=[]
+    @Published private(set) var suggestedRoots:[String]=[]
+    @Published private(set) var libraryMessage=""
+    @Published var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyze") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoAnalyze,forKey:"DJNB.autoAnalyze") }
+    }
+    private var bootstrapped=false
+    @Published private(set) var analysisLoop=false
+    private var analysisCancellation:LibraryImportCancellation?
+
+    private func libraryCommand(_ args:[String]) async -> LibraryImportReport? {
+        guard !libraryBusy,!running else { return nil }
+        let heavy=args.first=="sync" || args.first=="analyze"
+        if heavy && live.observing { return nil }
+        let cancellation=args.first=="analyze" ? LibraryImportCancellation() : nil
+        if let cancellation { analysisCancellation=cancellation }
+        libraryBusy=true
+        if heavy { live.setPreparationRunning(true) }
+        defer {
+            analysisCancellation=nil
+            libraryBusy=false
+            if heavy { live.setPreparationRunning(false) }
+        }
+        do {
+            let report=try await Task.detached(priority:.utility) { try LibraryImportWorker.run(args,cancellation:cancellation) }.value
+            if report.ok,let roots=report.roots { authorizedRoots=roots }
+            if let suggestions=report.suggestedRoots { suggestedRoots=suggestions }
+            if let message=report.message,!message.isEmpty { libraryMessage=message }
+            else if report.ok,let count=report.count {
+                libraryMessage="\(count) 首缓存 · \(report.availableCount ?? 0) 首授权可用 · 离线 \(report.offlineCount ?? 0) · 未解析 \(report.unresolvedCount ?? 0) / \(count) cached · \(report.availableCount ?? 0) authorized available · offline \(report.offlineCount ?? 0) · unresolved \(report.unresolvedCount ?? 0)"
+            }
+            if !report.ok && libraryMessage.isEmpty { libraryMessage="曲库操作未完成 / Library operation incomplete" }
+            return report
+        } catch is CancellationError {
+            libraryMessage="AI 分析已暂停，已保存的结果会保留 / AI paused; saved results retained"
+            return nil
+        } catch {
+            libraryMessage="曲库读取失败，请确认文件夹权限和完整安装包 / Check folder access and full installer"
+            return nil
+        }
+    }
+
+    func bootstrap() async {
+        guard !bootstrapped else { return }
+        bootstrapped=true
+        guard let report=await libraryCommand(["status"]),report.ok else { return }
+        if authorizedRoots.isEmpty {
+            _=await libraryCommand(["inspect"])
+            librarySheet=true
+        } else {
+            await syncLibrary()
+        }
+    }
+
+    func manageLibrary() {
+        guard !libraryBusy,!running else { return }
+        Task {
+            _=await libraryCommand(["inspect"])
+            librarySheet=true
+        }
+    }
+
+    func authorizeFolders(english:Bool,useSuggested:Bool) {
+        guard !libraryBusy,!running else { return }
+        var paths=Set(authorizedRoots)
+        let suggestions=useSuggested ? suggestedRoots.filter { !paths.contains($0) } : []
+        if !suggestions.isEmpty {
+            for folder in suggestions {
+                let panel=NSOpenPanel()
+                panel.canChooseFiles=false; panel.canChooseDirectories=true
+                panel.allowsMultipleSelection=false
+                panel.directoryURL=URL(fileURLWithPath:folder,isDirectory:true)
+                panel.message=(english ? "Approve the music folder: " : "请允许此音乐文件夹：")+folder
+                panel.prompt=english ? "Allow folder" : "允许文件夹"
+                if panel.runModal() == .OK {
+                    for url in panel.urls { paths.insert(url.standardizedFileURL.path) }
+                }
+            }
+        } else {
+            let panel=NSOpenPanel()
+            panel.canChooseFiles=false; panel.canChooseDirectories=true
+            panel.allowsMultipleSelection=true
+            panel.directoryURL=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Music")
+            panel.prompt=english ? "Allow folders" : "允许文件夹"
+            panel.message=english ? "Choose folders that contain your Serato songs, including external drives." : "选择 Serato 歌曲所在文件夹，可多选，也可选择外接硬盘内的音乐文件夹。"
+            if panel.runModal() == .OK {
+                for url in panel.urls { paths.insert(url.standardizedFileURL.path) }
+            }
+        }
+        guard !paths.isEmpty else { return }
+        let args=["authorize"]+paths.sorted().flatMap { ["--root",$0] }
+        Task {
+            guard let result=await libraryCommand(args),result.ok else { return }
+            librarySheet=false
+            await syncLibrary()
+        }
+    }
+
+    func requestSync() {
+        guard !libraryBusy,!running else { return }
+        if authorizedRoots.isEmpty { manageLibrary(); return }
+        Task { await syncLibrary() }
+    }
+
+    private func syncLibrary() async {
+        guard !live.observing,!running,!libraryBusy else {
+            libraryMessage="演出期间暂停扫描，停止识别后可刷新 / Refresh after performance"
+            return
+        }
+        guard let result=await libraryCommand(["sync"]),result.ok else { return }
+        live.refreshLibrary()
+        if autoAnalyze { startAnalysis() }
+    }
+
+    func startAnalysis() {
+        guard !analysisLoop,!libraryBusy,!running,!authorizedRoots.isEmpty,!live.observing else { return }
+        autoAnalyze=true
+        analysisLoop=true
+        Task {
+            defer { analysisLoop=false; live.refreshLibrary() }
+            while autoAnalyze && !live.observing && !running {
+                guard let result=await libraryCommand(["analyze","--limit","12"]),result.ok else { return }
+                live.refreshLibrary()
+                guard let analyzed=result.analyzedCount, analyzed>0, analyzed>(result.analysisErrors ?? 0) else { return }
+                try? await Task.sleep(nanoseconds:1_500_000_000)
+            }
+        }
+    }
+
+    func pauseAnalysis() {
+        autoAnalyze=false
+        analysisCancellation?.cancel()
+    }
 
     func launch(english: Bool) {
-        guard !running else { return }
+        guard !running,!libraryBusy,!analysisLoop else { return }
         errorMessage=nil
         do {
             let child=try LiveWorker.child(arguments:[])
@@ -98,20 +233,20 @@ private struct LiveMainPage: View {
             }.buttonStyle(.bordered)
             Button { model.setObservationEnabled(!model.observing) } label: {
                 Label(model.observing ? t("停止识别","Stop") : t("开启实时识别","Start live"),systemImage:model.observing ? "stop.circle" : "play.circle")
-            }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running)
+            }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running || (launcher.libraryBusy && !model.observing))
             Toggle(t("演出浮窗","Show overlay"),isOn:Binding(get:{model.overlayVisible},set:{model.setOverlay($0)}))
-                .toggleStyle(.switch).tint(red).disabled(launcher.running)
+                .toggleStyle(.switch).tint(red).disabled(launcher.running || (launcher.libraryBusy && !model.overlayVisible))
         }
     }
 
     private var liveStatus: some View {
         HStack(spacing:10) {
-            Circle().fill(model.activeDeck==nil ? Color.orange : Color.green).frame(width:8,height:8)
+            Circle().fill(model.referenceDeck==nil || model.referenceStale ? Color.orange : Color.green).frame(width:8,height:8)
             Text(text(model.status)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             Spacer(minLength:8)
             Toggle(t("屏幕备用识别（实验）","Visual fallback (experimental)"),isOn:Binding(get:{model.visualEnabled},set:{model.setVisualEnabled($0)}))
                 .toggleStyle(.switch).tint(red).font(.caption)
-                .help(t("仅在 AX 无法读取状态时，通过已授权的 Serato 窗口图像确认唱盘，不保存或上传截图。4.0.0 扩展双唱盘布局；不支持时停止识别。","Only with consent and only a Serato window; no screenshots are retained or sent. Experimental 4.0.0 extended two-deck layout."))
+                .help(t("仅在 AX 无法读取状态时，通过已授权的 Serato 窗口图像确认唱盘，不保存或上传截图。4.0.0 水平、垂直、扩展双唱盘布局；无法验证时暂停推荐。","Only with consent and only a Serato window; no screenshots are retained or sent. Experimental 4.0.0 horizontal, vertical and extended dual-deck layouts."))
         }
     }
 
@@ -127,13 +262,24 @@ private struct LiveMainPage: View {
                 }
                 Text(t("本地 AST 音频特征需演出前分析；未分析的歌曲明确标记为规则推荐。","Prepare local AST sound features before playing. Unanalyzed tracks are marked as rule-based."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                Button { launcher.launch(english:english) } label: {
-                    Label(launcher.running ? t("曲库准备进行中","Preparing library") : t("准备曲库 / AI 分析","Prepare / analyze library"),systemImage:"folder")
+                Button { launcher.manageLibrary() } label: {
+                    Label(t("授权 Serato 曲库","Authorize Serato library"),systemImage:"folder.badge.plus")
                         .frame(maxWidth:.infinity)
-                }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running)
-                Button { model.refreshLibrary() } label: {
-                    Label(t("刷新索引","Refresh index"),systemImage:"arrow.clockwise")
-                }.buttonStyle(.plain).font(.caption).disabled(launcher.running)
+                }.buttonStyle(.borderedProminent).tint(red).disabled(launcher.running || launcher.libraryBusy)
+                HStack {
+                    Button { launcher.requestSync() } label: {
+                        Label(t("自动导入 / 更新","Import / update"),systemImage:"arrow.clockwise")
+                    }.buttonStyle(.bordered).font(.caption).disabled(launcher.libraryBusy || model.observing)
+                    Button { launcher.analysisLoop ? launcher.pauseAnalysis() : launcher.startAnalysis() } label: {
+                        Text(launcher.analysisLoop ? t("暂停 AI","Pause AI") : t("分析 AI","Analyze AI"))
+                    }.buttonStyle(.bordered).font(.caption).disabled(model.observing)
+                }
+                if launcher.libraryBusy { ProgressView().controlSize(.small) }
+                if !launcher.libraryMessage.isEmpty {
+                    Text(text(launcher.libraryMessage)).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+                }
+                Button(t("高级曲库工具","Advanced library tools")) { launcher.launch(english:english) }
+                    .buttonStyle(.plain).font(.caption).disabled(launcher.running || launcher.libraryBusy || launcher.analysisLoop)
                 if let error=launcher.errorMessage {
                     Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
                 }
@@ -154,6 +300,13 @@ private struct LiveMainPage: View {
                 Spacer(minLength:5)
                 Button { model.refreshLibrary() } label: { Image(systemName:"arrow.clockwise") }
                     .buttonStyle(.bordered).help(t("重新匹配","Refresh matches")).disabled(launcher.running)
+            }
+            HStack {
+                Text(text(model.referenceLabel)).font(.caption.weight(.semibold))
+                    .foregroundStyle(model.referenceStale ? Color.orange : red)
+                Spacer()
+                Button(t("自动基准","Automatic")) { model.selectReferenceDeck(nil) }
+                    .buttonStyle(.bordered).font(.caption).disabled(model.manualDeck == nil)
             }
             Text(text(model.recommendationStatus)).font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal:false,vertical:true)
@@ -209,17 +362,17 @@ private struct LiveMainPage: View {
     }
 
     private func deckCard(_ deck: LiveDeck) -> some View {
-        let active=model.activeDeck?.number==deck.number
+        let active=model.referenceDeck?.number==deck.number
         let transport=deck.transport
         let color = active ? red : Color.secondary
-        let target=model.activeDeck.map { $0.number != deck.number } ?? false
+        let target=model.referenceDeck.map { $0.number != deck.number } ?? false
         return VStack(alignment:.leading,spacing:10) {
             HStack {
                 Image(systemName:transport == .playing ? "play.fill" : (transport == .stopped ? "pause.fill" : "questionmark.circle"))
                     .foregroundStyle(transport == .playing ? Color.green : Color.secondary)
                 Text("DECK \(deck.number)").font(.headline)
                 Spacer()
-                Text(transport == .playing ? t("正在播放","Playing") : transport == .stopped ? (target ? t("待接歌","Standby") : t("暂停","Stopped")) : t("未验证","Unverified"))
+                Text(deck.isStale ? t("上次确认","Stale") : transport == .playing ? t("正在播放","Playing") : transport == .stopped ? (target ? t("待接歌","Standby") : t("暂停","Stopped")) : deck.identityVerified ? t("已载入","Loaded") : t("未验证","Unverified"))
                     .font(.caption.weight(.semibold)).foregroundStyle(color)
             }
             Divider()
@@ -238,6 +391,11 @@ private struct LiveMainPage: View {
                     Text(target ? t("等待下一首接歌","Waiting for next track") : t("暂无可确认歌曲","No verified track"))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }
+            }
+            if deck.identityVerified && !deck.isStale && !deck.title.isEmpty {
+                Button(model.manualDeck==deck.number ? t("恢复自动","Return to auto") : t("设为推荐基准","Set as reference")) {
+                    model.selectReferenceDeck(model.manualDeck==deck.number ? nil : deck.number)
+                }.buttonStyle(.bordered).font(.caption)
             }
             if active, let other=model.decks.first(where:{ $0.number != deck.number }) {
                 Label("DECK \(deck.number) → DECK \(other.number)",systemImage:"arrow.right.circle")
@@ -266,7 +424,7 @@ private struct LiveMainPage: View {
                 .frame(width:145,alignment:.leading).help(match.reason)
             Button { model.copyAndSearch(match,fromOverlay:false) } label: {
                 Text(model.autoSearch ? t("复制并搜索","Copy & find") : t("复制","Copy")).font(.caption.weight(.medium))
-            }.buttonStyle(.bordered).frame(width:90)
+            }.buttonStyle(.bordered).frame(width:90).disabled(model.referenceStale)
         }.padding(8).background(index==0 ? red.opacity(0.12) : Color.white.opacity(0.03),in:RoundedRectangle(cornerRadius:7))
             .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(index==0 ? red.opacity(0.7) : .clear))
     }

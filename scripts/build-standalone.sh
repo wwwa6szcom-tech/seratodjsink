@@ -106,6 +106,16 @@ SKIN_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMP
 LIVE_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" \
   "$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow" --live-recommend --status)"
 "$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] is True; assert v["count"] == 0 and v["matches"] == [] and v["state"] == "empty"; print("Live bridge probe: empty library, no fabricated results")' "$LIVE_PROBE"
+# Verify the newly bundled metadata importer through the real frozen executable.
+# Only an isolated empty folder is authorized; no user data is read or uploaded.
+mkdir -p "$SMOKE_HOME/test-music"
+LIBRARY_BIN="$APP/Contents/Helpers/DJ NB Flow.app/Contents/MacOS/DJ NB Flow"
+LIBRARY_PROBE="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import status)"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["roots"]==[] and v["count"]==0' "$LIBRARY_PROBE"
+LIBRARY_AUTH="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import authorize --root "$SMOKE_HOME/test-music")"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and len(v["roots"])==1' "$LIBRARY_AUTH"
+LIBRARY_SYNC="$(env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" "$LIBRARY_BIN" --library-import sync)"
+"$PY" -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["ok"] and v["count"]==0; print("Library import probe: authorized empty music folder")' "$LIBRARY_SYNC"
 test -s "$APP/Contents/Resources/AppIcon.icns"
 STAGE="$WORK/dmg-$MODE"
 mkdir -p "$STAGE"

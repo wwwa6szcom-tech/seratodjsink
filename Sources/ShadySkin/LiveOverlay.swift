@@ -54,7 +54,7 @@ struct LiveOverlayView: View {
                            let icon=NSImage(contentsOf:url) {
                             Image(nsImage:icon).resizable().aspectRatio(contentMode:.fit).padding(5).clipShape(Circle())
                         } else { Text("NB").font(.system(size:20,weight:.black)).foregroundStyle(red).frame(maxWidth:.infinity,maxHeight:.infinity) }
-                        Circle().fill(model.activeDeck != nil ? Color.green : Color.orange).frame(width:8,height:8).padding(7)
+                        Circle().fill(model.referenceDeck != nil && !model.referenceStale ? Color.green : Color.orange).frame(width:8,height:8).padding(7)
                     }.overlay(Circle().strokeBorder(red,lineWidth:1.4)).frame(width:58,height:58)
                 }.buttonStyle(.plain).help(t("展开演出浮窗","Expand performance overlay"))
             } else { expanded }
@@ -70,11 +70,18 @@ struct LiveOverlayView: View {
                 iconButton(model.pinned ? "pin.fill" : "pin",model.pinned ? t("取消置顶","Unpin") : t("置顶","Pin")) { model.pinned.toggle() }
                 iconButton("circle",t("切换为圆球显示（点击圆球展开）","Switch to circle mode (click to expand)")) { model.collapsed=true }
             }
-            if let a=model.activeDeck {
-                Text("DECK \(a.number) → DECK \(a.number==1 ? 2 : 1) · \(a.title)")
+            if let a=model.referenceDeck {
+                Text("DECK \(a.number) · \(brief(model.referenceLabel)) · \(a.title)")
                     .font(.caption2.weight(.semibold)).lineLimit(1)
+                    .foregroundStyle(model.referenceStale ? Color.orange : Color.primary)
             } else {
-                Text(brief(model.status)).font(.caption2).lineLimit(2).foregroundStyle(.secondary)
+                Text(brief(model.status)).font(.caption2).lineLimit(1).foregroundStyle(.secondary)
+            }
+            HStack(spacing:5) {
+                referenceButton(nil,t("自动","Auto"))
+                referenceButton(1,"DECK 1")
+                referenceButton(2,"DECK 2")
+                Spacer(minLength:0)
             }
             Divider()
             if model.matches.isEmpty {
@@ -96,7 +103,7 @@ struct LiveOverlayView: View {
                             Label(model.autoSearch ? t("复制并搜索","Find") : t("复制","Copy"),systemImage:model.autoSearch ? "magnifyingglass" : "doc.on.doc")
                                 .font(.caption2.weight(.semibold)).padding(.horizontal,6).padding(.vertical,5)
                                 .background(Color.white.opacity(0.09),in:RoundedRectangle(cornerRadius:4))
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).disabled(model.referenceStale)
                     }.padding(6).background(index==0 ? red.opacity(0.14) : Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:6))
                 }
             }
@@ -114,6 +121,16 @@ struct LiveOverlayView: View {
         .padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         .background(panel.opacity(0.95),in:RoundedRectangle(cornerRadius:12))
         .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(red,lineWidth:1.2))
+    }
+
+    private func referenceButton(_ number:Int?,_ name:String)->some View {
+        let selected=model.manualDeck==number
+        let enabled=number.map { deck in model.decks.contains(where:{$0.number==deck && $0.identity != nil && !$0.isStale}) } ?? true
+        return Button { model.selectReferenceDeck(number) } label: {
+            Text(name).font(.caption2.weight(.semibold)).padding(.horizontal,6).padding(.vertical,4)
+                .background(selected ? red.opacity(0.25) : Color.white.opacity(0.07),in:RoundedRectangle(cornerRadius:4))
+                .foregroundStyle(selected ? Color.white : Color.secondary)
+        }.buttonStyle(.plain).disabled(!enabled)
     }
 
     private func iconButton(_ icon:String,_ help:String,_ action:@escaping ()->Void)->some View {

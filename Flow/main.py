@@ -34,6 +34,9 @@ if __name__=="__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--native-skin":
         from shadyflow.native_skin import main as skin_main
         sys.exit(skin_main(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--library-import":
+        from shadyflow.library_import import main as library_main
+        sys.exit(library_main(sys.argv[2:]))
     elif len(sys.argv) > 1 and sys.argv[1] == "--live-recommend":
         from shadyflow.live import main as live_main
         sys.exit(live_main(sys.argv[2:]))

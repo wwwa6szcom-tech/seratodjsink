@@ -54,13 +54,19 @@ struct StudioView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(canvas)
-        .task { refreshInstalledVersion(); flowLauncher.live.setLanguage(english) }
+        .task { refreshInstalledVersion(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
+        .sheet(isPresented:$flowLauncher.librarySheet) { LibraryConsentView(launcher:flowLauncher,english:english) }
         .onChange(of: english) { value in flowLauncher.live.setLanguage(value) }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
             refreshInstalledVersion()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
             refreshInstalledVersion()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            if !flowLauncher.authorizedRoots.isEmpty && !flowLauncher.live.observing {
+                flowLauncher.requestSync()
+            }
         }
     }
 
@@ -298,8 +304,8 @@ private struct HomeLiveSummary: View {
                     Image(systemName: "opticaldisc").font(.system(size: 36)).foregroundStyle(red)
                 }.frame(width: 60, height: 60)
                 VStack(alignment: .leading, spacing: 4) {
-                    if let deck = live.activeDeck {
-                        Text("Deck \(deck.number) · " + t("正在播放", "Playing"))
+                    if let deck = live.referenceDeck {
+                        Text("Deck \(deck.number) · " + (english ? (live.referenceLabel.components(separatedBy:" / ").last ?? live.referenceLabel) : (live.referenceLabel.components(separatedBy:" / ").first ?? live.referenceLabel)))
                             .font(.caption.weight(.semibold)).foregroundStyle(red)
                         Text(deck.title).font(.headline).lineLimit(1)
                         Text(deck.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -397,7 +403,7 @@ private struct HomePerformanceControls: View {
                 Label(live.overlayVisible ? t("结束演出", "Close overlay") : t("开始演出", "Start performance"),
                       systemImage: live.overlayVisible ? "stop.circle.fill" : "play.circle.fill")
                     .font(.headline).padding(6)
-            }.buttonStyle(.borderedProminent).tint(red)
+            }.buttonStyle(.borderedProminent).tint(red).disabled(live.preparationRunning && !live.overlayVisible)
         }
     }
 }

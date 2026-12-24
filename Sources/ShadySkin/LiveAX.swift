@@ -13,11 +13,26 @@ struct LiveDeck: Equatable, Sendable {
     let transport: Transport
     let bpm: Double?
     let fromVisual: Bool
-    init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,fromVisual:Bool=false) {
+    /// Positive header identity can be verified independently of transport.
+    let identityVerified: Bool
+    let isEmptyVerified: Bool
+    let isStale: Bool
+    init(number:Int,title:String,artist:String,transport:Transport,bpm:Double?,
+         fromVisual:Bool=false,identityVerified:Bool?=nil,isEmptyVerified:Bool=false,isStale:Bool=false) {
         self.number=number;self.title=title;self.artist=artist;self.transport=transport;self.bpm=bpm;self.fromVisual=fromVisual
+        self.identityVerified=identityVerified ?? (!title.isEmpty && !artist.isEmpty && !isEmptyVerified)
+        self.isEmptyVerified=isEmptyVerified;self.isStale=isStale
+    }
+    var identity:String? {
+        identityVerified && !isEmptyVerified && !isStale ? title+"|"+artist : nil
+    }
+    var knownHeader:Bool { identityVerified || isEmptyVerified }
+    func staleCopy() -> Self {
+        .init(number:number,title:title,artist:artist,transport:.unknown,bpm:bpm,
+              fromVisual:fromVisual,identityVerified:identityVerified,isEmptyVerified:isEmptyVerified,isStale:true)
     }
     static func unknown(_ number: Int) -> Self {
-        .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil)
+        .init(number: number, title: "", artist: "", transport: .unknown, bpm: nil,identityVerified:false)
     }
 }
 
@@ -25,16 +40,18 @@ struct LiveDeckReport: Sendable {
     let decks: [LiveDeck]
     let status: String
     let capability: Bool
-    static func unavailable(_ reason: String) -> Self {
-        .init(decks: [.unknown(1), .unknown(2)], status: reason, capability: false)
+    let session:String?
+    init(decks:[LiveDeck],status:String,capability:Bool,session:String?=nil) {
+        self.decks=decks;self.status=status;self.capability=capability;self.session=session
     }
-    /// During a real transition both transports may be playing. Do not guess
-    /// which is audible: their fader/mixer state is not exposed.
+    static func unavailable(_ reason: String,session:String?=nil) -> Self {
+        .init(decks: [.unknown(1), .unknown(2)], status: reason, capability: false,session:session)
+    }
+    /// A unique playing transport only if the other deck is positively
+    /// stopped or empty; never infer audible mixer/fader state.
     var active: LiveDeck? {
-        guard capability, decks.count == 2,
-              let playing = decks.first(where: { $0.transport == .playing }),
-              !playing.title.isEmpty, !playing.artist.isEmpty,
-              decks.contains(where: { $0.number != playing.number && $0.transport == .stopped })
+        guard decks.count==2,let playing=decks.first(where:{$0.transport == .playing && $0.identity != nil}),
+              decks.contains(where:{$0.number != playing.number && !$0.isStale && ($0.transport == .stopped || $0.isEmptyVerified)})
         else { return nil }
         return playing
     }
@@ -44,6 +61,7 @@ enum LiveAX {
     struct RunningSerato {
         let app: NSRunningApplication
         let version: String
+        var session:String { "\(app.processIdentifier):\(app.launchDate?.timeIntervalSince1970 ?? 0)" }
     }
 
     static func runningSerato() -> RunningSerato? {
@@ -129,20 +147,20 @@ enum LiveAX {
     }
 
     static func observe() -> LiveDeckReport {
-        guard AXIsProcessTrusted() else { return .unavailable("需要开启 DJ NB 辅助功能权限 / Accessibility permission required") }
         guard let running=runningSerato() else { return .unavailable("未检测到唯一运行中的 Serato DJ Pro 4.0.0+ / Serato not available") }
+        guard AXIsProcessTrusted() else { return .unavailable("需要开启 DJ NB 辅助功能权限 / Accessibility permission required",session:running.session) }
         let application=AXUIElementCreateApplication(running.app.processIdentifier)
         AXUIElementSetMessagingTimeout(application,0.12)
-        guard let win=window(application) else { return .unavailable("Serato 未公开可读窗口 / No accessible Serato window") }
+        guard let win=window(application) else { return .unavailable("Serato 未公开可读窗口 / No accessible Serato window",session:running.session) }
         let tree=nodes(win)
         let deck1=readDeck(tree,1)
         let deck2=readDeck(tree,2)
         let available=deck1.transport != .unknown && deck2.transport != .unknown
         var reason="Serato \(running.version) · 实时 AX 唱盘"
-        if !available { reason="Serato \(running.version) 未公开可验证的双唱盘状态；不会猜测 / Deck state unavailable" }
+        if !available { reason="Serato \(running.version) 部分唱盘状态未验证 / Some deck states unavailable" }
         else if deck1.transport == .playing && deck2.transport == .playing { reason="双唱盘均播放，无法确认主唱盘 / Both decks playing" }
         else if deck1.transport == .stopped && deck2.transport == .stopped { reason="等待唱盘播放 / Waiting for playback" }
-        return LiveDeckReport(decks:[deck1,deck2],status:reason,capability:available)
+        return LiveDeckReport(decks:[deck1,deck2],status:reason,capability:available,session:running.session)
     }
 
     private static func readDeck(_ tree: [Node], _ number: Int) -> LiveDeck {
@@ -166,10 +184,12 @@ enum LiveAX {
         let artist=field(["artist","track artist","song artist","艺术家","歌手","艺人"]) ?? ""
         let bpm=field(["bpm","current bpm","tempo","当前 bpm"]).flatMap { Double($0) }.flatMap { (30...300).contains($0) ? $0 : nil }
         var states: Set<LiveDeck.Transport> = []
+        var explicitEmpty=false
         if let state=field(["playback state","transport state","play status","播放状态","唱盘状态"]) {
             switch normalize(state) {
             case "playing","play","正在播放","播放中": states.insert(.playing)
-            case "paused","pause","stopped","empty","已暂停","暂停","停止","空闲","无曲目": states.insert(.stopped)
+            case "empty","无曲目": states.insert(.stopped);explicitEmpty=true
+            case "paused","pause","stopped","已暂停","暂停","停止","空闲": states.insert(.stopped)
             default: break
             }
         }
@@ -179,9 +199,18 @@ enum LiveAX {
             else { continue }
             states.insert(on ? .playing : .stopped)
         }
-        guard states.count==1, let state=states.first else { return .unknown(number) }
-        if state == .playing && (title.isEmpty || artist.isEmpty) { return .unknown(number) }
-        return .init(number:number,title:title,artist:artist,transport:state,bpm:bpm)
+        let state=states.count==1 ? states.first ?? .unknown : .unknown
+        let headerVerified = !title.isEmpty && !artist.isEmpty && !explicitEmpty
+        if explicitEmpty, title.isEmpty,artist.isEmpty,state == .stopped {
+            return .init(number:number,title:"",artist:"",transport:.stopped,bpm:nil,
+                         identityVerified:false,isEmptyVerified:true)
+        }
+        guard headerVerified else {
+            // A stopped transport can corroborate the other deck, but
+            // absent title data never establishes an empty deck.
+            return .init(number:number,title:"",artist:"",transport:state == .stopped ? .stopped : .unknown,bpm:nil,identityVerified:false)
+        }
+        return .init(number:number,title:title,artist:artist,transport:state,bpm:bpm,identityVerified:true)
     }
 
     private static func settable(_ e: AXUIElement, _ key: String) -> Bool {
@@ -194,8 +223,9 @@ enum LiveAX {
     /// Ctrl+F shortcut may focus global library search (target exact PID only).
     /// Never type or paste blindly; re-verify field, All scope and focus first.
     static func search(_ title: String, allowActivate: Bool) -> String {
-        guard !title.isEmpty, title.count<=500, AXIsProcessTrusted(),
-              let running=runningSerato() else { return "已复制歌名；Serato 搜索未验证 / Copied only" }
+        guard !title.isEmpty,title.count<=500 else { return "已复制歌名；搜索内容无法安全确认 / Copied title only" }
+        guard AXIsProcessTrusted() else { return "已复制歌名；辅助功能未授权 / Copied title; Accessibility unavailable" }
+        guard let running=runningSerato() else { return "已复制歌名；Serato 未确认 / Copied title only" }
         let pid=running.app.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
             guard allowActivate else { return "已复制歌名；Serato 不在前台 / Copied only" }
@@ -284,6 +314,6 @@ enum LiveAX {
         guard AXUIElementSetAttributeValue(f,kAXValueAttribute as CFString,title as CFString) == .success,
               string(f,kAXValueAttribute) == title
         else { return "已复制；搜索结果未验证，请检查 / Search not confirmed" }
-        return "已复制并搜索全部曲库 / Copied and searched all"
+        return "已复制歌名并搜索歌名+艺人 / Copied title; searched title + artist"
     }
 }

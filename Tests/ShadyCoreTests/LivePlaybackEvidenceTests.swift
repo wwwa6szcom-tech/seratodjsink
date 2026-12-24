@@ -74,6 +74,20 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         XCTAssertEqual(LivePlaybackEvidence.transport(frames([20,nil,23],button:.inactive,proof:true)),.unknown)
         XCTAssertEqual(LivePlaybackEvidence.transport(frames([20,40,nil],button:.active,proof:true)),.unknown)
     }
+    func testPreviousGlyphIsDistinctFromPlayAndSolidRectangle() {
+        let dark=LiveVisualRGB(20,20,20),light=LiveVisualRGB(210,210,210)
+        let w=24,h=24
+        func grid(_ f:(Int,Int)->Bool)->[LiveVisualRGB] {
+            (0..<w*h).map{ i in f(i%w,i/w) ? light : dark }
+        }
+        let previous=grid { x,y in
+            ((6...8).contains(x) && abs(y-12)<=6) ||
+            ((10...17).contains(x) && abs(y-12)<=(x-10)*5/7)
+        }
+        XCTAssertTrue(LivePlaybackEvidence.previousGlyph(previous,width:w,height:h))
+        XCTAssertFalse(LivePlaybackEvidence.previousGlyph(grid{ x,y in (6...17).contains(x) && (6...18).contains(y) },width:w,height:h))
+        XCTAssertFalse(LivePlaybackEvidence.previousGlyph(grid{ x,y in x>=7 && x<=16 && abs(y-12)<=5-(x-7)/2 },width:w,height:h))
+    }
     func testRightPointingPlayGlyphRejectsAdjacentControls() {
         let dark=LiveVisualRGB(20,20,20),light=LiveVisualRGB(205,205,205)
         let w=24,h=24
@@ -88,4 +102,50 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         XCTAssertFalse(LivePlaybackEvidence.playGlyph(stop,width:w,height:h))
     }
 
+}
+
+final class LiveReferenceTrackerTests:XCTestCase {
+    private func deck(_ number:Int,_ id:String?=nil,_ state:LiveVisualTransport = .unknown,empty:Bool=false)->LiveReferenceTracker.Observation {
+        .init(number:number,identity:id,emptyVerified:empty,transport:state)
+    }
+    func testKnownLoadBeforePlaybackAndActualPlaybackPriority() {
+        var t=LiveReferenceTracker()
+        XCTAssertNil(t.choose([deck(1,empty:true),deck(2,empty:true)]))
+        let loaded=t.choose([deck(1,"A|Artist A",.stopped),deck(2,empty:true)])
+        XCTAssertEqual(loaded?.number,1)
+        XCTAssertEqual(loaded?.reason,.lastLoaded)
+        let second=t.choose([deck(1,"A|Artist A",.playing),deck(2,"B|Artist B",.stopped)])
+        XCTAssertEqual(second?.number,1)
+        XCTAssertEqual(second?.reason,.playing)
+        let both=t.choose([deck(1,"A|Artist A",.playing),deck(2,"B|Artist B",.playing)])
+        XCTAssertEqual(both?.number,2)
+        XCTAssertEqual(both?.reason,.lastLoaded)
+    }
+    func testIndependentHeadersAndManualChoice() {
+        var t=LiveReferenceTracker()
+        let one=t.choose([deck(1,"A|Artist A"),deck(2)])
+        XCTAssertEqual(one?.number,1)
+        XCTAssertEqual(one?.reason,.verifiedLoaded)
+        XCTAssertNil(t.choose([deck(1,"A|Artist A"),deck(2,"B|Artist B")]))
+        XCTAssertEqual(t.choose([deck(1,"A|Artist A"),deck(2,"B|Artist B")],manual:2)?.reason,.manual)
+        XCTAssertNil(t.choose([deck(1,"A|Artist A"),deck(2)],manual:2))
+    }
+    func testUnreadableDoesNotInventEjectOrLoadAndLayoutClipDoesNotInventLoad() {
+        var t=LiveReferenceTracker()
+        _=t.choose([deck(1,empty:true),deck(2,empty:true)])
+        _=t.choose([deck(1,"A|Long Artist Name"),deck(2,empty:true)])
+        _=t.choose([deck(1,"A|Long Artist Name"),deck(2,"B|Other Artist")])
+        XCTAssertNil(t.choose([deck(1),deck(2)]))
+        let clipped=t.choose([deck(1,"A|Long Artist..."),deck(2,"B|Other Artist")])
+        XCTAssertEqual(clipped?.number,2)
+        XCTAssertEqual(clipped?.reason,.lastLoaded)
+        t.reset()
+        XCTAssertNil(t.choose([deck(1,"A|Long Artist..."),deck(2,"B|Other Artist")]))
+    }
+    func testSimultaneousLoadsHaveNoKnownOrder() {
+        var t=LiveReferenceTracker()
+        _=t.choose([deck(1,empty:true),deck(2,empty:true)])
+        XCTAssertNil(t.choose([deck(1,"A|Artist A"),deck(2,"B|Artist B")]))
+        XCTAssertNil(t.choose([deck(1,"A|Artist A",.playing),deck(2,"B|Artist B",.playing)]))
+    }
 }
