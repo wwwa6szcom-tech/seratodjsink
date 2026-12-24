@@ -902,7 +902,7 @@ def main(argv=None):
         commands=parser.add_subparsers(dest="command",required=True)
         commands.add_parser("inspect",add_help=False)
         commands.add_parser("repair",add_help=False)
-        for profile_command in ("profile-capture-stock","profile-capture-prepared","profile-activate","profile-restore","profile-recover"):
+        for profile_command in ("profile-capture-stock","profile-capture-prepared","profile-activate","profile-restore","profile-recover","profile-finalize-stock"):
             profile_parser=commands.add_parser(profile_command,add_help=False)
             profile_parser.add_argument("--confirmed",action="store_true")
         apply=commands.add_parser("apply",add_help=False)
@@ -924,6 +924,7 @@ def main(argv=None):
             elif args.command=="profile-capture-prepared":profile_info=profile.capture_prepared(args.confirmed)
             elif args.command=="profile-activate":profile_info=profile.switch("prepared",args.confirmed)
             elif args.command=="profile-restore":profile_info=profile.switch("stock",args.confirmed)
+            elif args.command=="profile-finalize-stock":profile_info=profile.finalize_stock(args.confirmed)
             else:profile_info=profile.recover(args.confirmed)
         else:
             profile_info=profile.inspect()

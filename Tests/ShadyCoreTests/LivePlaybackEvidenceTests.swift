@@ -32,6 +32,40 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         }
         XCTAssertEqual(LivePlaybackEvidence.buttonColor(interior:Array(repeating:red,count:100),accent:Array(repeating:blue,count:100)),.unknown)
     }
+    func testFastPathNeedsTwoFreshAdvancingClockFramesAndActualControl() {
+        func frame(_ time:Double,_ wall:Double,_ button:LiveVisualSample.Button = .active,
+                   _ verified:Bool=true,_ id:String="db:1")->LiveVisualSample {
+            .init(identity:id,empty:false,seconds:time,wallTime:wall,button:button,controlVerified:verified)
+        }
+        XCTAssertTrue(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(21.5,2.5)]))
+        XCTAssertFalse(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(20,2.5)]))
+        XCTAssertFalse(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(22,15)]))
+        XCTAssertFalse(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(21.5,2.5,.inactive)]))
+        XCTAssertFalse(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(21.5,2.5,.active,false)]))
+        XCTAssertFalse(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(21.5,2.5,.active,true,"db:2")]))
+        XCTAssertFalse(LivePlaybackEvidence.fastPlaying([frame(20,1),frame(35,2.5)]))
+    }
+    func testWholeRectangularControlsRejectPlainColorAndWrongGlyph() {
+        let w=64,h=48,background=LiveVisualRGB(45,45,45),blue=LiveVisualRGB(8,120,180),
+            black=LiveVisualRGB(8,8,8),white=LiveVisualRGB(220,220,220)
+        func grid(_ paint:LiveVisualRGB,_ glyph:(Int,Int)->Bool)->[LiveVisualRGB] {
+            (0..<w*h).map { i in
+                let x=i%w,y=i/w
+                if glyph(x,y) { return white }
+                return (9...54).contains(x) && (9...38).contains(y) ? paint : background
+            }
+        }
+        let play=grid(blue) { x,y in (26...37).contains(x) && abs(y-24)<=7-(x-26)*6/11 }
+        let previous=grid(black) { x,y in
+            ((23...25).contains(x) && abs(y-24)<=7) ||
+            ((28...39).contains(x) && abs(y-24)<=(x-28)*7/11)
+        }
+        XCTAssertTrue(LivePlaybackEvidence.rectangularControl(play,width:w,height:h,preceding:false))
+        XCTAssertTrue(LivePlaybackEvidence.rectangularControl(previous,width:w,height:h,preceding:true))
+        XCTAssertFalse(LivePlaybackEvidence.rectangularControl(grid(blue){_,_ in false},width:w,height:h,preceding:false))
+        XCTAssertFalse(LivePlaybackEvidence.rectangularControl(Array(repeating:blue,count:w*h),width:w,height:h,preceding:false))
+        XCTAssertFalse(LivePlaybackEvidence.rectangularControl(previous,width:w,height:h,preceding:false))
+    }
     func testStockBluePlayWithDarkPreviousDespiteClippedDeckAccent() {
         let blue=LiveVisualRGB(8,120,180),black=LiveVisualRGB(12,12,12),
             gray=LiveVisualRGB(210,210,210),red=LiveVisualRGB(220,30,45)

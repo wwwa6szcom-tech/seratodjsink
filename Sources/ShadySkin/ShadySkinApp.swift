@@ -25,6 +25,7 @@ private enum StudioPage: CaseIterable {
 struct StudioView: View {
     @ObservedObject var model: StudioModel
     @StateObject private var flowLauncher = FlowLauncher()
+    @StateObject private var nativeSkin = NativeSkinController()
     @AppStorage("englishLanguage") private var english = false
     @AppStorage("DJNB.interface.dark") private var darkInterface = false
     @State private var draft = SeratoSkinDraft()
@@ -45,7 +46,7 @@ struct StudioView: View {
             case .home:
                 home
             case .skin:
-                NativeSkinPanel(english: english, draft: $draft)
+                NativeSkinPanel(english: english, draft: $draft, controller: nativeSkin)
             case .flow:
                 FlowModuleView(launcher: flowLauncher, english: english)
             case .settings:
@@ -56,17 +57,19 @@ struct StudioView: View {
         .background(canvas)
         .tint(red)
         .preferredColorScheme(darkInterface ? .dark : .light)
-        .task { refreshInstalledVersion(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
+        .task { refreshInstalledVersion(); nativeSkin.autoInspect(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
         .sheet(isPresented:$flowLauncher.librarySheet) { LibraryConsentView(launcher:flowLauncher,english:english) }
         .onChange(of: english) { value in flowLauncher.live.setLanguage(value) }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { note in
             refreshInstalledVersion()
+            nativeSkin.applicationChanged(note)
             if let app=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 flowLauncher.seratoLaunched(app)
             }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { note in
             refreshInstalledVersion()
+            nativeSkin.applicationChanged(note)
             if let app=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 flowLauncher.seratoTerminated(app)
             }

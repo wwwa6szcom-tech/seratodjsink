@@ -7,10 +7,11 @@ import ShadyCore
 
 /// Native assets are a separate operation from the independent theme studio.
 /// No code in this panel bootstraps or patches a Serato installation.
-private struct NativeSkinReport: Decodable, Sendable {
+struct NativeSkinReport: Decodable, Sendable {
     let ok: Bool
     let message: String
     let prepared: Bool?
+    let pending: Bool?
     let hasBackup: Bool?
     let background: Bool?
     let platter: Bool?
@@ -45,10 +46,12 @@ private struct NativeSkinReport: Decodable, Sendable {
     let profileCanActivate: Bool?
     let profileCanRestore: Bool?
     let profilePending: Bool?
+    let profileStockVerified: Bool?
+    let profileCanFinalizeStock: Bool?
     let profileMessage: String?
 
     enum CodingKeys: String, CodingKey {
-        case ok, message, prepared, background, platter, version
+        case ok, message, prepared, pending, background, platter, version
         case hasBackup = "has_backup", versionVerified = "version_verified"
         case width = "background_width", height = "background_height"
         case factoryStockBackup = "factory_stock_backup", nativeThemeColor = "native_theme_color"
@@ -64,10 +67,11 @@ private struct NativeSkinReport: Decodable, Sendable {
         case profileTargetCount="profile_target_count",profileCanCaptureStock="profile_can_capture_stock"
         case profileCanCapturePrepared="profile_can_capture_prepared",profileCanActivate="profile_can_activate"
         case profileCanRestore="profile_can_restore",profilePending="profile_pending",profileMessage="profile_message"
+        case profileStockVerified="profile_stock_verified",profileCanFinalizeStock="profile_can_finalize_stock"
     }
 }
 
-private enum NativeSkinAction: Sendable {
+enum NativeSkinAction: Sendable {
     case inspect
     case apply(background: Data?, upper: Double, lower: Double, width: Int?, height: Int?, platter: PlatterAsset?)
     case restore
@@ -77,6 +81,7 @@ private enum NativeSkinAction: Sendable {
     case profileActivate
     case profileRestore
     case profileRecover
+    case profileFinalizeStock
 
     var writesAssets: Bool {
         if case .inspect = self { return false }
@@ -84,7 +89,7 @@ private enum NativeSkinAction: Sendable {
     }
     var changesDisplay:Bool {
         switch self {
-        case .inspect,.profileCaptureStock,.profileCapturePrepared:return false
+        case .inspect,.profileCaptureStock,.profileCapturePrepared,.profileFinalizeStock:return false
         default:return true
         }
     }
@@ -110,6 +115,7 @@ private enum NativeSkinCLI {
         case .profileActivate: arguments += ["profile-activate","--confirmed"]
         case .profileRestore: arguments += ["profile-restore","--confirmed"]
         case .profileRecover: arguments += ["profile-recover","--confirmed"]
+        case .profileFinalizeStock: arguments += ["profile-finalize-stock","--confirmed"]
         case let .apply(background, upper, lower, width, height, platter):
             guard background != nil || platter != nil else { throw NativeSkinCLIError.invalidReport }
             let directory = FileManager.default.temporaryDirectory
@@ -186,7 +192,7 @@ private enum NativeSkinCLIError: LocalizedError {
 }
 
 @MainActor
-private final class NativeSkinController: ObservableObject {
+final class NativeSkinController: ObservableObject {
     @Published private(set) var report: NativeSkinReport?
     @Published private(set) var busy = false
     @Published private(set) var error: String?
@@ -195,7 +201,32 @@ private final class NativeSkinController: ObservableObject {
     @Published private(set) var runningApps: [String] = []
 
     var blocked: Bool { !runningApps.isEmpty }
-    var prepared: Bool { report?.ok == true && report?.prepared == true && report?.versionVerified == true }
+    var prepared: Bool { report?.ok == true && report?.prepared == true && report?.versionVerified == true && report?.profilePending != true && report?.pending != true && report?.profileStockVerified != true }
+    var stockVerified: Bool { report?.profileStockVerified == true }
+    var skinCompleteAvailable: Bool {
+        prepared && report?.background == true && report?.platter == true &&
+        report?.nativeThemeColor == true && report?.nativePlatterTextColor == true &&
+        report?.nativePlatterPointerColor == true && report?.independentPlatters == true
+    }
+
+    func autoInspect() {
+        refreshProcesses()
+        // Do not compete with a live DJ performance for CPU/disk. The
+        // launch/terminate observer retries once the apps are closed.
+        guard !busy, !blocked else { return }
+        execute(.inspect, automatic: true)
+    }
+
+    func applicationChanged(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        let identifier = (app.bundleIdentifier ?? "").lowercased()
+        let name = ((app.localizedName ?? "") + " " + (app.bundleURL?.lastPathComponent ?? "")).lowercased()
+        guard identifier == "com.serato.seratodj" || identifier.contains("seratoskin") || name.contains("sskin") else { return }
+        refreshProcesses()
+        // Recheck when the relevant process has stopped, not during every
+        // application launch or while Serato is performing.
+        if note.name == NSWorkspace.didTerminateApplicationNotification && !blocked { autoInspect() }
+    }
     var canRestore: Bool { report?.hasBackup == true && report?.backupScope == "prepared_assets" }
 
     func refreshProcesses() {
@@ -209,7 +240,7 @@ private final class NativeSkinController: ObservableObject {
         }.map { $0.localizedName ?? $0.bundleIdentifier ?? "Serato / SSkin" }
     }
 
-    func execute(_ action: NativeSkinAction) {
+    func execute(_ action: NativeSkinAction, automatic: Bool = false) {
         guard !busy else { return }
         refreshProcesses()
         if action.writesAssets && blocked {
@@ -222,7 +253,7 @@ private final class NativeSkinController: ObservableObject {
         error = nil
         Task {
             do {
-                let response = try await Task.detached(priority: .userInitiated) {
+                let response = try await Task.detached(priority: action.writesAssets ? .userInitiated : .utility) {
                     try NativeSkinCLI.execute(action)
                 }.value
                 self.report = response
@@ -247,6 +278,15 @@ private final class NativeSkinController: ObservableObject {
             }
             self.busy = false
             self.refreshProcesses()
+            // Complete a verified already-restored record only. This never
+            // replays skin data, and the helper rechecks the complete inventory.
+            if case .inspect = action, automatic, !self.blocked, self.error == nil {
+                if self.report?.profileCanFinalizeStock == true {
+                    self.execute(.profileFinalizeStock)
+                } else if self.report?.repairAvailable == true && self.report?.repairAction == "snapshot" && self.prepared {
+                    self.execute(.repair)
+                }
+            }
         }
     }
 }
@@ -256,13 +296,13 @@ private final class NativeSkinController: ObservableObject {
 struct NativeSkinPanel: View {
     let english: Bool
     @Binding var draft: SeratoSkinDraft
-    @StateObject private var controller = NativeSkinController()
+    @ObservedObject var controller: NativeSkinController
     @State private var pending: NativeSkinAction?
     @State private var confirmation = false
-    @State private var repairAfterInspect = false
+    @State private var detailsExpanded = false
     @State private var customized = false
     @State private var exampleTracks = true
-    @State private var sharedPlatter: SharedPlatter = .none
+    @State private var sharedPlatter: SharedPlatter = .left
     @State private var importError: String?
     @Environment(\.colorScheme) private var scheme
     private var panel: Color { scheme == .dark ? Color(themeHex: "#111216") : .white }
@@ -322,24 +362,7 @@ struct NativeSkinPanel: View {
             bottomBar
         }
         .background(canvas)
-        .task {
-            controller.refreshProcesses()
-            if controller.report == nil { controller.execute(.inspect) }
-        }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
-            controller.refreshProcesses()
-        }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
-            controller.refreshProcesses()
-        }
-        .onChange(of: controller.busy) { busy in
-            if !busy && repairAfterInspect {
-                repairAfterInspect = false
-                if controller.report?.repairAvailable == true && controller.error == nil {
-                    confirm(.repair)
-                }
-            }
-        }
+        .task { controller.autoInspect() }
         .alert(t("确认原生图片操作？", "Confirm native image operation?"), isPresented: $confirmation) {
             Button(t("取消", "Cancel"), role: .cancel) { pending = nil }
             Button(t("确认", "Confirm")) {
@@ -366,9 +389,6 @@ struct NativeSkinPanel: View {
                                isOn: $exampleTracks).toggleStyle(.checkbox).font(.caption)
                     }
                 }
-                Text(t("根据真实 Serato 4.0 扩展双唱盘布局绘制；不是实时截图。界面颜色、左右独立唱盘仅为设计预览，是否可应用由下方原生能力检测决定。",
-                       "Drawn from the Serato 4.0 extended two-deck layout; not a live screenshot. Native availability of interface colors and independent platters is shown below."))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 compatibilityPanel
             }.padding(16)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -396,11 +416,10 @@ struct NativeSkinPanel: View {
             Text(t("分区壁纸强度", "Wallpaper strength")).font(.headline)
             strengthSlider(t("演出区", "Performance"), $draft.performanceStrength)
             strengthSlider(t("曲库区", "Library"), $draft.libraryStrength)
-            Text(t("同一张图连续铺满，亮度分别调节；原生定位仍需实机检查。",
-                   "One continuous image with separate strengths; native positioning needs testing."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             themeColors
+            Divider()
+            platterTextColors
             Divider()
             Text(t("唱盘图案", "Platter artwork")).font(.headline)
             platterPicker(t("左唱盘", "Left platter"), data: draft.leftPlatter,
@@ -408,7 +427,7 @@ struct NativeSkinPanel: View {
             Divider()
             platterPicker(t("右唱盘", "Right platter"), data: draft.rightPlatter,
                           field: \.rightPlatter, transform: $draft.rightTransform)
-            Text(t("原生共用唱盘（实验）", "Native shared platter (experimental)"))
+            Text(t("实际共用图案", "Shared artwork"))
                 .font(.caption.weight(.medium))
             Picker(t("实际应用", "Actual application"), selection: $sharedPlatter) {
                 Text(t("不替换", "Do not replace")).tag(SharedPlatter.none)
@@ -416,13 +435,12 @@ struct NativeSkinPanel: View {
                 Text(t("左右均用右图", "Use right for both")).tag(SharedPlatter.right)
             }.labelsHidden()
             .disabled(!canPlatter)
-            Text(t("检测到的原生共用布局无法分别写入两张图。所选侧的缩放、移动与圆形裁切将合成为真正的共用 PNG；独立图案仍可预览。",
-                   "Prepared native layout uses one image. The chosen side’s zoom, position and circular crop are rendered into its actual shared PNG. Separate images remain previewable."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(t("左右独立图案：暂不可用，仅预览。", "Separate artwork: unavailable, preview only."))
+                .font(.caption).foregroundStyle(.secondary)
             Divider()
             Button(t("重置视觉草稿", "Reset visual draft")) {
                 draft = SeratoSkinDraft()
-                sharedPlatter = .none
+                sharedPlatter = .left
                 customized = false
                 importError = nil
             }.buttonStyle(.bordered)
@@ -468,8 +486,37 @@ struct NativeSkinPanel: View {
                 RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 29, height: 11)
                 Text(t("按钮、标题、选中条", "Button/title/row")).font(.caption2).lineLimit(1)
             }
-            Text(t("主题色预览包含 BPM、经过/剩余时间、变速百分比和播放指针；双层描边保持清晰。歌曲标签、调性和 Cue 颜色不变。原生文字、指针与主题色未验证，仅预览。",
-                   "Theme preview includes BPM, elapsed/remaining time, pitch and pointer with contrast outlines. Track tags, key and cue colors stay unchanged. Native text/pointer/accent are unverified and preview-only."))
+            Text(t("仅预览：原生主题色暂不可用。", "Preview only: native accent unavailable."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var platterTextColors: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(t("唱盘中心文字颜色", "Platter center text color")).font(.headline)
+            Toggle(t("跟随主题色", "Follow theme color"), isOn: Binding(
+                get: { draft.platterTextHex == nil },
+                set: { follows in
+                    draft.platterTextHex = follows ? nil : draft.accentHex
+                    customized = true
+                    exampleTracks = true
+                }
+            )).toggleStyle(.checkbox)
+            HStack(spacing: 9) {
+                Text(draft.effectivePlatterTextHex).font(.caption.monospaced()).foregroundStyle(.secondary)
+                Spacer()
+                ColorPicker(t("唱盘文字颜色", "Platter readout color"), selection: Binding(
+                    get: { Color(themeHex: draft.effectivePlatterTextHex) },
+                    set: { selected in
+                        if let hex = selected.themeHex {
+                            draft.platterTextHex = hex
+                            customized = true
+                            exampleTracks = true
+                        }
+                    }
+                ), supportsOpacity: false).labelsHidden()
+            }
+            Text(t("仅预览：BPM、时间、变速和指针。", "Preview only: BPM, time, pitch and pointer."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -518,7 +565,11 @@ struct NativeSkinPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(title).font(.caption.weight(.semibold))
                     Button {
-                        if chooseImage(field) { transform.wrappedValue = PlatterTransform() }
+                        if chooseImage(field) {
+                            transform.wrappedValue = PlatterTransform()
+                            if field == \.leftPlatter { sharedPlatter = .left }
+                            else if field == \.rightPlatter { sharedPlatter = .right }
+                        }
                     } label: {
                         Label(t("上传", "Upload"), systemImage: "square.and.arrow.up")
                     }.buttonStyle(.bordered)
@@ -579,110 +630,89 @@ struct NativeSkinPanel: View {
         }
     }
 
+    private var shortFailureReason: String {
+        if controller.blocked {
+            return t("请退出 Serato 和其他换肤工具。", "Quit Serato and other skin tools.")
+        }
+        if controller.stockVerified {
+            return t("当前是官方原始皮肤，独立初始化尚不可用。", "Stock skin confirmed; independent setup is unavailable.")
+        }
+        if controller.report?.profilePending == true || controller.report?.pending == true {
+            return t("上次换肤中断，需要恢复。", "Previous operation was interrupted.")
+        }
+        if let error = controller.error, !error.isEmpty {
+            return english ? error.components(separatedBy: " / ").last ?? error : error.components(separatedBy: " / ").first ?? error
+        }
+        if let code = controller.report?.diagnosisCode, code != "ready" { return diagnosisLabel(code) }
+        if controller.prepared {
+            return t("原生主题色、唱盘文字和独立图案尚不可用。", "Native accent, platter text and independent artwork unavailable.")
+        }
+        return t("当前布局未验证。", "Current native layout is unverified.")
+    }
+
     private var compatibilityPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(controller.prepared ? t("已检测到兼容的准备布局", "Compatible prepared layout detected") :
-                        t("原生布局尚未验证", "Native layout not verified"),
-                      systemImage: controller.prepared ? "checkmark.shield" : "exclamationmark.triangle")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(controller.prepared ? Color.green : Color.orange)
+                if controller.busy {
+                    ProgressView().controlSize(.small)
+                    Text(t("正在检测…", "Checking…")).font(.subheadline.weight(.semibold))
+                } else {
+                    Label(controller.skinCompleteAvailable && !controller.blocked ? t("可用", "Available") : t("不可用", "Unavailable"),
+                          systemImage: controller.skinCompleteAvailable && !controller.blocked ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(controller.skinCompleteAvailable && !controller.blocked ? Color.green : Color.orange)
+                }
                 Spacer()
-                if let version = controller.report?.version, !version.isEmpty { Text("Serato \(version)").font(.caption.monospaced()) }
-                if controller.busy { ProgressView().controlSize(.small) }
-                Button(t("重新检测", "Inspect")) { controller.execute(.inspect) }
-                    .buttonStyle(.bordered).disabled(controller.busy)
+                if let version = controller.report?.version, !version.isEmpty { Text("Serato \(version)").font(.caption).foregroundStyle(.secondary) }
             }
-            HStack {
-                Button {
-                    // Always recheck references and hashes before proposing a write.
-                    repairAfterInspect = true
-                    controller.execute(.inspect)
-                } label: { Label(t("一键检测与修复", "Detect & repair"), systemImage: "wrench.and.screwdriver") }
-                    .buttonStyle(.borderedProminent).tint(red)
-                    .disabled(controller.busy)
-                if let code = controller.report?.diagnosisCode {
-                    Text(diagnosisLabel(code)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            if !controller.busy && (!controller.skinCompleteAvailable || controller.blocked) {
+                Text(shortFailureReason).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if controller.prepared {
+                HStack(spacing: 14) {
+                    capability(t("背景", "Background"), canBackground)
+                    capability(t("共用转盘", "Shared platter"), canPlatter)
                 }
-            }
-            if let total=controller.report?.cacheCount,let referenced=controller.report?.referenceCacheCount {
-                Text(t("已检测 \(total) 个界面缓存 · \(referenced) 个包含有效图片引用", "Inspected \(total) UI cache files · \(referenced) contain verified image references"))
-                    .font(.caption.monospacedDigit()).foregroundStyle(referenced>0 ? Color.green : Color.orange)
-                if let orphan=controller.report?.orphanImageCount,orphan>0 {
-                    Text(t("另有 \(orphan) 张残留图片未被当前界面引用，不会替换。","\(orphan) leftover images are not referenced; they will not be replaced."))
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-            localProfilePanel
-            Text(t("仅修复本工具可核验的准备布局图片：未初始化或外部改动的布局不会自动覆盖。",
-                   "Repair only verifies prepared image references and trusted DJ NB backups. Stock or foreign changes are never overwritten."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text(t("4.0.0 实机验证基线。后续版本未经验证时不会写入；全新安装不能由本工具自动准备。仅能备份及还原已准备布局的已识别图片，不能恢复官方出厂资源。",
-                   "4.0.0 is the hardware-test baseline. Unverified versions cannot be modified. Fresh installations cannot be prepared here; only identified prepared images can be backed up/restored, not factory resources."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 13) {
-                capability(t("背景图片", "Background"), canBackground)
-                capability(t("共用唱盘", "Shared platter"), canPlatter)
-                capability(t("主题颜色", "Theme color"), false)
-                capability(t("唱盘文字/指针", "Platter text/pointer"), false)
-            }
-            if let result = controller.result {
-                Label(result, systemImage: "checkmark.circle").foregroundStyle(.green).font(.caption).textSelection(.enabled)
-            } else if let message = controller.report?.message {
-                Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if let error = controller.error {
-                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange).font(.caption).textSelection(.enabled)
-            }
-            if controller.blocked {
-                Label(t("退出 Serato 与 SSkin 后才能应用或还原。", "Quit Serato and SSkin before applying or restoring."),
-                      systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
             }
             if controller.restartPending {
-                Text(t("图片操作已返回成功，请重新打开 Serato 核验。尚未确认实际显示效果。",
-                       "Image operation succeeded; reopen Serato and check. Display result is not yet verified."))
+                Text(t("请重新打开 Serato 检查显示。", "Reopen Serato to verify the result."))
                     .font(.caption).foregroundStyle(.orange)
             }
+            DisclosureGroup(t("详情", "Details"), isExpanded: $detailsExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button(t("重新检测", "Refresh")) { controller.autoInspect() }
+                        .buttonStyle(.bordered).disabled(controller.busy)
+                    if controller.report?.repairAvailable == true {
+                        Button(t("恢复可修复项目", "Repair verified items")) { confirm(.repair) }
+                            .buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
+                    }
+                    if controller.report?.profilePending == true {
+                        Button(t("恢复本机记录", "Recover local record")) {
+                            confirm(controller.report?.profileCanFinalizeStock == true ? .profileFinalizeStock : .profileRecover)
+                        }.buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
+                    }
+                    // Existing local profile controls are advanced, not steps
+                    // required by the normal editor. They never claim a new
+                    // installation is supported.
+                    if controller.report?.profileCanCaptureStock == true {
+                        Button(t("备份已确认的原始状态", "Back up visually confirmed stock")) { confirm(.profileCaptureStock) }
+                            .buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
+                    }
+                    if controller.report?.profileCanCapturePrepared == true {
+                        Button(t("保存已确认的本机图片配置", "Save confirmed local image profile")) { confirm(.profileCapturePrepared) }
+                            .buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
+                    }
+                    if controller.report?.profileCanActivate == true {
+                        Button(t("启用已有本机图片配置", "Enable existing local image profile")) { confirm(.profileActivate) }
+                            .buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
+                    }
+                    if let message = controller.error ?? controller.report?.profileMessage, !message.isEmpty {
+                        Text(message).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }.padding(.top, 4)
+            }.font(.caption)
         }.padding(12).background(panel, in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var localProfilePanel: some View {
-        VStack(alignment:.leading,spacing:8) {
-            Label(t("一次性本机皮肤配置","One-time local skin profile"),systemImage:"archivebox")
-                .font(.subheadline.weight(.semibold))
-            Text(t("首次保存官方状态与已生效配置。之后 DJ NB 直接更换图片，已捕获的引用布局可在同一台 Mac、同一版 Serato 上切换，无需每次打开 SSkin。",
-                   "Capture the stock and working local states once. Then DJ NB can replace images and switch the captured references on the same Mac and Serato build without reopening SSkin."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            HStack(spacing:12) {
-                capability(t("默认引用备份","Stock reference backup"),controller.report?.profileStockSaved==true)
-                capability(t("本机配置已保存","Local profile saved"),controller.report?.profilePreparedSaved==true)
-                if let count=controller.report?.profileTargetCount,count>0 {
-                    Text(t("\(count) 个已验证引用缓存","\(count) verified reference caches")).font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-            HStack {
-                Button(t("1. 保存官方状态","1. Capture stock")) { confirm(.profileCaptureStock) }
-                    .buttonStyle(.bordered).disabled(controller.busy || controller.blocked || controller.report?.profileCanCaptureStock != true)
-                Button(t("2. 保存已生效配置","2. Capture working profile")) { confirm(.profileCapturePrepared) }
-                    .buttonStyle(.bordered).disabled(controller.busy || controller.blocked || controller.report?.profileCanCapturePrepared != true)
-            }
-            HStack {
-                Button(t("启用本机配置","Enable local profile")) { confirm(.profileActivate) }
-                    .buttonStyle(.borderedProminent).tint(red).disabled(controller.busy || controller.blocked || controller.report?.profileCanActivate != true)
-                Button(t("还原原始引用","Restore original references")) { confirm(.profileRestore) }
-                    .buttonStyle(.bordered).disabled(controller.busy || controller.blocked || controller.report?.profileCanRestore != true)
-                if controller.report?.profilePending==true {
-                    Button(t("恢复中断事务","Recover transaction")) { confirm(.profileRecover) }
-                        .buttonStyle(.bordered).disabled(controller.busy || controller.blocked)
-                }
-            }
-            if let message=controller.report?.profileMessage,!message.isEmpty {
-                Text(message).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            }
-            Text(t("只备份本机实际加载的已验证引用缓存，不导入外部缓存、不修改签名应用或绕过 Qt 校验。初次建立原生引用仍需一次准备；其他未验证的主题色等不属于此还原范围。",
-                   "Only snapshot locally active verified reference caches. No foreign cache import, app bundle changes or validation bypass. First-time reference preparation is still required; unverified accent and other assets are outside this restore scope."))
-                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-        }.padding(10).background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:7))
     }
 
     private func capability(_ title: String, _ available: Bool) -> some View {
@@ -692,27 +722,24 @@ struct NativeSkinPanel: View {
 
     private var bottomBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: controller.report?.backupComplete == true ? "checkmark.shield.fill" : "shield.lefthalf.filled")
-                .foregroundStyle(controller.report?.backupComplete == true ? Color.green : Color.secondary)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(controller.report?.backupComplete == true ?
-                     t("准备布局图片已备份", "Prepared images backed up") :
-                     t("首次应用前自动备份准备布局图片", "Backup prepared images before first apply"))
-                    .font(.caption.weight(.semibold))
-                Text(t("不修改应用本体、曲库或音频。原生主题色、唱盘文字/指针及左右独立图案仅预览。",
-                       "App bundle, library and audio unchanged. Accent, platter text/pointer and separate artwork are preview-only."))
-                    .font(.caption2).foregroundStyle(.secondary)
+            if controller.stockVerified {
+                Label(t("原始皮肤", "Stock skin"), systemImage: "checkmark.shield")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if controller.report?.backupComplete == true {
+                Label(t("图片已备份", "Images backed up"), systemImage: "checkmark.shield")
+                    .font(.caption).foregroundStyle(.green)
             }
             Spacer(minLength: 6)
             Button {
-                confirm(.restore)
-            } label: { Label(t("还原已备份图片", "Restore backed-up images"), systemImage: "arrow.counterclockwise") }
+                if controller.report?.profileCanRestore == true { confirm(.profileRestore) }
+                else { confirm(.restore) }
+            } label: { Label(t("还原", "Restore"), systemImage: "arrow.counterclockwise") }
                 .buttonStyle(.bordered)
-                .disabled(controller.busy || controller.blocked || !controller.canRestore || !controller.prepared)
+                .disabled(controller.busy || controller.blocked || (!(controller.canRestore && controller.prepared) && controller.report?.profileCanRestore != true))
             Button {
                 confirm(.apply(background: eligibleBackground, upper: draft.performanceStrength, lower: draft.libraryStrength,
                                width: controller.report?.width, height: controller.report?.height, platter: eligiblePlatter))
-            } label: { Text(t("应用已支持图片", "Apply supported images")).fontWeight(.semibold).padding(.horizontal, 9) }
+            } label: { Text(controller.skinCompleteAvailable ? t("应用皮肤", "Apply skin") : t("应用可用图片", "Apply available images")).fontWeight(.semibold).padding(.horizontal, 9) }
                 .buttonStyle(.borderedProminent).tint(red).disabled(!canApply)
         }.padding(12).background(panel)
     }
@@ -727,6 +754,7 @@ struct NativeSkinPanel: View {
         case .profileActivate: guard controller.report?.profileCanActivate == true else { return }
         case .profileRestore: guard controller.report?.profileCanRestore == true else { return }
         case .profileRecover: guard controller.report?.profilePending == true else { return }
+        case .profileFinalizeStock: guard controller.report?.profileCanFinalizeStock == true else { return }
         default: guard controller.prepared else { return }
         }
         pending = action
@@ -736,14 +764,14 @@ struct NativeSkinPanel: View {
     private func diagnosisLabel(_ code: String) -> String {
         switch code {
         case "ready": return t("检测通过", "Detected")
-        case "no_references", "layout_missing", "cache_missing": return t("未准备／无受支持引用", "No supported prepared references")
+        case "no_references", "layout_missing", "cache_missing": return t("当前皮肤未初始化，无法应用。", "Skin not initialized; cannot apply.")
         case "asset_missing": return t("引用图片缺失", "Referenced image missing")
         case "reference_changed", "foreign_modification": return t("检测到外部改动", "Foreign change detected")
         case "backup_invalid": return t("备份校验失败", "Backup invalid")
         case "recovery_pending": return t("存在待恢复事务", "Recovery pending")
         case "version_unsupported": return t("该版本未验证", "Version unverified")
         case "app_missing": return t("未检测到 Serato", "Serato not found")
-        default: return t("详见检测报告", "See diagnostic report")
+        default: return t("当前布局无法安全写入。", "Current layout cannot be safely changed.")
         }
     }
 
@@ -752,8 +780,8 @@ struct NativeSkinPanel: View {
         case let .some(.apply(background, _, _, _, _, platter)):
             let included = [background != nil ? t("已准备布局整体背景（分区亮度合成）", "Prepared background (baked strengths)") : nil,
                             platter != nil ? t("实验性左右共用唱盘（含圆形裁切、缩放及位置）", "Experimental shared platter (circular crop, zoom and offset)") : nil].compactMap { $0 }.joined(separator: "、")
-            return t("本次仅应用：\(included)。先备份检测到的原图。原生主题色和左右独立唱盘不应用。重新打开 Serato 后检查实际显示。",
-                     "Apply only: \(included). Back up detected originals first. Accent and independent platters are not applied. Check display after reopening Serato.")
+            return t("本次仅应用：\(included)。自动备份；主题色和唱盘文字仅预览。",
+                     "Apply only: \(included). Automatic backup; theme and platter text are preview only.")
         case .some(.restore):
             return t("恢复本工具备份的准备布局图片，不恢复出厂资源，不撤销第三方准备步骤。",
                      "Restore prepared images backed up by this tool; does not restore factory resources or undo third-party preparation.")
@@ -770,7 +798,9 @@ struct NativeSkinPanel: View {
             return t("还原保存的原始引用缓存，仅恢复已核验的图片引用范围，不保证还原其他工具修改的全部主题色。当前图片原文件与备份保留。",
                      "Restore the original verified reference cache scope, not unrelated accent changes. Existing image files and backups are preserved.")
         case .some(.profileRecover):
-            return t("确认使用本机事务记录安全恢复中断的引用配置切换？不会覆盖未知外部修改。","Recover a locally recorded interrupted profile switch? Unknown foreign changes are not overwritten.")
+            return t("安全恢复上次中断的操作？","Recover the interrupted local operation?")
+        case .some(.profileFinalizeStock):
+            return t("原始皮肤已核验，仅完成本机还原记录。","Stock skin verified; finalize only the local restore record.")
         case .some(.repair):
             switch controller.report?.repairAction {
             case "snapshot":

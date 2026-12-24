@@ -463,6 +463,10 @@ final class LiveSessionModel: ObservableObject {
     @Published var autoSearch=true
     @Published private(set) var searchVisualEnabled=false
     private var searchInFlight=false
+    // The floating panel can cover the right-hand library toolbar. Hide
+    // only our own nonactivating panel for an explicit search request, and
+    // restore that exact panel when the verified search finishes.
+    private weak var searchHiddenPanel: LivePanel?
     private static let searchVisualOptInKey="DJNB.Live.SearchVisualOptIn"
     @Published var mode: LiveMode = .combined { didSet { if oldValue != mode { queryCurrent(force:true) } } }
 
@@ -1096,6 +1100,10 @@ final class LiveSessionModel: ObservableObject {
         if !autoSearch { feedback="已复制完整歌名和艺人 / Copied full title and artist"; return }
         feedback="已复制完整歌名和艺人，验证 Serato 搜索框 / Copied title and artist; checking search field"
         searchInFlight=true
+        if let p=panel,p.isVisible {
+            searchHiddenPanel=p
+            p.orderOut(nil)
+        }
         let useVisual=searchVisualEnabled
         ax.async { [weak self] in
             let running=LiveAX.runningSerato()
@@ -1105,18 +1113,26 @@ final class LiveSessionModel: ObservableObject {
                     let pid=running.app.processIdentifier,session=running.session
                     Task {
                         let outcome=await LiveSearchVisual.pasteVerified(query:query,pid:pid,session:session)
-                        await MainActor.run { self?.feedback=outcome;self?.searchInFlight=false }
+                        await MainActor.run { self?.finishSearch(outcome) }
                     }
                     return
                 }
                 Task { @MainActor in
-                    self?.feedback="已复制歌名和艺人；开启「搜索画面验证」兼容 Serato 搜索框 / Copied title and artist; enable visual search verification"
-                    self?.searchInFlight=false
+                    self?.finishSearch("已复制歌名和艺人；开启「搜索画面验证」兼容 Serato 搜索框 / Copied title and artist; enable visual search verification")
                 }
                 return
             }
-            Task { @MainActor in self?.feedback=message;self?.searchInFlight=false }
+            Task { @MainActor in self?.finishSearch(message) }
         }
+    }
+
+    private func finishSearch(_ outcome:String) {
+        feedback=outcome
+        searchInFlight=false
+        if let hidden=searchHiddenPanel,let current=panel,hidden === current,overlayVisible {
+            current.orderFrontRegardless()
+        }
+        searchHiddenPanel=nil
     }
 
     func setOverlay(_ enabled: Bool) {

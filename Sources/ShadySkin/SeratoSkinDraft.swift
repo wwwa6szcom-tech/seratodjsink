@@ -27,6 +27,9 @@ struct SeratoSkinDraft: Equatable {
     var performanceStrength = 0.65
     var libraryStrength = 0.18
     var accentHex = originalAccent
+    // nil preserves the original behavior: readouts follow the theme accent.
+    var platterTextHex: String? = nil
+    var effectivePlatterTextHex: String { platterTextHex ?? accentHex }
     var leftPlatter: Data?
     var rightPlatter: Data?
     var leftTransform = PlatterTransform()

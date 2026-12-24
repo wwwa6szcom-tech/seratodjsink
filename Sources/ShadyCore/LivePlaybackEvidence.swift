@@ -113,6 +113,19 @@ public enum LivePlaybackEvidence {
         return .unknown
     }
 
+    /// A shorter two-frame positive transport proof requires independent
+    /// elapsed-clock motion, not a load marker, hue, or a single screenshot.
+    public static func fastPlaying(_ samples:[LiveVisualSample])->Bool {
+        guard samples.count>=2 else { return false }
+        let a=samples[samples.count-2],b=samples[samples.count-1]
+        guard a.identity==b.identity,!a.identity.isEmpty,!a.empty,!b.empty,
+              a.controlVerified,b.controlVerified,a.button == .active,b.button == .active,
+              let x=a.seconds,let y=b.seconds,x.isFinite,y.isFinite,
+              a.wallTime.isFinite,b.wallTime.isFinite else { return false }
+        let dt=b.wallTime-a.wallTime,delta=y-x
+        return (0.7...3.5).contains(dt) && (0.65...1.45).contains(delta/dt)
+    }
+
     /// Three consistent frames of positively identified transport state.
     /// A visible, verified play glyph/control is direct transport evidence;
     /// a missing platter clock is not contradictory evidence. Visible clocks
@@ -251,6 +264,74 @@ extension LivePlaybackEvidence {
               Double(interior.filter({stockBlue($0) && $0.matches(reference)}).count)/Double(interior.count)>=0.84
         else { return .unknown }
         return .active
+    }
+
+    /// Alternate geometry evidence from a whole rectangular button with
+    /// surrounding background. It measures a localized uniform body, the
+    /// contrasting edges, and an adaptive foreground glyph rather than
+    /// assuming the previous fixed 24px crop exactly fits the icon.
+    /// Call for both Play and its adjacent Previous control; neither a
+    /// rectangle by itself nor its fill color proves identity.
+    public static func rectangularControl(_ pixels:[LiveVisualRGB],width:Int,height:Int,
+                                          preceding:Bool)->Bool {
+        guard width>=36,height>=30,pixels.count==width*height else { return false }
+        func pixel(_ x:Int,_ y:Int)->LiveVisualRGB { pixels[y*width+x] }
+        func near(_ a:LiveVisualRGB,_ b:LiveVisualRGB)->Bool {
+            max(abs(a.r-b.r),max(abs(a.g-b.g),abs(a.b-b.b)))<=20
+        }
+        let sideX=[width/4,width*3/4]
+        let seeds=sideX.flatMap { x in [height*2/5,height/2,height*3/5].map { pixel(x,$0) } }
+        guard let paint=seeds.first(where:{ p in seeds.filter{near(p,$0)}.count>=5 }),
+              paint.dark || paint.chromatic else { return false }
+        let sideBands=Array(width/5...width*2/5)+Array(width*3/5...width*4/5)
+        func rowMatch(_ y:Int)->Double {
+            Double(sideBands.filter{ near(pixel($0,y),paint) }.count)/Double(sideBands.count)
+        }
+        let centerY=height/2
+        guard rowMatch(centerY)>=0.68 else { return false }
+        var top=centerY,bottom=centerY
+        while top>0,rowMatch(top-1)>=0.68 { top-=1 }
+        while bottom+1<height,rowMatch(bottom+1)>=0.68 { bottom+=1 }
+        let h=bottom-top+1
+        guard top>=2,bottom<height-2,(0.38...0.84).contains(Double(h)/Double(height)),
+              rowMatch(top-2)<0.70,rowMatch(bottom+2)<0.70 else { return false }
+        let rows=[top+max(1,h/6),bottom-max(1,h/6)]
+        func colMatch(_ x:Int)->Bool { rows.allSatisfy{near(pixel(x,$0),paint)} }
+        var left=width/2,right=width/2
+        guard colMatch(left) else { return false }
+        while left>0,colMatch(left-1) { left-=1 }
+        while right+1<width,colMatch(right+1) { right+=1 }
+        let w=right-left+1
+        guard left>=1,right<width-1,(0.45...0.90).contains(Double(w)/Double(width)) else { return false }
+        var points:[(x:Int,y:Int)]=[]
+        // The white symbol must be brighter than the measured body and
+        // centered inside it, excluding rectangle edges and nearby labels.
+        for y in (top+1)..<bottom { for x in (left+1)..<right {
+            let p=pixel(x,y)
+            if p.high>=95,p.high-p.low<58,p.high>=paint.high+38 { points.append((x,y)) }
+        }}
+        guard let minX=points.map({$0.x}).min(),let maxX=points.map({$0.x}).max(),
+              let minY=points.map({$0.y}).min(),let maxY=points.map({$0.y}).max() else { return false }
+        let gw=maxX-minX+1,gh=maxY-minY+1
+        guard gw>=4,gh>=5,(0.18...0.80).contains(Double(gh)/Double(h)),
+              (0.32...1.75).contains(Double(gw)/Double(gh)),
+              abs(Double(minX+maxX-left-right))<=Double(w)*0.36,
+              abs(Double(minY+maxY-top-bottom))<=Double(h)*0.36,
+              (0.25...0.82).contains(Double(points.count)/Double(gw*gh)) else { return false }
+        if !preceding {
+            guard (0.07...0.42).contains(Double(gw)/Double(w)) else { return false }
+            let third=max(1,gw/3)
+            let broad=points.filter{$0.x-minX<third}.count
+            let narrow=points.filter{maxX-$0.x<third}.count
+            return Double(broad)>Double(narrow)*1.30
+        }
+        guard (0.18...0.85).contains(Double(gw)/Double(w)),gw>=6 else { return false }
+        let counts=(minX...maxX).map { x in points.filter{$0.x==x}.count }
+        let edge=max(1,gw/3)
+        guard let a=counts.prefix(edge).max(),let b=counts.suffix(edge).max(),
+              let mid=counts.dropFirst(edge).dropLast(edge).min() else { return false }
+        return Double(a)>=Double(gh)*0.55 && Double(b)>=Double(gh)*0.50 &&
+            Double(mid)<=Double(gh)*0.62
     }
 
     /// The white/grey, right-pointing triangle distinguishes Play from

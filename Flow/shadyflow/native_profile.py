@@ -470,7 +470,8 @@ class NativeProfile:
                   "profile_state": "not_captured", "profile_target_count": 0,
                   "profile_can_capture_stock": False, "profile_can_capture_prepared": False,
                   "profile_can_activate": False, "profile_can_restore": False,
-                  "profile_pending": False, "profile_message": "", "profile_id": None,
+                  "profile_pending": False, "profile_stock_verified": False, "profile_can_finalize_stock": False,
+                  "profile_message": "", "profile_id": None,
                   "stock_initialization_supported": False, "local_profile_only": True}
         try:
             # An unreadable existing profile must not silently fall back to
@@ -491,6 +492,7 @@ class NativeProfile:
             self.require_identity(m)
             if not m["anchors"]:
                 inv = self.inventory()
+                report["profile_stock_verified"] = self.metadata(inv) == m["stock"]
                 if any(self.references(data) for _,data in inv.values()):
                     self.prepared_candidate(m,inv)
                     report.update(profile_can_capture_prepared=True,profile_state="prepared_uncaptured",
@@ -502,8 +504,24 @@ class NativeProfile:
             report.update(profile_prepared_saved=True,profile_id=self.profile_id(m),
                           profile_target_count=len(m["anchors"]),profile_pending=m["pending"] is not None)
             self.verify_anchor_blobs(m)
-            self.verify_assets(m)
-            state = self.current_state(m)
+            inv = self.inventory()
+            state = self.current_state(m, inv)
+            # A stock appearance is an observable fact even if the old
+            # external PNGs were removed by another tool. Never infer it from
+            # the last saved theme selection or only the two reference anchors.
+            exact_stock = state == "stock" and self.metadata(inv) == m["stock"]
+            report["profile_stock_verified"] = exact_stock
+            if exact_stock and m["pending"] == "stock":
+                report.update(profile_state="stock", profile_can_finalize_stock=True,
+                              profile_message="已核验原始界面，待完成本工具还原记录 / Stock verified; finalize local restore record")
+                return report
+            try:
+                self.verify_assets(m)
+            except (ValueError, OSError, ns.SkinError, subprocess.SubprocessError):
+                if exact_stock:
+                    report.update(profile_state="stock", profile_message="原始界面已恢复，自定义图片引用失效 / Stock restored; prepared references unavailable")
+                    return report
+                raise
             report.update(profile_state="recovery_pending" if m["pending"] else state,
                           profile_can_activate=not m["pending"] and state=="stock",
                           profile_can_restore=not m["pending"] and state=="prepared",
@@ -588,6 +606,28 @@ class NativeProfile:
                 raise ProfileError(f"Profile operation stopped: {original}", "profile_blocked") from original
         return self.inspect()
 
+    def finalize_stock(self, confirmed=False):
+        """Finish only a fully verified stock target; never write appearance files."""
+        if not confirmed:
+            reject("Explicit stock-finalization confirmation required")
+        self.guard()
+        with self.locked():
+            m, sha = self.load()
+            if not m or not m["anchors"] or m["pending"] != "stock":
+                reject("No pending stock target to finalize")
+            self.require_identity(m)
+            self.verify_anchor_blobs(m)
+            inv = self.inventory()
+            if self.current_state(m, inv) != "stock" or self.metadata(inv) != m["stock"]:
+                reject("Original inventory is not fully restored; no automatic recovery")
+            self.guard()
+            self.require_identity(m)
+            if self.metadata(self.inventory()) != m["stock"]:
+                reject("Stock changed before finalizing the local record")
+            m["pending"] = None
+            self.save(m, sha)
+        return self.inspect()
+
     def recover(self, confirmed=False):
         if not confirmed:
             reject("Explicit recovery confirmation required")
@@ -598,9 +638,21 @@ class NativeProfile:
                 reject("No complete local profile")
             self.require_identity(m)
             self.verify_anchor_blobs(m)
-            self.verify_assets(m)
-            self.current_state(m)
-            self.rollback(m, sha)
+            inv = self.inventory()
+            # If the entire original inventory is already present and the
+            # interrupted target was stock, finish the journal only. Do not
+            # resurrect old prepared caches or missing external assets.
+            if m["pending"] == "stock" and self.current_state(m, inv) == "stock" and self.metadata(inv) == m["stock"]:
+                self.guard()
+                self.require_identity(m)
+                if self.metadata(self.inventory()) != m["stock"]:
+                    reject("Stock changed before finalizing the local record")
+                m["pending"] = None
+                self.save(m, sha)
+            else:
+                self.verify_assets(m)
+                self.current_state(m)
+                self.rollback(m, sha)
         return self.inspect()
 
 

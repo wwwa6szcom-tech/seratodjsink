@@ -223,6 +223,47 @@ class NativeProfileTests(unittest.TestCase):
         with self.assertRaises(ns.SkinError):self.p.capture_stock(confirmed=True)
         self.assertFalse(self.p.state.exists())
 
+    def test_stock_exact_after_external_restore_is_recognized_even_if_images_disappear(self):
+        self.pair()
+        self.one.write_bytes(self.stock1); self.two.write_bytes(self.stock2)
+        self.other.write_bytes(b"old unrelated")
+        (self.cache/"another.qmlc").unlink()
+        self.bg.unlink(); self.platter.unlink()
+        before = self.p.manifest.read_bytes()
+        report = self.p.inspect()
+        self.assertTrue(report["profile_stock_verified"])
+        self.assertEqual(report["profile_state"],"stock")
+        self.assertFalse(report["profile_can_activate"])
+        self.assertEqual(before,self.p.manifest.read_bytes())
+
+    def test_completed_stock_target_finalizes_journal_without_replaying_cache(self):
+        self.pair()
+        m, sha = self.p.load()
+        m["pending"]="stock"
+        self.p.save(m,sha)
+        self.one.write_bytes(self.stock1); self.two.write_bytes(self.stock2)
+        self.other.write_bytes(b"old unrelated")
+        (self.cache/"another.qmlc").unlink()
+        self.bg.unlink(); self.platter.unlink()
+        orig = self.p.metadata(self.p.inventory())
+        self.assertTrue(self.p.inspect()["profile_can_finalize_stock"])
+        result=self.p.finalize_stock(confirmed=True)
+        self.assertFalse(result["profile_pending"])
+        self.assertTrue(result["profile_stock_verified"])
+        self.assertEqual(self.p.metadata(self.p.inventory()),orig)
+        self.assertFalse(self.bg.exists())
+
+    def test_stock_anchors_alone_do_not_finalize_pending_restore(self):
+        self.pair()
+        m,sha=self.p.load()
+        m["pending"]="stock"
+        self.p.save(m,sha)
+        self.one.write_bytes(self.stock1); self.two.write_bytes(self.stock2)
+        self.bg.unlink()
+        self.assertFalse(self.p.inspect()["profile_can_finalize_stock"])
+        with self.assertRaises(ns.SkinError):self.p.finalize_stock(confirmed=True)
+        self.assertEqual(self.p.load()[0]["pending"],"stock")
+
     def test_native_png_edit_in_same_profile_manifest_is_allowed(self):
         self.pair()
         native=ns.NativeSkin(self.home,self.app,guard=lambda:None)

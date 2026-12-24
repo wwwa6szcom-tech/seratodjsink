@@ -55,6 +55,7 @@ private struct SeratoPreviewPainter {
     let english: Bool
 
     private var accent: Color { Color(themeHex: draft.accentHex) }
+    private var platterTextColor: Color { Color(themeHex: draft.effectivePlatterTextHex) }
     private let chrome = Color(themeHex: "#292929")
     private let deck = Color(themeHex: "#242424")
     private let dark = Color(themeHex: "#101010")
@@ -107,7 +108,7 @@ private struct SeratoPreviewPainter {
         for offset in [CGPoint(x:-0.8,y:0),CGPoint(x:0.8,y:0),CGPoint(x:0,y:-0.8),CGPoint(x:0,y:0.8)] {
             label(value,x+offset.x,y+offset.y,size:size,color:.white,weight:.bold,anchor:.center)
         }
-        label(value,x,y,size:size,color:accent,weight:.bold,anchor:.center)
+        label(value,x,y,size:size,color:platterTextColor,weight:.bold,anchor:.center)
     }
 
     private func symbol(_ name: String, _ x: CGFloat, _ y: CGFloat, size: CGFloat = 17, color: Color? = nil) {
@@ -261,7 +262,7 @@ private struct SeratoPreviewPainter {
             let qy = 179 + CGFloat(sin(pointerAngle))*84
             rule(px,py,qx,qy,.black,thickness:8)
             rule(px,py,qx,qy,.white,thickness:5)
-            rule(px,py,qx,qy,accent,thickness:3)
+            rule(px,py,qx,qy,platterTextColor,thickness:3)
         }
         button("⏏", right ? origin+199 : origin+807, 249, 25)
 

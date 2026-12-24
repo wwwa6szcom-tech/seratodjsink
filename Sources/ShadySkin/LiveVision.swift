@@ -33,10 +33,73 @@ actor LiveVisionObserver {
     private var lastTransportAnchorAttempt:Double?
     private var lastFrameSize:CGSize?
     private var transportCaptureWidth=1920.0
+    private var transportDiagnostic=""
+    private var lastAnchorDiagnostic=""
+    private var raster:TopRaster?
+    /// Decode once per frame using explicit byte order and color space.
+    /// Pixel sampling is in top-origin CGImage coordinates, never screen
+    /// coordinates; no repeated CoreGraphics crop/decode on every probe.
+    private struct TopRaster {
+        let bytes:[UInt8]
+        let width:Int,height:Int,fullHeight:Int
+        private static let rowTopFirst:Bool? = {
+            // Validate runtime bitmap orientation and channel order once
+            // using a synthetic 2×2 red-top/blue-bottom image. This catches
+            // an inverted buffer or implicit native-endian channel order.
+            let pattern:[UInt8]=[255,0,0,255, 255,0,0,255, 0,0,255,255, 0,0,255,255]
+            let info=CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+            let space=CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let provider=CGDataProvider(data:Data(pattern) as CFData),
+                  let image=CGImage(width:2,height:2,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:8,
+                    space:space,bitmapInfo:info,provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent)
+            else { return nil }
+            var output=[UInt8](repeating:0,count:16)
+            let drawn=output.withUnsafeMutableBytes { p -> Bool in
+                guard let context=CGContext(data:p.baseAddress,width:2,height:2,bitsPerComponent:8,
+                    bytesPerRow:8,space:space,bitmapInfo:info.rawValue) else { return false }
+                context.interpolationQuality = .none
+                context.draw(image,in:CGRect(x:0,y:0,width:2,height:2));return true
+            }
+            guard drawn else { return nil }
+            if output[0]>220,output[2]<30,output[8]<30,output[10]>220 { return true }
+            if output[0]<30,output[2]>220,output[8]>220,output[10]<30 { return false }
+            return nil
+        }()
+        init?(_ image:CGImage) {
+            width=image.width;fullHeight=image.height;height=Int(Double(image.height)*0.38)
+            guard Self.rowTopFirst != nil,width>0,width<=4096,height>0,
+                  let top=image.cropping(to:CGRect(x:0,y:0,width:width,height:height)) else { return nil }
+            var data=[UInt8](repeating:0,count:width*height*4)
+            let w=width,h=height
+            let ok=data.withUnsafeMutableBytes { p -> Bool in
+                guard let context=CGContext(data:p.baseAddress,width:w,height:h,bitsPerComponent:8,
+                    bytesPerRow:w*4,space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+                context.draw(top,in:CGRect(x:0,y:0,width:w,height:h));return true
+            }
+            guard ok else { return nil };bytes=data
+        }
+        func grid(x:CGFloat,y:CGFloat,halfWidth:CGFloat,halfHeight:CGFloat,w:Int,h:Int)->[LiveVisualRGB]? {
+            let x0=(x-halfWidth)*CGFloat(width),x1=(x+halfWidth)*CGFloat(width)
+            let y0=(1-y-halfHeight)*CGFloat(fullHeight),y1=(1-y+halfHeight)*CGFloat(fullHeight)
+            guard x0>=0,x1<CGFloat(width),y0>=0,y1<CGFloat(height),w>0,h>0 else { return nil }
+            var result:[LiveVisualRGB]=[];result.reserveCapacity(w*h)
+            for row in 0..<h {
+                let topY=Int(y0+(CGFloat(row)+0.5)*(y1-y0)/CGFloat(h))
+                let py=Self.rowTopFirst == true ? topY : height-1-topY
+                for col in 0..<w {
+                    let px=Int(x0+(CGFloat(col)+0.5)*(x1-x0)/CGFloat(w))
+                    let i=(py*width+px)*4
+                    result.append(.init(Int(bytes[i]),Int(bytes[i+1]),Int(bytes[i+2])))
+                }
+            }
+            return result
+        }
+    }
     private let contrastContext=CIContext(options:nil)
     func reset() {
         samples=[:];headers=[:];lastWindow=nil;lastLayout=nil;lastAnchor=nil
-        databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil;transportCaptureWidth=1920
+        databaseSessionID=nil;lastTransportAnchorAttempt=nil;lastFrameSize=nil;transportCaptureWidth=1920;transportDiagnostic="";lastAnchorDiagnostic="";raster=nil
     }
 
     @available(macOS 14.0,*)
@@ -77,14 +140,25 @@ actor LiveVisionObserver {
             // never title OCR. Try 1920px first. If the actual control
             // shapes cannot be verified at that scale, switch to the
             // native calibration resolution for subsequent captures.
-            let scale=min(2.0,(exactDatabase == nil ? 2880.0 : transportCaptureWidth)/w.frame.width)
-            config.width=Int(w.frame.width*scale)
-            config.height=Int(w.frame.height*scale)
+            // SCContentFilter owns the actual captured content geometry.
+            // Window frame may include framing that the shadow-free stream
+            // removes, causing a distorted/letterboxed pixel map.
+            let rect=filter.contentRect
+            let size=rect.width>=500 && rect.height>=300 ? rect.size : w.frame.size
+            let nativeScale=max(1,min(2,Double(filter.pointPixelScale)))
+            let scale=min(nativeScale,(exactDatabase == nil ? 2880.0 : transportCaptureWidth)/Double(size.width))
+            config.width=Int(Double(size.width)*scale)
+            config.height=Int(Double(size.height)*scale)
+            config.scalesToFit=true
+            if #available(macOS 15.0,*) { config.preservesAspectRatio=true }
             config.showsCursor=false
             config.capturesAudio=false
             config.ignoreShadowsSingleWindow=true
             let image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
             let captureTime=ProcessInfo.processInfo.systemUptime
+            raster=TopRaster(image)
+            defer { raster=nil }
+            transportDiagnostic="\(image.width)×\(image.height) / \(Int(size.width))×\(Int(size.height))pt · RGB \(raster == nil ? "未验证" : "已验证")"
             if let db=exactDatabase {
                 guard LiveAX.runningSerato()?.session==session else {
                     reset();return unavailable("Serato 会话已变化 / Serato session changed")
@@ -170,19 +244,26 @@ actor LiveVisionObserver {
             anchor=nil;lastAnchor=nil;samples=[:]
         }
         if anchor==nil, lastTransportAnchorAttempt.map({ wallTime-$0>=8 }) ?? true {
-            lastTransportAnchorAttempt=wallTime
+            lastTransportAnchorAttempt=wallTime;lastAnchorDiagnostic=""
             // One pixel-only calibration pass. Small mode/SYNC recognition
             // is an infrequent fallback; never run full song-header OCR.
             // A failed calibration yields waiting, not an invented play.
-            anchor=calibratedTransportLayout(image)
+            anchor=calibratedTransportLayout(image,database:database)
+            if anchor==nil {
+                // OCR only the bounded toolbar/SYNC controls; a known mode
+                // can identify the loaded side even if the DB-empty deck's
+                // dimmed Play/Previous buttons have no readable glyph.
+                let localized=localizedLayout(image)
+                anchor=localized.0
+                if anchor==nil { lastAnchorDiagnostic=localized.1 }
+            }
             if anchor==nil { anchor=pixelLayout(image,words:[],allowOCR:false) }
-            if anchor==nil { anchor=localizedLayout(image).0 }
             if let found=anchor,!geometry(found) { anchor=nil }
             if anchor==nil,transportCaptureWidth<2880 { transportCaptureWidth=2880 }
         }
         guard let anchor else {
             samples=[:]
-            return .init(decks:database.decks,status:"播放控件待验证 / Playback controls unverified",
+            return .init(decks:database.decks,status:"播放控件待验证 · \(transportDiagnostic) · \(lastAnchorDiagnostic) / Playback controls unverified",
                          capability:false,session:database.session,databaseSessionID:database.databaseSessionID,
                          lastLoadedNumber:database.lastLoadedNumber)
         }
@@ -196,13 +277,19 @@ actor LiveVisionObserver {
             let sync=row.number==1 ? anchor.left : anchor.right
             let state=controlState(image,sync:sync,logo:anchor.logo,number:row.number,layout:anchor.mode)
             guard state.verified else { samples[row.number]=nil;return row.withTransport(.unknown) }
-            let sample=LiveVisualSample(identity:identity,empty:false,seconds:nil,wallTime:wallTime,
-                                        button:state.button,controlVerified:true)
             var recent=samples[row.number] ?? []
             if let old=recent.last,old.identity != identity || old.button != state.button ||
                 !(0.7...5.5).contains(wallTime-old.wallTime) { recent=[] }
+            // Only on the first two active frames, OCR the small elapsed
+            // platter clock. No song/title OCR. Positive clock motion can
+            // shorten confirmation to two frames; all other states keep 3.
+            let elapsed=state.button == .active && recent.count<2 ?
+                readElapsedClock(image,sync:sync,logo:anchor.logo,number:row.number,layout:anchor.mode) : nil
+            let sample=LiveVisualSample(identity:identity,empty:false,seconds:elapsed,wallTime:wallTime,
+                                        button:state.button,controlVerified:true)
             recent.append(sample)
             recent=Array(recent.suffix(3));samples[row.number]=recent
+            if LivePlaybackEvidence.fastPlaying(recent) { return row.withTransport(.playing) }
             switch LivePlaybackEvidence.transport(recent) {
             case .playing:return row.withTransport(.playing)
             case .stopped:return row.withTransport(.stopped)
@@ -223,7 +310,7 @@ actor LiveVisionObserver {
     /// transport rows. All candidate positions still require a *pair* of
     /// actual Play + Previous glyphs on both decks, so coordinate estimates
     /// alone never authorize transport. Ambiguous layouts fail closed.
-    private func calibratedTransportLayout(_ image:CGImage)->LayoutAnchor? {
+    private func calibratedTransportLayout(_ image:CGImage,database:LiveDeckReport)->LayoutAnchor? {
         var candidates:[LayoutAnchor]=[]
         for mode in LiveVisualLayout.allCases {
             let centers=mode.syncCenters
@@ -235,7 +322,11 @@ actor LiveVisionObserver {
                         glyphPair(image,x:$0,y:y,layout:mode)
                     }
                 }
-                if let a=verified(left),let b=verified(right) {
+                let l=verified(left),r=verified(right)
+                let empty1=database.decks.contains{$0.number==1 && $0.isEmptyVerified}
+                let empty2=database.decks.contains{$0.number==2 && $0.isEmptyVerified}
+                if (l != nil || empty1),(r != nil || empty2),(l != nil || r != nil) {
+                    let a=l ?? left,b=r ?? right
                     let top=min(CGFloat(0.984),y+CGFloat(y>0.865 ? 0.088 : 0.105))
                     func proxy(_ play:CGFloat)->CGRect {
                         CGRect(x:play-CGFloat(mode.playOffset)-0.008,y:y-0.004,width:0.016,height:0.008)
@@ -247,16 +338,51 @@ actor LiveVisionObserver {
             }
             if let found { candidates.append(found) }
         }
-        return candidates.count==1 ? candidates[0] : nil
+        if candidates.count==1 { return candidates[0] }
+        // An empty opposite deck can leave two geometrically plausible
+        // modes. Resolve only by positive OCR of the actual mode dropdown;
+        // never use the more recent loaded track or guessed coordinates.
+        if candidates.count>1 {
+            let labels=localizedWords(image,rect:CGRect(x:0.035,y:0.905,width:0.15,height:0.092),
+                                      languages:["zh-Hans","en-US"])
+            let modes=Set(labels.compactMap{modeLabel($0.content)})
+            if modes.count==1,let actual=modes.first {
+                let matching=candidates.filter{$0.mode==actual}
+                if matching.count==1 { return matching[0] }
+            }
+        }
+        return nil
     }
 
     private func glyphPair(_ image:CGImage,x:CGFloat,y:CGFloat,layout:LiveVisualLayout)->Bool {
         let preceding=CGFloat(layout == .extended ? 0.027 : 0.024)
-        return LivePlaybackEvidence.playGlyph(pixelGrid(image,x:x,y:y,halfWidth:0.008,halfHeight:0.010,size:24),width:24,height:24) &&
-            [CGFloat(0),-0.003,0.003].contains { delta in
-                LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:x-preceding+delta,y:y,
-                    halfWidth:0.010,halfHeight:0.011,size:24),width:24,height:24)
-            }
+        let play=LivePlaybackEvidence.playGlyph(pixelGrid(image,x:x,y:y,halfWidth:0.008,halfHeight:0.010,size:24),width:24,height:24) ||
+            wholeControl(image,x:x,y:y,preceding:false)
+        return play && [CGFloat(0),-0.003,0.003].contains { delta in
+            previousControl(image,x:x-preceding+delta,y:y)
+        }
+    }
+
+    private func wholeControl(_ image:CGImage,x:CGFloat,y:CGFloat,preceding:Bool)->Bool {
+        let hw:CGFloat=preceding ? 0.012 : 0.023
+        guard let grid=raster?.grid(x:x,y:y,halfWidth:hw,halfHeight:0.019,w:64,h:48) else { return false }
+        return LivePlaybackEvidence.rectangularControl(grid,width:64,height:48,preceding:preceding)
+    }
+    private func previousControl(_ image:CGImage,x:CGFloat,y:CGFloat)->Bool {
+        LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:x,y:y,halfWidth:0.010,
+            halfHeight:0.011,size:24),width:24,height:24) || wholeControl(image,x:x,y:y,preceding:true)
+    }
+    private func readElapsedClock(_ image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout)->Double? {
+        let gap=Double(logo.midY-sync.midY)
+        guard (0.07...0.18).contains(gap) else { return nil }
+        let center=layout.platterCenter(syncX:Double(sync.midX),number:number)
+        let band=layout.timerBands.elapsed
+        let lower=Double(sync.midY)-gap*band.upperBound
+        let upper=Double(sync.midY)-gap*band.lowerBound
+        let rect=CGRect(x:center-0.035,y:lower,width:0.070,height:upper-lower)
+        let words=localizedWords(image,rect:rect,languages:["en-US"],gamma:0.9)
+        let clocks=words.compactMap { parseTime($0.content) }.filter { $0>=0 && $0<3600 }
+        return clocks.count==1 ? clocks[0] : nil
     }
 
     private func controlState(_ image:CGImage,sync:CGRect,logo:CGRect,number:Int,layout:LiveVisualLayout)
@@ -274,8 +400,7 @@ actor LiveVisionObserver {
             let previousDistance=CGFloat(layout == .extended ? 0.027 : 0.024)
             let previousCandidates=[CGFloat(0),-0.003,0.003].compactMap { d -> [LiveVisualRGB]? in
                 let px=x-previousDistance+d
-                guard LivePlaybackEvidence.previousGlyph(pixelGrid(image,x:px,y:sync.midY,halfWidth:0.010,
-                        halfHeight:0.011,size:24),width:24,height:24) else { return nil }
+                guard previousControl(image,x:px,y:sync.midY) else { return nil }
                 return pixelsAt(image,x:px,y:sync.midY,halfWidth:0.007,halfHeight:0.007)
             }
             func states(_ accent:[LiveVisualRGB])->Set<LiveVisualSample.Button> {
@@ -701,6 +826,7 @@ actor LiveVisionObserver {
         }
     }
     private func pixelGrid(_ image:CGImage,x:CGFloat,y:CGFloat,halfWidth:CGFloat,halfHeight:CGFloat,size:Int)->[LiveVisualRGB] {
+        if let grid=raster?.grid(x:x,y:y,halfWidth:halfWidth,halfHeight:halfHeight,w:size,h:size) { return grid }
         let width=CGFloat(image.width),height=CGFloat(image.height)
         let roi=CGRect(x:(x-halfWidth)*width,y:(1-y-halfHeight)*height,
                        width:2*halfWidth*width,height:2*halfHeight*height).integral
@@ -709,7 +835,7 @@ actor LiveVisionObserver {
         var pixels=[UInt8](repeating:0,count:w*h*4)
         return pixels.withUnsafeMutableBytes { data -> [LiveVisualRGB] in
             guard let ctx=CGContext(data:data.baseAddress,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,
-                                    space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)
+                                    space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             else { return [] }
             ctx.draw(crop,in:CGRect(x:0,y:0,width:CGFloat(w),height:CGFloat(h)))
             let bytes=data.bindMemory(to:UInt8.self)

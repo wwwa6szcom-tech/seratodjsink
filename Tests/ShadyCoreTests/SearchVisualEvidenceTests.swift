@@ -125,4 +125,67 @@ final class SearchVisualEvidenceTests: XCTestCase {
         }}
         XCTAssertFalse(SearchVisualEvidence.newCaret(width:w,height:h,before:empty,after:distant,glyphHeight:glyph))
     }
+    func testReportedHistoryAllFallbackRequiresIndependentShapeProof() throws {
+        let anchors:[SearchVisualEvidence.Token]=[
+            .init("历史",CGRect(x:2306,y:1021,width:34,height:21)),
+            .init("全部",CGRect(x:2383,y:1021,width:32,height:21)),
+            .init("搜索",CGRect(x:2474,y:1021,width:52,height:21))
+        ]
+        XCTAssertNil(SearchVisualEvidence.locate(anchors,width:2880,height:1714))
+        let field=try XCTUnwrap(SearchVisualEvidence.locateAnchored(anchors,width:2880,height:1714))
+        XCTAssertTrue(field.anchored)
+        XCTAssertTrue(field.badge.contains(CGPoint(x:2399,y:1031)))
+        XCTAssertTrue(field.icon.contains(CGPoint(x:2447,y:1030)))
+        XCTAssertTrue(field.editBoundary.contains(CGPoint(x:2750,y:1061)))
+        XCTAssertLessThan(field.input.minX,2474)
+        XCTAssertNil(SearchVisualEvidence.locateAnchored(Array(anchors.dropFirst()),width:2880,height:1714))
+        XCTAssertNil(SearchVisualEvidence.locateAnchored(anchors+[.init("全部",CGRect(x:2381,y:1110,width:32,height:21)),.init("历史",CGRect(x:2307,y:1110,width:34,height:21))],width:2880,height:1714))
+        let focused=try XCTUnwrap(SearchVisualEvidence.locateAnchored(Array(anchors.dropLast()),width:2880,height:1714))
+        XCTAssertLessThan(abs(focused.input.minX-field.input.minX),field.glyphHeight)
+    }
+
+    func testActualMagnifierShapeRejectsRingAndPrintedBlock() {
+        let w=42,h=44
+        func image(handle:Bool,block:Bool=false)->[UInt8] {
+            var rgba=[UInt8](repeating:255,count:w*h*4)
+            for y in 0..<h { for x in 0..<w {
+                let dx=Double(x-17),dy=Double(y-18)
+                let ring=abs(hypot(dx,dy)-10)<=1.25
+                let stem=handle && (7...14).contains(dx) && abs(dx-dy)<=1.4
+                let solid=block && (6...32).contains(x) && (7...34).contains(y)
+                let value:UInt8=(ring || stem || solid) ? 230 : 10
+                let i=(y*w+x)*4
+                rgba[i]=value;rgba[i+1]=value;rgba[i+2]=value
+            }}
+            return rgba
+        }
+        XCTAssertTrue(SearchVisualEvidence.magnifier(width:w,height:h,rgba:image(handle:true),glyphHeight:21))
+        XCTAssertFalse(SearchVisualEvidence.magnifier(width:w,height:h,rgba:image(handle:false),glyphHeight:21))
+        XCTAssertFalse(SearchVisualEvidence.magnifier(width:w,height:h,rgba:image(handle:false,block:true),glyphHeight:21))
+    }
+
+    func testDarkEditNeedsTwoEdgesAndClearInterior() {
+        let w=320,h=73
+        func image(top:Bool,bottom:Bool,lightInterior:Bool=false)->[UInt8] {
+            var rgba=[UInt8](repeating:255,count:w*h*4)
+            for y in 0..<h { for x in 0..<w {
+                let value:UInt8=(top && y<6 || bottom && y>=h-7) ? 44 : (lightInterior ? 130 : 7)
+                let i=(y*w+x)*4
+                rgba[i]=value;rgba[i+1]=value;rgba[i+2]=value
+            }}
+            return rgba
+        }
+        XCTAssertTrue(SearchVisualEvidence.editBorder(width:w,height:h,rgba:image(top:true,bottom:true)))
+        XCTAssertFalse(SearchVisualEvidence.editBorder(width:w,height:h,rgba:image(top:false,bottom:true)))
+        XCTAssertFalse(SearchVisualEvidence.editBorder(width:w,height:h,rgba:image(top:true,bottom:true,lightInterior:true)))
+    }
+
+    func testCaptureContentGeometryCannotStretchOrMoveWindow() {
+        let window=CGRect(x:20,y:25,width:1440,height:857)
+        XCTAssertEqual(SearchVisualEvidence.captureBounds(window:window,content:CGRect(x:0,y:0,width:1440,height:857)),window)
+        XCTAssertEqual(SearchVisualEvidence.captureBounds(window:window,content:window),window)
+        XCTAssertNil(SearchVisualEvidence.captureBounds(window:window,content:CGRect(x:0,y:0,width:1440,height:800)))
+        XCTAssertNil(SearchVisualEvidence.captureBounds(window:window,content:CGRect(x:50,y:50,width:1440,height:857)))
+        XCTAssertEqual(SearchVisualEvidence.screenPoint(CGPoint(x:2474,y:1031),imageWidth:2880,imageHeight:1714,window:window),CGPoint(x:1257,y:540.5))
+    }
 }
