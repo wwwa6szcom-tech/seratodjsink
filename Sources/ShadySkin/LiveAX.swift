@@ -276,6 +276,21 @@ enum LiveAX {
     /// If the verified 4.0.0 window lacks the search field, its documented
     /// Ctrl+F shortcut may focus global library search (target exact PID only).
     /// Never type or paste blindly; re-verify field, All scope and focus first.
+    static let needsVisualSearch="已复制并尝试定位全部搜索；焦点未验证，请手动粘贴 / Copied; search focus unverified"
+
+    static func searchWindowStillVerified(pid:pid_t,session:String)->Bool {
+        guard AXIsProcessTrusted(),let running=runningSerato(),running.version=="4.0.0",
+              running.app.processIdentifier==pid,running.session==session,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else { return false }
+        let app=AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app,0.12)
+        guard let win=window(app),role(win)=="AXWindow",string(win,kAXSubroleAttribute)=="AXStandardWindow",
+              let name=string(win,kAXTitleAttribute),normalize(name).contains("serato dj pro"),
+              let focused=element(app,kAXFocusedWindowAttribute),CFEqual(focused,win),
+              let main=element(app,kAXMainWindowAttribute),CFEqual(main,win) else { return false }
+        return true
+    }
+
     static func search(_ title: String, allowActivate: Bool) -> String {
         guard !title.isEmpty,title.count<=500 else { return "已复制歌名；搜索内容无法安全确认 / Copied title only" }
         guard AXIsProcessTrusted() else { return "已复制歌名；辅助功能未授权 / Copied title; Accessibility unavailable" }
@@ -300,7 +315,7 @@ enum LiveAX {
         // focus actually changed. Re-read the live accessible UI.
         Thread.sleep(forTimeInterval:0.25)
         if let current=window(app),let result=verifiedSearch(title,app:app,win:current,pid:pid) { return result }
-        return "已复制并尝试定位全部搜索；焦点未验证，请手动粘贴 / Copied; search focus unverified"
+        return needsVisualSearch
     }
 
     private static func focusAllSearchShortcut(app:AXUIElement,window win:AXUIElement,pid:pid_t)->Bool {

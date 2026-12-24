@@ -15,6 +15,12 @@ final class FlowLauncher: ObservableObject {
     @Published private(set) var authorizedRoots:[String]=[]
     @Published private(set) var suggestedRoots:[String]=[]
     @Published private(set) var libraryMessage=""
+    @Published private(set) var availabilityMessage=""
+    @Published private(set) var verificationRunning=false
+    private var verifyGeneration=UUID()
+    private var verifyPending=false
+    private var syncRequestPending=false
+    private var syncRequestInFlight=false
     @Published var autoAnalyze=UserDefaults.standard.object(forKey:"DJNB.autoAnalyze") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoAnalyze,forKey:"DJNB.autoAnalyze") }
     }
@@ -44,7 +50,7 @@ final class FlowLauncher: ObservableObject {
             if let suggestions=report.suggestedRoots { suggestedRoots=suggestions }
             if let message=report.message,!message.isEmpty { libraryMessage=message }
             else if report.ok,let count=report.count {
-                libraryMessage="\(count) 首缓存 · \(report.availableCount ?? 0) 首已获授权的清单记录 · 离线 \(report.offlineCount ?? 0) · 未解析 \(report.unresolvedCount ?? 0) / \(count) cached · \(report.availableCount ?? 0) authorized list entries · offline \(report.offlineCount ?? 0) · unresolved \(report.unresolvedCount ?? 0)"
+                libraryMessage="\(count) 首清单索引 · Serato 标记丢失 \(report.offlineCount ?? 0) · 路径未解析 \(report.unresolvedCount ?? 0) / \(count) indexed records · Serato marked missing \(report.offlineCount ?? 0) · unresolved \(report.unresolvedCount ?? 0)"
             }
             if !report.ok && libraryMessage.isEmpty { libraryMessage="曲库操作未完成 / Library operation incomplete" }
             return report
@@ -149,9 +155,23 @@ final class FlowLauncher: ObservableObject {
     }
 
     func requestSync() {
-        guard !libraryBusy,!running else { return }
         if authorizedRoots.isEmpty { manageLibrary(); return }
-        Task { await syncLibrary() }
+        syncRequestPending=true
+        guard !syncRequestInFlight else { return }
+        syncRequestInFlight=true
+        Task {
+            defer { syncRequestInFlight=false }
+            // Coalesce mount/unmount notifications rather than dropping
+            // an updated drive state while an import or verification runs.
+            while syncRequestPending {
+                if libraryBusy || running {
+                    try? await Task.sleep(nanoseconds:500_000_000)
+                    continue
+                }
+                syncRequestPending=false
+                _=await syncLibrary()
+            }
+        }
     }
 
     @discardableResult
@@ -160,8 +180,35 @@ final class FlowLauncher: ObservableObject {
         libraryMessage="正在直接读取 Serato 歌曲列表 / Reading Serato list directly"
         guard let result=await libraryCommand(["sync"]),result.ok else { return false }
         live.refreshLibrary()
+        scheduleAvailabilityVerification()
         if startIdleAnalysis && autoAnalyze && LiveAX.runningSerato() == nil { startAnalysis() }
         return true
+    }
+
+    private func scheduleAvailabilityVerification() {
+        verifyGeneration=UUID()
+        verifyPending=true
+        availabilityMessage="正在后台核对歌曲文件，不影响即时推荐 / Verifying files in background; recommendations ready"
+        guard !verificationRunning else { return }
+        verificationRunning=true
+        Task {
+            defer { verificationRunning=false }
+            while verifyPending {
+                verifyPending=false
+                let generation=verifyGeneration
+                let result=try? await Task.detached(priority:.background) {
+                    try LibraryImportWorker.run(["verify"])
+                }.value
+                guard generation==verifyGeneration else { continue }
+                if let result=result,result.ok,let available=result.availableCount,
+                   let unavailable=result.fileUnavailableCount,let verified=result.verifiedCount,
+                   let indexed=result.count,verified==indexed {
+                    availabilityMessage="实际可用 \(available) 首 · 文件暂不可访问 \(unavailable) 首 / \(available) files available · \(unavailable) currently unavailable"
+                } else {
+                    availabilityMessage="文件完整性未确认；推荐时仍检查实际文件 / File availability unconfirmed; picks still verify files"
+                }
+            }
+        }
     }
 
     func startAnalysis() {
@@ -316,6 +363,9 @@ private struct LiveMainPage: View {
                 if !launcher.libraryMessage.isEmpty {
                     Text(text(launcher.libraryMessage)).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
                 }
+                if !launcher.availabilityMessage.isEmpty {
+                    Text(text(launcher.availabilityMessage)).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+                }
                 Button(t("高级曲库工具","Advanced library tools")) { launcher.launch(english:english) }
                     .buttonStyle(.plain).font(.caption).disabled(launcher.running || launcher.libraryBusy || launcher.analysisLoop)
                 if let error=launcher.errorMessage {
@@ -395,6 +445,9 @@ private struct LiveMainPage: View {
             Toggle(t("圆球模式","Compact circle"),isOn:$model.collapsed).toggleStyle(.switch).tint(red).font(.caption)
             Divider().frame(height:22)
             Toggle(t("自动全库搜索","Search all automatically"),isOn:$model.autoSearch).toggleStyle(.switch).tint(red).font(.caption)
+            Toggle(t("搜索画面验证","Visual search verification"),isOn:Binding(get:{model.searchVisualEnabled},set:{model.setSearchVisualEnabled($0)}))
+                .toggleStyle(.switch).tint(red).font(.caption)
+                .help(t("仅在点击复制并搜索时读取 Serato 搜索栏，确认焦点才粘贴。不保存、不上传画面，无需开启唱盘屏幕识别。","Reads the Serato search toolbar only on Copy & Search, pastes only after focus is verified. No images are saved or uploaded; deck visual recognition is not required."))
             Spacer(minLength:0)
         }.padding(10).background(panel,in:RoundedRectangle(cornerRadius:8))
     }

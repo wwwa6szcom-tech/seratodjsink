@@ -14,6 +14,8 @@ struct LibraryImportReport: Decodable, Sendable {
     let analyzedCount: Int?
     let analysisErrors: Int?
     let availableCount: Int?
+    let fileUnavailableCount: Int?
+    let verifiedCount: Int?
     let unauthorizedCount: Int?
     let offlineCount: Int?
     let unresolvedCount: Int?
@@ -22,6 +24,7 @@ struct LibraryImportReport: Decodable, Sendable {
         case suggestedRoots="suggested_roots",audioCount="audio_count"
         case analyzedCount="analyzed_count",analysisErrors="analysis_errors",offlineCount="offline_count",unresolvedCount="unresolved_count"
         case availableCount="available_count",unauthorizedCount="unauthorized_count"
+        case fileUnavailableCount="file_unavailable_count",verifiedCount="verified_count"
     }
 }
 

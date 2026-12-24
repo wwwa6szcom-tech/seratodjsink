@@ -1,4 +1,4 @@
-# DJ NB 0.3.3 · Feature Test · by: ACKARY
+# DJ NB 0.3.4 · Feature Test · by: ACKARY
 
 A free, MIT-licensed, local-first DJ control room for macOS, with Simplified Chinese and English. This is a development build awaiting packaging and hardware qualification.
 

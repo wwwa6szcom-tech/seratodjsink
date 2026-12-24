@@ -1,4 +1,4 @@
-# Direct Serato music library import (0.3.3)
+# Direct Serato music library import (0.3.4)
 
 Import the actual Serato 4 library list from the read-only SQLite asset table
 (including WAL entries while Serato runs). When no modern database is present,
@@ -35,7 +35,7 @@ CLI (one JSON dictionary):
   checks file paths and fingerprints before use; batches 1–100, saves every five
   and at completion. No music is uploaded/downloaded/played.
 
-count/available_count indicate authorized active metadata entries, not verified
+count indicates authorized active metadata entries, not verified
 physical files. audio_count is cached vector count, pending verification on use.
 offline_count reports DB missing flags; unresolved_count includes unanchored or
 unauthorized locations; unauthorized_count indicates older cached rows outside
@@ -50,3 +50,12 @@ not a measured target Mac runtime. Actual Mac import must be verified.
 Do not run the legacy Tk library writer simultaneously with the native helper.
 The native helper serializes mutations and atomically replaces its cache;
 no Serato DB or music file writes.
+
+## 0.3.4 physical file verification
+Metadata sync publishes the list immediately. A separate, lower-priority, read-only
+`--library-import verify` process checks the exact authorized indexed paths, without
+reading audio contents or walking folders. It returns available_count, verified_count
+and file_unavailable_count separately from Serato's own is_missing rows and unresolved
+volume-relative paths. A failed check means currently unavailable, not necessarily
+deleted. Recommendation candidates always recheck their actual path. Mount/unmount
+events coalesce a new metadata refresh and physical verification if a task is busy.

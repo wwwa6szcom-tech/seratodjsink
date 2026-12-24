@@ -216,6 +216,9 @@ final class LiveSessionModel: ObservableObject {
     @Published var pinned=true { didSet { panel?.level=pinned ? .floating : .normal } }
     @Published var collapsed=false { didSet { resizePanel() } }
     @Published var autoSearch=true
+    @Published private(set) var searchVisualEnabled=false
+    private var searchInFlight=false
+    private static let searchVisualOptInKey="DJNB.Live.SearchVisualOptIn"
     @Published var mode: LiveMode = .combined { didSet { if oldValue != mode { queryCurrent(force:true) } } }
 
     private let io=DispatchQueue(label:"DJNB.live.io",qos:.utility)
@@ -249,6 +252,23 @@ final class LiveSessionModel: ObservableObject {
            CGPreflightScreenCaptureAccess() {
             visualEnabled=true
         }
+        if #available(macOS 14.0,*),UserDefaults.standard.bool(forKey:Self.searchVisualOptInKey),
+           CGPreflightScreenCaptureAccess() { searchVisualEnabled=true }
+    }
+
+    func setSearchVisualEnabled(_ enabled:Bool) {
+        if !enabled {
+            UserDefaults.standard.set(false,forKey:Self.searchVisualOptInKey)
+            searchVisualEnabled=false;return
+        }
+        guard #available(macOS 14.0,*) else {
+            feedback="搜索画面验证需要 macOS 14+ / Visual search requires macOS 14+";return
+        }
+        UserDefaults.standard.set(true,forKey:Self.searchVisualOptInKey)
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            feedback="请授权屏幕录制后重启 DJ NB / Allow Screen Recording, then relaunch DJ NB";return
+        }
+        searchVisualEnabled=true
     }
 
     func setLanguage(_ english: Bool) {
@@ -636,6 +656,9 @@ final class LiveSessionModel: ObservableObject {
         guard referenceDeck != nil,!referenceStale,matches.contains(track),!preparationRunning else {
             feedback="推荐已更新，请重新选择 / Recommendation changed"; return
         }
+        guard !searchInFlight else {
+            feedback="正在验证上一条搜索，请稍候 / Verifying previous search";return
+        }
         let board=NSPasteboard.general
         board.clearContents()
         guard board.setString(track.title,forType:.string) else {
@@ -646,9 +669,27 @@ final class LiveSessionModel: ObservableObject {
         // an automatically verified search uses title + artist for precision.
         let query=[track.title,track.artist].filter{!$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}.joined(separator:" ")
         feedback="已复制歌名，验证 Serato 搜索框 / Copied title; checking search field"
+        searchInFlight=true
+        let useVisual=searchVisualEnabled,title=track.title
         ax.async { [weak self] in
+            let running=LiveAX.runningSerato()
             let message=LiveAX.search(query,allowActivate:!fromOverlay)
-            Task { @MainActor in self?.feedback=message }
+            if message==LiveAX.needsVisualSearch,let running=running {
+                if #available(macOS 14.0,*),useVisual {
+                    let pid=running.app.processIdentifier,session=running.session
+                    Task {
+                        let outcome=await LiveSearchVisual.pasteVerified(title:title,query:query,pid:pid,session:session)
+                        await MainActor.run { self?.feedback=outcome;self?.searchInFlight=false }
+                    }
+                    return
+                }
+                Task { @MainActor in
+                    self?.feedback="已复制歌名；开启「搜索画面验证」即可兼容 Serato 搜索框 / Copied title; enable visual search verification"
+                    self?.searchInFlight=false
+                }
+                return
+            }
+            Task { @MainActor in self?.feedback=message;self?.searchInFlight=false }
         }
     }
 

@@ -71,6 +71,9 @@ struct StudioView: View {
                 flowLauncher.requestSync()
             }
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            if !flowLauncher.authorizedRoots.isEmpty { flowLauncher.requestSync() }
+        }
     }
 
     private var header: some View {

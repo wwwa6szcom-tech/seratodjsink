@@ -42,6 +42,15 @@ class ImportTests(unittest.TestCase):
         b.unlink()
         self.assertEqual(self.imp.sync()["offline_count"],0) # DB snapshot only, physical verification deferred
         self.assertIn(str(b),self.store.load())
+        verified=self.imp.verify()
+        self.assertEqual(verified["available_count"],1)
+        self.assertEqual(verified["file_unavailable_count"],1)
+        self.assertEqual(verified["verified_count"],2)
+        self.assertEqual(verified["unresolved_count"],1)
+        self.assertEqual(self.imp.status()["count"],2)
+        self.assertIsNone(self.imp.status()["available_count"]) # no stale availability claim
+        b.touch()
+        self.assertEqual(self.imp.verify()["available_count"],2)
     def test_reject_escape_and_unapproved(self):
         a=self.track(self.vol,"private.mp3")
         (self.music/"alias.mp3").symlink_to(a)

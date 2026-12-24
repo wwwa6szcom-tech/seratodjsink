@@ -211,7 +211,7 @@ class Importer:
         info=json.loads(self.snapshot.read_text()) if self.snapshot.exists() else {}
         return dict(ok=True,state="ready" if indexed else "empty",message="",roots=list(map(str,roots)),count=len(indexed),
                     audio_count=sum(bool(t.embedding_model and unpack_embedding(t.audio_embedding)) for t in indexed),
-                    available_count=len(indexed),offline_count=info.get("missing",0),
+                    available_count=None,offline_count=info.get("missing",0),
                     unauthorized_count=len(tracks)-len(authorized),unresolved_count=info.get("unresolved",0),**kw)
     def inspect(self):
         rows,unresolved,errors,total,ns,missing=discover_rows(None,self.home,self.volumes)
@@ -246,6 +246,25 @@ class Importer:
         if changed: self.store.save(tracks)
         atomic_json(self.snapshot,{"paths":sorted(rows),"unresolved":unresolved,"missing":missing})
         return self.status(tracks,roots,changed_count=changed,source_count=ns,source_errors=errors,serato_count=total)
+    def verify(self):
+        """Read the indexed exact paths only, without audio or directory scans.
+        A failed stat means unavailable now, not proof that the file was deleted.
+        Never alter Serato or the metadata snapshot; a later mount can recover it.
+        """
+        roots=self.roots()
+        active=self.active_paths()
+        result=self.status()
+        if not roots or active is None:
+            return {**result,"state":"authorization_required"}
+        available=unavailable=0
+        import time
+        for i,p in enumerate(sorted(active)):
+            if safe_stat(p,roots): available+=1
+            else: unavailable+=1
+            # Yield periodically during large libraries to keep live decks fluid.
+            if i and i%128==0: time.sleep(0.015)
+        return {**result,"available_count":available,"file_unavailable_count":unavailable,
+                "verified_count":available+unavailable}
     def analyze(self,limit):
         from .audio import LocalGenreModel,bundled_model,analyze,analyze_ai
         if not 1<=limit<=100: raise ValueError("分析批次须为 1–100 首")
@@ -282,13 +301,17 @@ class Importer:
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Local library index")
-    parser.add_argument("operation",choices=["inspect","status","authorize","sync","analyze"])
+    parser.add_argument("operation",choices=["inspect","status","authorize","sync","verify","analyze"])
     parser.add_argument("--root",action="append",default=[])
     parser.add_argument("--limit",type=int,default=25)
     a=parser.parse_args(argv)
     importer=Importer()
     try:
-        if a.operation in ("inspect","status"): result=getattr(importer,a.operation)()
+        if a.operation in ("inspect","status","verify"):
+            if a.operation=="verify":
+                try: os.nice(10)
+                except OSError: pass
+            result=getattr(importer,a.operation)()
         else:
             importer.store.folder.mkdir(parents=True,exist_ok=True)
             with (importer.store.folder/"library_import.lock").open("a") as lock:
