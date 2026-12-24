@@ -60,6 +60,61 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         }
         XCTAssertEqual(LivePlaybackEvidence.buttonColor(interior:Array(repeating:red,count:100),accent:Array(repeating:blue,count:100)),.unknown)
     }
+    func testDVSClockGeometryAndPointPixelScaling() {
+        XCTAssertTrue(LiveTrackClockEvidence.captureGeometry(points:CGSize(width:1440,height:857),pixels:CGSize(width:2880,height:1714)))
+        XCTAssertTrue(LiveTrackClockEvidence.captureGeometry(points:CGSize(width:1440,height:857),pixels:CGSize(width:1920,height:1142)))
+        XCTAssertFalse(LiveTrackClockEvidence.captureGeometry(points:CGSize(width:1440,height:857),pixels:CGSize(width:1920,height:900)))
+        func clocks(_ x:Double,_ elapsed:Double=20,_ remaining:Double=180)->[LiveTrackClockEvidence.Token] {
+            [.init(seconds:elapsed,rect:CGRect(x:x-0.027,y:0.805,width:0.054,height:0.016)),
+             .init(seconds:remaining,rect:CGRect(x:x-0.027,y:0.775,width:0.054,height:0.016))]
+        }
+        let left=LiveTrackClockEvidence.locate(clocks(0.420),deck:1)!
+        let right=LiveTrackClockEvidence.locate(clocks(0.580),deck:2)!
+        XCTAssertTrue(LiveTrackClockEvidence.compatible(left,right))
+        XCTAssertEqual(LiveTrackClockEvidence.mode(left:left,right:right),.extended)
+        XCTAssertNil(LiveTrackClockEvidence.locate(clocks(0.420)+clocks(0.300),deck:1))
+        XCTAssertNil(LiveTrackClockEvidence.locate(clocks(0.580),deck:1))
+        XCTAssertNil(LiveTrackClockEvidence.locate(Array(clocks(0.420).prefix(1)),deck:1))
+    }
+    func testEndedPlaceholderCorroboratesGeometryOnly() {
+        let ended:[LiveTrackClockEvidence.Token]=[
+            .init(seconds:194,rect:CGRect(x:0.393,y:0.805,width:0.054,height:0.016)),
+            .init(seconds:.nan,rect:CGRect(x:0.393,y:0.775,width:0.054,height:0.016))]
+        let right:[LiveTrackClockEvidence.Token]=[
+            .init(seconds:2.1,rect:CGRect(x:0.553,y:0.805,width:0.054,height:0.016)),
+            .init(seconds:220.3,rect:CGRect(x:0.553,y:0.775,width:0.054,height:0.016))]
+        XCTAssertNil(LiveTrackClockEvidence.locate(ended,deck:1))
+        let leftBounds=LiveTrackClockEvidence.placeholderBounds(ended,deck:1)!
+        let candidate=LiveTrackClockEvidence.locate(right,deck:2)!
+        XCTAssertTrue(LiveTrackClockEvidence.compatible(leftBounds,candidate.bounds))
+        XCTAssertEqual(LiveTrackClockEvidence.mode(left:leftBounds,right:candidate.bounds),.extended)
+        var tracker=LiveReferenceTracker()
+        let unknown=LiveReferenceTracker.Observation(number:1,identity:"old",emptyVerified:false,transport:.unknown)
+        let active=LiveReferenceTracker.Observation(number:2,identity:"new",emptyVerified:false,transport:.playing)
+        XCTAssertNil(tracker.choose([unknown,active]))
+        let quiet=LiveReferenceTracker.Observation(number:1,identity:"old",emptyVerified:false,transport:.unknown,channelSignal:.quiet)
+        XCTAssertEqual(tracker.choose([quiet,active])?.number,2)
+    }
+    func testDVSPositionProofWithDarkOrUnobservedPlayButton() {
+        func sample(_ elapsed:Double,_ remaining:Double,_ time:Double,_ id:String="db:11")->LiveTrackClockEvidence.Sample {
+            let tokens:[LiveTrackClockEvidence.Token]=[
+                .init(seconds:elapsed,rect:CGRect(x:0.393,y:0.805,width:0.054,height:0.016)),
+                .init(seconds:remaining,rect:CGRect(x:0.393,y:0.775,width:0.054,height:0.016))]
+            return .init(identity:id,pair:LiveTrackClockEvidence.locate(tokens,deck:1)!,wallTime:time)
+        }
+        let advancing=[sample(20,180,1),sample(21.5,178.5,2.5),sample(23,177,4)]
+        XCTAssertEqual(LiveTrackClockEvidence.transport(advancing,signal:.unknown),.playing)
+        XCTAssertEqual(LiveTrackClockEvidence.transport(Array(advancing.prefix(2)),signal:.unknown),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport(Array(advancing.prefix(2)),signal:.present),.playing)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([sample(20,180,1),sample(21.5,180,2.5),sample(23,180,4)],signal:.present),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([sample(20,180,1),sample(21.5,178.5,2.5),sample(45,155,4)],signal:.unknown),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([sample(20,180,1),sample(21.5,178.5,2.5),sample(23,177,4,"other")],signal:.unknown),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport([sample(20,180,1),sample(21.5,178.5,2.5),sample(23,177,16)],signal:.unknown),.unknown)
+        let staticClocks=[sample(20,180,1),sample(20,180,2.5),sample(20,180,4)]
+        XCTAssertEqual(LiveTrackClockEvidence.transport(staticClocks,signal:.unknown),.unknown)
+        XCTAssertEqual(LiveTrackClockEvidence.transport(staticClocks,signal:.unknown,otherFrameMoving:true),.stopped)
+        XCTAssertEqual(LiveTrackClockEvidence.transport(staticClocks,signal:.quiet),.stopped)
+    }
     func testFastPathNeedsTwoFreshAdvancingClockFramesAndActualControl() {
         func frame(_ time:Double,_ wall:Double,_ button:LiveVisualSample.Button = .active,
                    _ verified:Bool=true,_ id:String="db:1")->LiveVisualSample {

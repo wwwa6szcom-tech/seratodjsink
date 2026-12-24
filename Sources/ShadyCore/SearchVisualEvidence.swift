@@ -161,6 +161,129 @@ public enum SearchVisualEvidence {
         return scope(width:width,height:height,brightness:mask)
     }
 
+    /// The OCR rectangle describes ink, not the actual All badge. Locate a
+    /// solid rectangular fill around that ink in a wider ROI. Require the
+    /// component to enclose the label with visible padding, rectangular
+    /// coverage, and contrasting exterior strips. This is independent of hue
+    /// and still distinguishes a plain/outlined label from a selected badge.
+    public static func anchoredBadge(width:Int,height:Int,rgba:[UInt8],
+                                     label:CGRect,glyphHeight:Double)->Scope {
+        guard width>=20,height>=20,width<=200,height<=200,rgba.count==width*height*4,
+              glyphHeight>=8,glyphHeight.isFinite,label.width>=5,label.height>=5,
+              label.minX>=2,label.minY>=2,label.maxX<=Double(width-2),label.maxY<=Double(height-2)
+        else { return .unknown }
+        func rgb(_ index:Int)->(Int,Int,Int) {
+            let i=index*4
+            return (Int(rgba[i]),Int(rgba[i+1]),Int(rgba[i+2]))
+        }
+        func distance(_ a:(Int,Int,Int),_ b:(Int,Int,Int))->Int {
+            abs(a.0-b.0)+abs(a.1-b.1)+abs(a.2-b.2)
+        }
+        let h=glyphHeight
+        // Samples outside the OCR ink allow a colored text hole without
+        // assuming the outer crop itself has a dark, uniform margin.
+        let seedRect=label.insetBy(dx:-h*0.95,dy:-h*1.05)
+        var seeds:[Int]=[]
+        for y in stride(from:max(1,Int(seedRect.minY)),to:min(height-1,Int(seedRect.maxY)+1),by:2) {
+            for x in stride(from:max(1,Int(seedRect.minX)),to:min(width-1,Int(seedRect.maxX)+1),by:2) {
+                guard !label.insetBy(dx:-1,dy:-1).contains(CGPoint(x:x,y:y)) else { continue }
+                let index=y*width+x,c=rgb(index)
+                if !seeds.contains(where:{distance(rgb($0),c)<=30}) { seeds.append(index) }
+            }
+        }
+        var found:[CGRect]=[]
+        for seed in seeds.prefix(32) {
+            let color=rgb(seed)
+            func matches(_ index:Int)->Bool { distance(rgb(index),color)<=42 }
+            var seen:Set<Int>=[seed],queue=[seed],cursor=0
+            while cursor<queue.count {
+                let p=queue[cursor];cursor+=1
+                let x=p%width,y=p/width
+                for (nx,ny) in [(x-1,y),(x+1,y),(x,y-1),(x,y+1)] where nx>=0 && nx<width && ny>=0 && ny<height {
+                    let index=ny*width+nx
+                    if matches(index),seen.insert(index).inserted { queue.append(index) }
+                }
+            }
+            let xs=queue.map{$0%width},ys=queue.map{$0/width}
+            guard let l=xs.min(),let r=xs.max(),let t=ys.min(),let b=ys.max() else { continue }
+            let w=r-l+1,hh=b-t+1
+            // No clipped candidate or surrounding toolbar-sized component.
+            guard l>=2,r<=width-3,t>=2,b<=height-3,
+                  Double(w)>=label.width+2,Double(hh)>=label.height+2,
+                  Double(w)<=label.width+h*3,Double(hh)<=h*3.8,
+                  Double(w)/Double(hh)>0.65,Double(w)/Double(hh)<2.7,
+                  Double(l)<=label.minX+1,Double(r+1)>=label.maxX-1,
+                  Double(t)<=label.minY+1,Double(b+1)>=label.maxY-1,
+                  Double(queue.count)/Double(w*hh)>=0.65 else { continue }
+            // Verify a solid perimeter and distinguish the surrounding
+            // background with at least three independent contrasting strips.
+            let xi=(l+max(1,w/7))...max(l+max(1,w/7),r-max(1,w/7))
+            let yi=(t+max(1,hh/7))...max(t+max(1,hh/7),b-max(1,hh/7))
+            func edgeX(_ x:Int)->Double { Double(yi.filter{seen.contains($0*width+x)}.count)/Double(yi.count) }
+            func edgeY(_ y:Int)->Double { Double(xi.filter{seen.contains(y*width+$0)}.count)/Double(xi.count) }
+            guard [edgeX(l+1),edgeX(r-1),edgeY(t+1),edgeY(b-1)].filter({$0>=0.70}).count>=3 else { continue }
+            func outsideX(_ x:Int)->Double { Double(yi.filter{distance(rgb($0*width+x),color)>=45}.count)/Double(yi.count) }
+            func outsideY(_ y:Int)->Double { Double(xi.filter{distance(rgb(y*width+$0),color)>=45}.count)/Double(xi.count) }
+            guard [outsideX(l-2),outsideX(r+2),outsideY(t-2),outsideY(b+2)].filter({$0>=0.65}).count>=3 else { continue }
+            // A border alone has a dark interior; the area criterion and
+            // continuous interior rows prevent it from becoming a fill.
+            let middleY=(t+max(2,hh/5))...max(t+max(2,hh/5),b-max(2,hh/5))
+            let strongRows=middleY.filter { y in Double(xi.filter{matches(y*width+$0)}.count)/Double(xi.count)>=0.68 }.count
+            guard Double(strongRows)/Double(middleY.count)>=0.5 else { continue }
+            let rect=CGRect(x:CGFloat(l),y:CGFloat(t),width:CGFloat(w),height:CGFloat(hh))
+            if !found.contains(where:{abs($0.midX-rect.midX)<=2 && abs($0.midY-rect.midY)<=2 && abs($0.width-rect.width)<=3 && abs($0.height-rect.height)<=3}) {
+                found.append(rect)
+            }
+        }
+        return found.count==1 ? .selected : .unknown
+    }
+
+    /// A genuine selected-text background is a contiguous rectangular strip
+    /// in the independently verified search edit, not bright glyph strokes.
+    /// Relative contrast allows blue, red, neutral, and readable dark themes.
+    public static func textSelection(width:Int,height:Int,rgba:[UInt8],glyphHeight:Double)->Bool {
+        guard width>=20,height>=10,width<=2048,height<=180,rgba.count==width*height*4,
+              glyphHeight>=8,glyphHeight.isFinite else { return false }
+        func rgb(_ x:Int,_ y:Int)->(Int,Int,Int) {
+            let i=(y*width+x)*4
+            return (Int(rgba[i]),Int(rgba[i+1]),Int(rgba[i+2]))
+        }
+        func distance(_ a:(Int,Int,Int),_ b:(Int,Int,Int))->Int {
+            abs(a.0-b.0)+abs(a.1-b.1)+abs(a.2-b.2)
+        }
+        // The edit is dark; use its exterior rows, rather than hue, to
+        // determine what differs from the unused input background.
+        let margins=(0..<width).flatMap { x in [rgb(x,0),rgb(x,height-1)] }
+        let r=margins.map{$0.0}.sorted(),g=margins.map{$0.1}.sorted(),b=margins.map{$0.2}.sorted()
+        let background=(r[r.count/2],g[g.count/2],b[b.count/2])
+        let minW=max(10,Int(glyphHeight*0.9)),minH=max(5,Int(glyphHeight*0.40))
+        // In the actual edit text begins near the left edge. Reject a
+        // clear-button or unrelated far-right glyph as selection evidence.
+        let leftLimit=max(5,Int(glyphHeight*1.5))
+        for y in 1..<(height-1) {
+            var x=1
+            while x<min(width-1,leftLimit) {
+                let color=rgb(x,y)
+                guard distance(color,background)>=55 else { x+=1;continue }
+                let start=x
+                while x<width-1,distance(rgb(x,y),color)<=50 { x+=1 }
+                let end=x-1
+                if end-start+1>=minW {
+                    let middle=(start+max(1,(end-start)/8))...max(start+1,end-max(1,(end-start)/8))
+                    var consecutive=0,best=0
+                    for yy in 1..<(height-1) {
+                        let count=middle.filter{distance(rgb($0,yy),color)<=50}.count
+                        if Double(count)/Double(middle.count)>=0.72 { consecutive+=1;best=max(best,consecutive) }
+                        else { consecutive=0 }
+                    }
+                    if best>=minH { return true }
+                }
+                if x<=start {x=start+1}
+            }
+        }
+        return false
+    }
+
     /// Input focus evidence for an empty edit: a new narrow high-contrast
     /// vertical line at the verified start, not the pre-existing magnifier,
     /// text or a printed border. The rest of the crop must remain dark.
@@ -216,6 +339,14 @@ public enum SearchVisualEvidence {
               content.width<=window.width+1,content.height<=window.height+1,
               window.width-content.width<=12,window.height-content.height<=12 else { return nil }
         return content
+    }
+
+    /// Visible empty insertion caret. Callers must independently verify the
+    /// focused edit outline; otherwise compare two real captures with newCaret.
+    public static func visibleCaret(width:Int,height:Int,rgba:[UInt8],glyphHeight:Double)->Bool {
+        guard width>=20,height>=10,width<=2048,height<=180,rgba.count==width*height*4 else { return false }
+        return newCaret(width:width,height:height,before:[UInt8](repeating:0,count:rgba.count),
+                        after:rgba,glyphHeight:glyphHeight)
     }
 
     /// Convert a verified point in window-local pixels to global CoreGraphics

@@ -19,6 +19,18 @@ enum LiveSearchVisual {
         let windowBounds: CGRect // underlying CG window, not cropped content
         let scope: SearchVisualEvidence.Scope
         let stamp: TimeInterval
+        let keyboardOutline:Bool
+    }
+    private struct RawFrame {
+        let image:CGImage
+        let windowID:CGWindowID
+        let bounds:CGRect
+        let windowBounds:CGRect
+        let stamp:TimeInterval
+        func matches(_ frame:Frame)->Bool {
+            windowID==frame.windowID && bounds==frame.bounds && windowBounds==frame.windowBounds &&
+            image.width==frame.image.width && image.height==frame.image.height
+        }
     }
     private struct Capture {
         let frame:Frame?
@@ -80,22 +92,7 @@ enum LiveSearchVisual {
         /// Selection is a solid highlighted strip, not a string of white
         /// letters. Require a broad run on at least several adjacent rows.
         func selection(glyph:Double)->Bool {
-            let minWidth=max(10,Int(glyph*0.95))
-            let minRows=max(5,Int(glyph*0.36))
-            var previous:[ClosedRange<Int>]=[], consecutive=0
-            for y in 0..<height {
-                var start:Int?=nil,runs:[ClosedRange<Int>]=[]
-                for x in 0...width {
-                    if x<width,at(x,y).selectedFill { if start==nil { start=x } }
-                    else if let s=start { if x-s>=minWidth { runs.append(s...(x-1)) };start=nil }
-                }
-                if !runs.isEmpty && (previous.isEmpty || runs.contains(where: { r in previous.contains(where: { $0.overlaps(r) }) })) {
-                    consecutive+=1
-                    if consecutive>=minRows { return true }
-                } else { consecutive=runs.isEmpty ? 0 : 1 }
-                previous=runs
-            }
-            return false
+            SearchVisualEvidence.textSelection(width:width,height:height,rgba:bytes,glyphHeight:glyph)
         }
 
     }
@@ -196,24 +193,41 @@ enum LiveSearchVisual {
     }
 
     private static func scope(_ image:CGImage,_ field:SearchVisualEvidence.Field)->SearchVisualEvidence.Scope {
-        let states=[0.08,0.16,0.24,0.32,0.42].compactMap { inset -> SearchVisualEvidence.Scope? in
-            Pixels(image,rect:field.badge.insetBy(dx:-field.glyphHeight*inset,dy:-field.glyphHeight*inset))?.scope
+        let h=field.glyphHeight
+        // All OCR text can be much smaller than the blue physical badge.
+        // Use a larger independent rectangle instead of interpreting a
+        // cropped blue edge as surrounding background.
+        let physicalScale=max(h,Double(image.height)*0.010)
+        let roi=field.all.insetBy(dx:-max(physicalScale*1.7,Double(image.width)*0.012),
+                                 dy:-max(physicalScale*1.55,Double(image.height)*0.018)).integral
+        if let pixels=Pixels(image,rect:roi) {
+            let label=field.all.offsetBy(dx:-roi.minX,dy:-roi.minY)
+            if SearchVisualEvidence.anchoredBadge(width:pixels.width,height:pixels.height,rgba:pixels.bytes,
+                                                  label:label,glyphHeight:physicalScale) == .selected {
+                return .selected
+            }
         }
-        return states.contains(.outlined) ? .outlined : states.filter{$0 == .selected}.count>=2 ? .selected : .unknown
+        let states=[0.08,0.16,0.24,0.32,0.42,0.58,0.72].compactMap { inset -> SearchVisualEvidence.Scope? in
+            Pixels(image,rect:field.badge.insetBy(dx:-h*inset,dy:-h*inset))?.scope
+        }
+        // Legacy outline verification still supports an explicit All click.
+        // A selected scope now needs coherent filled-bar geometry above.
+        return states.contains(.outlined) ? .outlined : .unknown
     }
 
-    private static func capture(_ pid:pid_t,session:String,reference:SearchVisualEvidence.Field?=nil,keyboardFocused:Bool=false) async -> Capture {
-        guard CGPreflightScreenCaptureAccess() else { return .fail("屏幕录制未授权","screen capture permission missing") }
-        guard LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return .fail("Serato 前台会话无法核验","front Serato session unverified") }
+    /// Fast passive screenshot baseline; no OCR and no input events.
+    private static func captureRaw(_ pid:pid_t,session:String) async -> (RawFrame?,Capture?) {
+        guard CGPreflightScreenCaptureAccess() else { return (nil,Capture.fail("屏幕录制未授权","screen capture permission missing")) }
+        guard LiveAX.searchWindowStillVerified(pid:pid,session:session) else { return (nil,Capture.fail("Serato 前台会话无法核验","front Serato session unverified")) }
         guard let content=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
-        else { return .fail("无法列出可捕获窗口","capture window listing failed") }
+        else { return (nil,Capture.fail("无法列出可捕获窗口","capture window listing failed")) }
         let owned=content.windows.filter { $0.owningApplication?.processID==pid }
         let candidates=owned.filter {
             $0.frame.width>=950 && $0.frame.height>=560 &&
             (($0.title ?? "").isEmpty || ($0.title ?? "").lowercased().contains("serato dj pro"))
         }
         guard candidates.count==1,let w=candidates.first else {
-            return .fail("Serato 主窗口数量不唯一（\(candidates.count)）","Serato main window count is \(candidates.count)")
+            return (nil,Capture.fail("Serato 主窗口数量不唯一（\(candidates.count)）","Serato main window count is \(candidates.count)"))
         }
         let filter=SCContentFilter(desktopIndependentWindow:w)
         let contentRect=filter.contentRect,pointScale=CGFloat(filter.pointPixelScale)
@@ -223,7 +237,7 @@ enum LiveSearchVisual {
         // Ambiguous clipping/shadow/local offsets are refused, not stretched.
         guard let bounds=SearchVisualEvidence.captureBounds(window:w.frame,content:contentRect),
               pointScale.isFinite,pointScale>0 else {
-            return .fail("屏幕捕获范围与 Serato 窗口不匹配","capture content/window geometry mismatch")
+            return (nil,Capture.fail("屏幕捕获范围与 Serato 窗口不匹配","capture content/window geometry mismatch"))
         }
         let config=SCStreamConfiguration()
         let scale=min(pointScale,2880.0/bounds.width)
@@ -233,28 +247,33 @@ enum LiveSearchVisual {
         config.scalesToFit=true
         if #available(macOS 15.0,*) { config.preservesAspectRatio=true }
         guard let image=try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config) else {
-            return .fail("Serato 单帧截图失败","Serato screenshot capture failed")
+            return (nil,Capture.fail("Serato 单帧截图失败","Serato screenshot capture failed"))
         }
         let stamp=ProcessInfo.processInfo.systemUptime
         let width=Double(image.width),height=Double(image.height)
         guard abs(image.width-config.width)<=2,abs(image.height-config.height)<=2,
               SearchVisualEvidence.screenPoint(.zero,imageWidth:width,imageHeight:height,window:bounds) != nil else {
-            return .fail("截图像素尺寸与内容比例不匹配","screenshot pixel/aspect mismatch")
+            return (nil,Capture.fail("截图像素尺寸与内容比例不匹配","screenshot pixel/aspect mismatch"))
         }
+        return (RawFrame(image:image,windowID:w.windowID,bounds:bounds,windowBounds:w.frame,stamp:stamp),nil)
+    }
+
+    private static func capture(_ pid:pid_t,session:String,reference:SearchVisualEvidence.Field?=nil,keyboardFocused:Bool=false) async -> Capture {
+        let raw=await captureRaw(pid,session:session)
+        guard let snap=raw.0 else { return raw.1 ?? .fail("Serato 截图失败","Serato screenshot failed") }
+        let image=snap.image,bounds=snap.bounds,stamp=snap.stamp
+        let width=Double(image.width),height=Double(image.height)
+        var outlineField:SearchVisualEvidence.Field?
         if keyboardFocused {
-            // Control-F on the verified Serato 4.0.0 main window selects
-            // global search and highlights its query. Locate the resulting
-            // outline and filled scope badge anywhere along the right side.
+            // Useful positive focus evidence, but not a prerequisite:
+            // Qt themes may put the focused edge around the editable
+            // text only, not around the combined All+Search control.
             let roi=CGRect(x:floor(width*0.63),y:floor(height*0.22),
                            width:width-floor(width*0.63),height:floor(height*0.66)).integral
-            guard let pixels=Pixels(image,rect:roi),
-                  let field=SearchVisualEvidence.focusedField(width:pixels.width,height:pixels.height,
+            if let pixels=Pixels(image,rect:roi) {
+                outlineField=SearchVisualEvidence.focusedField(width:pixels.width,height:pixels.height,
                       rgba:pixels.bytes,origin:roi.origin,windowSize:CGSize(width:width,height:height))
-            else { return .fail("快捷键后的搜索焦点未确认","focused search outline not verified") }
-            let frame=Frame(image:image,windowID:w.windowID,field:field,bounds:bounds,windowBounds:w.frame,
-                            scope:.selected,stamp:stamp)
-            if let issue=windowIssue(frame,pid:pid,session:session) { return issue }
-            return .ok(frame)
+            }
         }
         let narrow=CGRect(x:width*0.70,y:height*0.55,width:width*0.30,height:height*0.11)
         let broad=CGRect(x:width*0.53,y:height*0.27,width:width*0.47,height:height*0.57)
@@ -286,6 +305,17 @@ enum LiveSearchVisual {
             tokens=merged(tokens,read(image,rect:broad))
             field=candidate()
         }
+        if field==nil,keyboardFocused,let outline=outlineField {
+            // The previous independently verified toolbar must match the
+            // unique focused rectangle before using this OCR-less route.
+            // Never substitute a generic rectangle when the real query
+            // control was not anchored beforehand.
+            if let reference,
+               abs(reference.all.midY-outline.all.midY)<=reference.glyphHeight,
+               abs(reference.input.minX-outline.input.minX)<=reference.glyphHeight*1.7 {
+                field=reference
+            }
+        }
         guard let located=field else {
             let hasHistory=tokens.contains{["history","历史"].contains($0.text)}
             let hasAll=tokens.contains{["all","全部"].contains($0.text)}
@@ -294,19 +324,33 @@ enum LiveSearchVisual {
             return .fail("历史与全部标签位置不唯一或不匹配","History/All geometry ambiguous")
         }
         let badgeScope=scope(image,located)
+        let outlineMatches=outlineField.map {
+            abs(located.all.midY-$0.all.midY)<=located.glyphHeight &&
+            abs(located.input.minX-$0.input.minX)<=located.glyphHeight*1.7
+        } ?? false
         if located.anchored {
-            guard badgeScope != .unknown else { return .fail("全部标签已识别但徽标状态未知","All badge shape/scope unverified") }
-            guard let icon=Pixels(image,rect:located.icon),
-                  SearchVisualEvidence.magnifier(width:icon.width,height:icon.height,rgba:icon.bytes,glyphHeight:located.glyphHeight) else {
-                return .fail("历史及全部已识别，但放大镜形状未核验","History/All recognized; magnifier shape unverified")
-            }
-            guard let edit=Pixels(image,rect:located.editBoundary),
-                  SearchVisualEvidence.editBorder(width:edit.width,height:edit.height,rgba:edit.bytes) else {
-                return .fail("搜索输入框边框未核验","search edit boundary unverified")
+            guard badgeScope != .unknown else { return .fail("全部标签已识别但实体徽标未核验","All badge rectangle/scope unverified") }
+            let iconVerified=Pixels(image,rect:located.icon).map {
+                SearchVisualEvidence.magnifier(width:$0.width,height:$0.height,rgba:$0.bytes,glyphHeight:located.glyphHeight)
+            } ?? false
+            let borderVerified=Pixels(image,rect:located.editBoundary).map {
+                SearchVisualEvidence.editBorder(width:$0.width,height:$0.height,rgba:$0.bytes)
+            } ?? false
+            // After the exact version-specific Ctrl-F, selection/caret
+            // evidence is separately mandatory before paste. Require at
+            // least one independent edit shape in this keyboard path;
+            // an actual mouse click retains both legacy shape checks.
+            if keyboardFocused {
+                guard iconVerified || borderVerified || outlineMatches else {
+                    return .fail("全部已选，但搜索输入框形状未核验","All selected; search edit shape unverified")
+                }
+            } else {
+                guard iconVerified else { return .fail("历史及全部已识别，但放大镜形状未核验","History/All recognized; magnifier shape unverified") }
+                guard borderVerified else { return .fail("搜索输入框边框未核验","search edit boundary unverified") }
             }
         }
-        let frame=Frame(image:image,windowID:w.windowID,field:located,bounds:bounds,windowBounds:w.frame,
-                        scope:badgeScope,stamp:stamp)
+        let frame=Frame(image:image,windowID:snap.windowID,field:located,bounds:bounds,windowBounds:snap.windowBounds,
+                        scope:badgeScope,stamp:stamp,keyboardOutline:outlineMatches)
         if let issue=windowIssue(frame,pid:pid,session:session) { return issue }
         return .ok(frame)
     }
@@ -363,10 +407,11 @@ enum LiveSearchVisual {
               board.string(forType:.string)==query else { return fallback("授权、前台窗口或剪贴板无法核验","permissions, front window or clipboard unverified") }
         let clipboard=board.changeCount
         func clipboardUnchanged()->Bool { board.changeCount==clipboard && board.string(forType:.string)==query }
-        // On ACKARY's actual Serato 4.0.0 Mac, Ctrl-F immediately selected
-        // All and focused/selected the existing query; Cmd-F did not.
-        // Send only this non-destructive shortcut to the verified owner.
-        // Do not paste until its unique focused widget has been observed.
+        // Ctrl-F is confirmed on this exact Serato 4.0.0 Mac to focus
+        // and select the global search query. Passive baseline capture is
+        // useful for an empty edit's newly visible insertion caret.
+        let baseline=(await captureRaw(pid,session:session)).0
+        var keyboardFailure:Capture?
         if let running=LiveAX.runningSerato(),running.session==session,
            running.app.processIdentifier==pid,LiveAX.hasOwnedMainWindow(running),
            let down=CGEvent(keyboardEventSource:nil,virtualKey:3,keyDown:true),
@@ -374,31 +419,62 @@ enum LiveSearchVisual {
            LiveAX.searchWindowStillVerified(pid:pid,session:session),clipboardUnchanged() {
             down.flags = .maskControl;up.flags = .maskControl
             down.postToPid(pid);up.postToPid(pid)
-            try? await Task.sleep(nanoseconds:160_000_000)
-            for _ in 0..<2 {
-                let captureResult=await capture(pid,session:session,keyboardFocused:true)
-                if let focused=captureResult.frame,clipboardUnchanged() {
-                    let local=CGPoint(x:focused.field.input.midX,y:focused.field.input.midY)
-                    if let point=target(focused,local,pid:pid,session:session),
-                       key(9,frame:focused,pid:pid,session:session,point:point) {
-                        // Never retry a possibly successful paste. Read the
-                        // specific query afterwards only for confirmation.
-                        try? await Task.sleep(nanoseconds:350_000_000)
-                        if let next=(await capture(pid,session:session,keyboardFocused:true)).frame,
-                           sameToolbar(focused,next),
-                           let cropped=next.image.cropping(to:next.field.input.integral) {
-                            let req=VNRecognizeTextRequest();req.recognitionLevel = .accurate
-                            req.usesLanguageCorrection=false
-                            if (try? VNImageRequestHandler(cgImage:cropped,options:[:]).perform([req])) != nil {
-                                let actual=(req.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:" ")
-                                if LiveAX.normalize(actual)==LiveAX.normalize(query) {
-                                    return "已复制并搜索完整歌名和艺人 / Copied and searched full title and artist"
+            try? await Task.sleep(nanoseconds:130_000_000)
+            var lastFrame:Frame?
+            var previousFocus:Frame?
+            for _ in 0..<3 {
+                let captureResult=await capture(pid,session:session,reference:lastFrame?.field,keyboardFocused:true)
+                if let focused=captureResult.frame {
+                    lastFrame=focused
+                    // Scope, actual edit geometry and focus are separate.
+                    // No paste solely because Ctrl-F was sent or a blue
+                    // badge appeared. A real rectangular text selection or
+                    // newly visible insertion caret must be in this edit.
+                    if focused.scope == .selected,clipboardUnchanged(),
+                       let pixels=Pixels(focused.image,rect:focused.field.input) {
+                        let selected=pixels.selection(glyph:focused.field.glyphHeight)
+                        let priorRaw=baseline.flatMap { $0.matches(focused) ? Pixels($0.image,rect:focused.field.input) : nil }
+                        let priorFresh=previousFocus.flatMap { sameToolbar($0,focused) ? Pixels($0.image,rect:focused.field.input) : nil }
+                        let caretFromRaw=priorRaw.map { pixels.newCaret(from:$0,glyph:focused.field.glyphHeight) } ?? false
+                        let caretFromFresh=priorFresh.map { pixels.newCaret(from:$0,glyph:focused.field.glyphHeight) } ?? false
+                        let visibleCaret=focused.keyboardOutline && focused.field.placeholder==nil &&
+                            SearchVisualEvidence.visibleCaret(width:pixels.width,height:pixels.height,rgba:pixels.bytes,glyphHeight:focused.field.glyphHeight)
+                        // Unchanged existing selection can be inactive. A
+                        // freshly observed focused outline or changed
+                        // selection appearance is mandatory before paste.
+                        let selectionChanged=(priorRaw.map { pixels.changed(from:$0) } ?? false) ||
+                            (priorFresh.map { pixels.changed(from:$0) } ?? false)
+                        let verifiedSelection=selected && (focused.keyboardOutline || selectionChanged)
+                        if verifiedSelection || caretFromRaw || caretFromFresh || visibleCaret {
+                            let local=CGPoint(x:focused.field.input.minX+focused.field.glyphHeight*0.55,
+                                              y:focused.field.input.midY)
+                            if let point=target(focused,local,pid:pid,session:session),
+                               key(9,frame:focused,pid:pid,session:session,point:point) {
+                                // Never retry a potentially successful paste.
+                                try? await Task.sleep(nanoseconds:350_000_000)
+                                if let next=(await capture(pid,session:session,reference:focused.field,keyboardFocused:true)).frame,
+                                   sameToolbar(focused,next),
+                                   let cropped=next.image.cropping(to:focused.field.input.integral) {
+                                    let req=VNRecognizeTextRequest();req.recognitionLevel = .accurate
+                                    req.recognitionLanguages=["en-US","zh-Hans"];req.usesLanguageCorrection=false
+                                    if (try? VNImageRequestHandler(cgImage:cropped,options:[:]).perform([req])) != nil {
+                                        let actual=(req.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:" ")
+                                        if LiveAX.normalize(actual)==LiveAX.normalize(query) {
+                                            return "已复制并搜索完整歌名和艺人 / Copied and searched full title and artist"
+                                        }
+                                    }
                                 }
+                                return "已尝试粘贴到核验过的全部搜索框，歌名与艺人尚未完整验证 / Paste attempted in verified All search; query not fully verified"
                             }
+                            keyboardFailure = .fail("Ctrl-F 后目标窗口被遮挡或变化","Ctrl-F target window obstructed or changed")
+                        } else {
+                            keyboardFailure = .fail("Ctrl-F 后全部已选，但搜索框未显示文字选择或新光标","Ctrl-F All selected, but text selection or new caret not visible")
                         }
-                        return "已粘贴至已核验的全部搜索框；请查看结果 / Pasted into verified All search; check results"
+                    } else {
+                        keyboardFailure = .fail("Ctrl-F 后全部搜索范围未确认","Ctrl-F All scope unverified")
                     }
-                }
+                    previousFocus=focused
+                } else { keyboardFailure=captureResult }
                 try? await Task.sleep(nanoseconds:100_000_000)
             }
         }
@@ -407,7 +483,10 @@ enum LiveSearchVisual {
         var initial=await capture(pid,session:session)
         // At most one fresh retry for a transient stale image, before any events.
         if initial.frame==nil,initial.en=="search image stale" { initial=await capture(pid,session:session) }
-        guard var frame=initial.frame else { return fallback(initial.zh,initial.en) }
+        guard var frame=initial.frame else {
+            if let keyboardFailure { return fallback(keyboardFailure.zh,keyboardFailure.en) }
+            return fallback(initial.zh,initial.en)
+        }
         guard clipboardUnchanged() else { return fallback("剪贴板已变化","clipboard changed") }
         if frame.scope == .outlined {
             let p=CGPoint(x:frame.field.all.midX,y:frame.field.all.midY)
@@ -419,7 +498,10 @@ enum LiveSearchVisual {
             else { return fallback("未确认全部搜索范围","All scope unverified") }
             frame=selected
         }
-        guard frame.scope == .selected else { return fallback("未确认全部搜索范围","All scope unverified") }
+        guard frame.scope == .selected else {
+            if let keyboardFailure { return fallback(keyboardFailure.zh,keyboardFailure.en) }
+            return fallback("未确认全部搜索范围","All scope unverified")
+        }
         // A double click near the start of the dynamically located edit can
         // select an existing word. For an empty edit prove the caret instead.
         // Keep a single original input crop across focus/selection captures.

@@ -102,6 +102,136 @@ public enum LiveMixerGeometry {
     }
 }
 
+/// Position clocks are independent of the appearance or paint of the
+/// platter and Play button. In DVS REL/ABS the physical deck can advance
+/// while the software Play glyph stays dark. Two actual stacked clocks
+/// locate a track; only consistent complementary motion confirms playback.
+public enum LiveTrackClockEvidence {
+    public struct Token:Equatable,Sendable {
+        public let seconds:Double
+        public let rect:CGRect // normalized Vision coordinates (bottom origin)
+        public init(seconds:Double,rect:CGRect) { self.seconds=seconds;self.rect=rect }
+    }
+    public struct Pair:Equatable,Sendable {
+        public let elapsed:Double
+        public let remaining:Double
+        public let bounds:CGRect
+        public var x:Double { Double(bounds.midX) }
+        public var y:Double { Double(bounds.midY) }
+    }
+    public struct Sample:Equatable,Sendable {
+        public let identity:String
+        public let pair:Pair
+        public let wallTime:Double
+        public init(identity:String,pair:Pair,wallTime:Double) {
+            self.identity=identity;self.pair=pair;self.wallTime=wallTime
+        }
+    }
+    /// Reject letterboxing/distortion. Size is in screen points versus
+    /// actual image pixels, not a guessed constant Retina multiplier.
+    public static func captureGeometry(points:CGSize,pixels:CGSize)->Bool {
+        guard points.width>=500,points.height>=300,pixels.width>=500,pixels.height>=300 else { return false }
+        let sx=Double(pixels.width/points.width),sy=Double(pixels.height/points.height)
+        return sx.isFinite && sy.isFinite && (0.5...3).contains(sx) &&
+            (0.5...3).contains(sy) && abs(sx-sy)<=max(sx,sy)*0.025
+    }
+    public static func locate(_ tokens:[Token],deck:Int,previous:CGRect?=nil)->Pair? {
+        guard deck==1 || deck==2 else { return nil }
+        let x:ClosedRange<Double>=deck==1 ? 0.20...0.48 : 0.52...0.80
+        let valid=tokens.filter { t in
+            t.seconds.isFinite && abs(t.seconds)<7200 && x.contains(Double(t.rect.midX)) &&
+            (0.61...0.88).contains(Double(t.rect.midY)) &&
+            (0.005...0.038).contains(Double(t.rect.height)) &&
+            (0.015...0.13).contains(Double(t.rect.width))
+        }
+        var candidates:[Pair]=[]
+        for elapsed in valid where elapsed.seconds>=0 {
+            for remaining in valid where remaining.rect.midY<elapsed.rect.midY {
+                let dy=Double(elapsed.rect.midY-remaining.rect.midY)
+                guard (0.010...0.049).contains(dy),
+                      abs(elapsed.rect.midX-remaining.rect.midX)<=0.017,
+                      abs(elapsed.rect.height-remaining.rect.height)<=0.013,
+                      elapsed.seconds+abs(remaining.seconds)>6 else { continue }
+                let bounds=elapsed.rect.union(remaining.rect)
+                if let previous {
+                    guard abs(bounds.midX-previous.midX)<=0.020,
+                          abs(bounds.midY-previous.midY)<=0.022 else { continue }
+                }
+                let pair=Pair(elapsed:elapsed.seconds,remaining:abs(remaining.seconds),bounds:bounds)
+                if !candidates.contains(pair) { candidates.append(pair) }
+            }
+        }
+        return candidates.count==1 ? candidates[0] : nil
+    }
+    /// Serato can show elapsed over track end and a literal "--:--.-"
+    /// remaining placeholder. It corroborates clock geometry only, never
+    /// a stopped/quiet state. NaN is reserved for a positively OCR-read
+    /// placeholder rather than an arbitrary missing timestamp.
+    public static func placeholderBounds(_ tokens:[Token],deck:Int)->CGRect? {
+        guard deck==1 || deck==2 else { return nil }
+        let x:ClosedRange<Double>=deck==1 ? 0.20...0.48 : 0.52...0.80
+        let valid=tokens.filter {
+            x.contains(Double($0.rect.midX)) && (0.61...0.88).contains(Double($0.rect.midY)) &&
+            (0.005...0.038).contains(Double($0.rect.height)) && (0.015...0.13).contains(Double($0.rect.width))
+        }
+        var candidates:[CGRect]=[]
+        for e in valid where e.seconds.isFinite && e.seconds>=0 && e.seconds<7200 {
+            for p in valid where p.seconds.isNaN {
+                let dy=Double(e.rect.midY-p.rect.midY)
+                guard (0.010...0.049).contains(dy),abs(e.rect.midX-p.rect.midX)<=0.017,
+                      abs(e.rect.height-p.rect.height)<=0.013 else { continue }
+                let bounds=e.rect.union(p.rect)
+                if !candidates.contains(bounds) { candidates.append(bounds) }
+            }
+        }
+        return candidates.count==1 ? candidates[0] : nil
+    }
+    public static func compatible(_ left:CGRect,_ right:CGRect)->Bool {
+        abs(Double(left.midX+right.midX)-1)<=0.075 && abs(left.midY-right.midY)<=0.035
+    }
+    public static func mode(left:CGRect,right:CGRect)->LiveVisualLayout? {
+        guard compatible(left,right) else { return nil }
+        let ranked=LiveVisualLayout.allCases.map { m in
+            let l=m.platterCenter(syncX:m.syncCenters.left,number:1)
+            let r=m.platterCenter(syncX:m.syncCenters.right,number:2)
+            return (m,abs(Double(left.midX)-l)+abs(Double(right.midX)-r))
+        }.sorted{$0.1<$1.1}
+        guard ranked[0].1<0.085,ranked[1].1-ranked[0].1>0.025 else { return nil }
+        return ranked[0].0
+    }
+    public static func compatible(_ left:Pair,_ right:Pair)->Bool {
+        compatible(left.bounds,right.bounds)
+    }
+    public static func mode(left:Pair,right:Pair)->LiveVisualLayout? {
+        mode(left:left.bounds,right:right.bounds)
+    }
+    public static func transport(_ samples:[Sample],signal:LiveChannelSignal,
+                                 otherFrameMoving:Bool=false)->LiveVisualTransport {
+        let count=signal == .present ? 2 : 3
+        guard samples.count>=count else { return .unknown }
+        let recent=Array(samples.suffix(count))
+        guard let first=recent.first,!first.identity.isEmpty,
+              recent.allSatisfy({$0.identity==first.identity && $0.wallTime.isFinite &&
+                    abs($0.pair.x-first.pair.x)<=0.022 && abs($0.pair.y-first.pair.y)<=0.024}) else { return .unknown }
+        let steps=zip(recent,recent.dropFirst()).map { a,b in
+            (b.wallTime-a.wallTime,b.pair.elapsed-a.pair.elapsed,a.pair.remaining-b.pair.remaining)
+        }
+        guard steps.allSatisfy({(0.65...4.5).contains($0.0)}) else { return .unknown }
+        let moving=steps.allSatisfy { dt,elapsed,remaining in
+            (0.48...1.68).contains(elapsed/dt) &&
+            (0.48...1.68).contains(remaining/dt) &&
+            abs(elapsed-remaining)<=0.45
+        }
+        if moving { return .playing }
+        // Static capture alone is not a stopped deck: require three
+        // coherent frames, plus a quiet positively identified meter or
+        // an independently advancing opposite deck in those fresh frames.
+        if recent.count>=3,(signal == .quiet || otherFrameMoving),
+           steps.allSatisfy({abs($0.1)<=0.16 && abs($0.2)<=0.16}) { return .stopped }
+        return .unknown
+    }
+}
+
 public enum LivePlaybackEvidence {
     public static func output(_ samples:[LiveMixerSample])->LiveVisualOutput {
         guard samples.count>=3 else { return .unknown }
@@ -531,7 +661,8 @@ public struct LiveReferenceTracker: Sendable {
         // If output/fader visibility is unavailable, only positively stopped
         // or ejected former transport permits a conservative handoff. This
         // choice is explicitly labeled playing rather than audible.
-        let transportHandoff=candidate.transport == .playing && (opposite.emptyVerified || opposite.transport == .stopped)
+        let transportHandoff=candidate.transport == .playing &&
+            (opposite.emptyVerified || opposite.transport == .stopped || opposite.channelSignal == .quiet)
         guard outputHandoff || transportHandoff else { return nil }
         selected=next;return next
     }

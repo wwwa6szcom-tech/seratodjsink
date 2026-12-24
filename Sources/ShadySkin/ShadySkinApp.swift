@@ -26,7 +26,6 @@ struct StudioView: View {
     @ObservedObject var model: StudioModel
     @StateObject private var flowLauncher = FlowLauncher()
     @StateObject private var nativeSkin = NativeSkinController()
-    @StateObject private var visualSkin = VisualSkinOverlayController()
     @AppStorage("englishLanguage") private var english = false
     @AppStorage("DJNB.interface.dark") private var darkInterface = false
     @State private var draft = SeratoSkinDraft()
@@ -48,7 +47,7 @@ struct StudioView: View {
             case .home:
                 home
             case .skin:
-                NativeSkinPanel(english: english, draft: $draft, controller: nativeSkin, visual:visualSkin)
+                NativeSkinPanel(english: english, draft: $draft, controller: nativeSkin)
             case .flow:
                 FlowModuleView(launcher: flowLauncher, english: english, onBack: { page = previousFlowPage })
             case .settings:
@@ -62,16 +61,6 @@ struct StudioView: View {
         .task { refreshInstalledVersion(); nativeSkin.autoInspect(); flowLauncher.live.setLanguage(english); await flowLauncher.bootstrap() }
         .sheet(isPresented:$flowLauncher.librarySheet) { LibraryConsentView(launcher:flowLauncher,english:english) }
         .onChange(of: english) { value in flowLauncher.live.setLanguage(value) }
-        .onReceive(NotificationCenter.default.publisher(for:.visualSkinSearchWillBegin)) { _ in
-            visualSkin.searchSuspended(true)
-        }
-        .onReceive(NotificationCenter.default.publisher(for:.visualSkinSearchDidEnd)) { _ in
-            visualSkin.searchSuspended(false)
-        }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didActivateApplicationNotification)) { _ in
-            visualSkin.frontChanged()
-        }
-
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { note in
             refreshInstalledVersion()
             nativeSkin.applicationChanged(note)
@@ -115,12 +104,6 @@ struct StudioView: View {
             Divider().frame(height: 22)
             navTab(t("AI 推荐", "AI picks"), .flow)
             Spacer(minLength: 2)
-            if visualSkin.enabled {
-                Button { visualSkin.stop() } label: {
-                    Label(t("关闭视觉换肤","Close visual skin"),systemImage:"eye.slash")
-                        .font(.caption)
-                }.buttonStyle(.bordered)
-            }
             Text("by：ACKARY")
                 .font(.system(size: 12, weight: .medium))
                 .tracking(1)
@@ -192,7 +175,7 @@ struct StudioView: View {
     private var skinCard: some View {
         VStack(alignment: .leading, spacing: 13) {
             cardTitle(t("换肤工作室", "Skin studio"), icon: "paintbrush.fill",
-                      subtitle: t("原始布局预览、全幅壁纸、分区强度与独立主题色。", "Original layout, full wallpaper, region strength and independent theme color."))
+                      subtitle: t("检查本机图片兼容性；预览壁纸、唱盘与主题色。", "Check local image compatibility; preview wallpaper, platters and accent colors."))
             HStack(alignment: .top, spacing: 11) {
                 StudioPreview(draft: draft, customized: false, sampleLibrary: false, english: english)
                     .frame(maxWidth: .infinity)
@@ -210,7 +193,7 @@ struct StudioView: View {
                     Label(t("分区强度", "Strength"), systemImage: "slider.horizontal.3").font(.caption)
                     strengthSummary(t("演出区", "Performance"), value: draft.performanceStrength)
                     strengthSummary(t("曲库区", "Library"), value: draft.libraryStrength)
-                    Text(t("独立主题色", "Theme color")).font(.caption)
+                    Text(t("主题色预览", "Accent preview")).font(.caption)
                     HStack(spacing: 5) {
                         ForEach(["#007EBC", "#A341FF", "#EF1744", "#FF9C1B", "#25BA56"], id: \.self) { value in
                             RoundedRectangle(cornerRadius: 3).fill(Color(themeHex: value)).frame(width: 19, height: 17)
@@ -223,7 +206,7 @@ struct StudioView: View {
                     }
                 }.frame(width: 124)
             }
-            Text(t("设计预览，不是实时窗口。原生兼容能力以实际检测为准。", "Design preview, not live. Native capabilities depend on inspection."))
+            Text(t("仅设计预览，不是 Serato 实际界面。只有检测允许的图片可以原生替换。", "Design preview, not the Serato window. Only images allowed by inspection can be replaced natively."))
                 .font(.caption2).foregroundStyle(.secondary)
             Button { navigate(to: .skin) } label: {
                 Label(t("开始设计", "Start designing"), systemImage: "paintbrush")

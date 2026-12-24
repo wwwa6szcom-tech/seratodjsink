@@ -297,8 +297,6 @@ struct NativeSkinPanel: View {
     let english: Bool
     @Binding var draft: SeratoSkinDraft
     @ObservedObject var controller: NativeSkinController
-    @ObservedObject var visual:VisualSkinOverlayController
-    @State private var visualThemeEnabled=true
     @State private var pending: NativeSkinAction?
     @State private var confirmation = false
     @State private var detailsExpanded = false
@@ -369,7 +367,6 @@ struct NativeSkinPanel: View {
             Button(t("取消", "Cancel"), role: .cancel) { pending = nil }
             Button(t("确认", "Confirm")) {
                 if let action = pending {
-                    if action.changesDisplay && visual.enabled { visual.stop() }
                     controller.execute(action)
                 }
                 pending = nil
@@ -394,49 +391,9 @@ struct NativeSkinPanel: View {
                                isOn: $exampleTracks).toggleStyle(.checkbox).font(.caption)
                     }
                 }
-                visualOverlayPanel
                 compatibilityPanel
             }.padding(16)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private var visualOverlayPanel: some View {
-        VStack(alignment:.leading,spacing:9) {
-            HStack(spacing:8) {
-                Label(t("视觉换肤 · 测试版","Visual skin · beta"),systemImage:"square.on.square")
-                    .font(.headline)
-                Spacer()
-                Text(visual.enabled ? t("已开启","Enabled") : t("未开启","Off"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(visual.enabled ? Color.green:Color.secondary)
-            }
-            Text(t("独立叠加、鼠标穿透，不改动 Serato 文件。","Independent click-through overlay; no Serato files changed."))
-                .font(.caption).foregroundStyle(.secondary)
-            Toggle(t("视觉主题调色（保护 Cue / 波形标记）","Visual accent (protect cues and waveform)"),
-                   isOn:$visualThemeEnabled).toggleStyle(.checkbox).font(.caption)
-            HStack(spacing:8) {
-                Button {
-                    customized=true
-                    visual.apply(draft,theme:visualThemeEnabled)
-                } label:{
-                    Label(visual.enabled ? t("更新视觉换肤","Update visual skin") : t("应用视觉换肤","Apply visual skin"),
-                          systemImage:"paintbrush")
-                }.buttonStyle(.borderedProminent).tint(red)
-                    .disabled(!draft.hasArtwork && !(visualThemeEnabled && draft.changedAccent))
-                Button {
-                    visual.stop()
-                } label:{
-                    Label(t("关闭并还原","Turn off / restore"),systemImage:"arrow.counterclockwise")
-                }.buttonStyle(.bordered).disabled(!visual.enabled)
-                if !visual.enabled {
-                    Button(t("屏幕授权","Screen permission")) { visual.requestPermission() }
-                        .buttonStyle(.bordered)
-                }
-            }
-            Text(english ? (visual.status.components(separatedBy:" / ").last ?? visual.status) : (visual.status.components(separatedBy:" / ").first ?? visual.status))
-                .font(.caption)
-                .foregroundStyle(visual.enabled ? Color.secondary:Color.orange)
-        }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:8))
     }
 
     private var customization: some View {
@@ -480,10 +437,10 @@ struct NativeSkinPanel: View {
                 Text(t("左右均用右图", "Use right for both")).tag(SharedPlatter.right)
             }.labelsHidden()
             .disabled(!canPlatter)
-            Text(t("视觉模式可尝试左右独立外圈；原生模式仅共用。", "Visual beta supports separate outer rings; native uses shared art."))
+            Text(t("左右独立仅设计预览。原生共用唱盘仍需实机验证。", "Separate platters are preview only. Shared native artwork still requires live verification."))
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
-            Button(t("重置视觉草稿", "Reset visual draft")) {
+            Button(t("重置预览草稿", "Reset preview draft")) {
                 draft = SeratoSkinDraft()
                 sharedPlatter = .left
                 customized = false
@@ -498,7 +455,7 @@ struct NativeSkinPanel: View {
 
     private var themeColors: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(t("独立主题颜色", "Independent theme color")).font(.headline)
+            Text(t("主题颜色（仅预览）", "Accent color (preview only)")).font(.headline)
             let palette = [SeratoSkinDraft.originalAccent, "#A341FF", "#18BCD3", "#FF408A", "#F31546", "#F67824", "#FACA18", "#25BA56"]
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 6) {
                 ForEach(palette, id: \.self) { hex in
@@ -531,14 +488,14 @@ struct NativeSkinPanel: View {
                 RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 29, height: 11)
                 Text(t("按钮、标题、选中条", "Button/title/row")).font(.caption2).lineLimit(1)
             }
-            Text(t("视觉模式可尝试调色；原生主题色暂不可用。", "Visual beta accent available; native accent unavailable."))
+            Text(t("原生主题色暂不可用，不会将此颜色写入 Serato。", "Native accent unavailable; this color is not written to Serato."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var platterTextColors: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(t("唱盘中心文字颜色", "Platter center text color")).font(.headline)
+            Text(t("唱盘文字（仅预览）", "Platter text (preview only)")).font(.headline)
             Toggle(t("跟随主题色", "Follow theme color"), isOn: Binding(
                 get: { draft.platterTextHex == nil },
                 set: { follows in
@@ -680,7 +637,7 @@ struct NativeSkinPanel: View {
             return t("请退出 Serato 和其他换肤工具。", "Quit Serato and other skin tools.")
         }
         if controller.stockVerified {
-            return t("当前是官方原始皮肤，独立初始化尚不可用。", "Stock skin confirmed; independent setup is unavailable.")
+            return t("检测到本机原始状态；无法直接初始化换肤。", "Local stock state detected; direct skin setup unavailable.")
         }
         if controller.report?.profilePending == true || controller.report?.pending == true {
             return t("上次换肤中断，需要恢复。", "Previous operation was interrupted.")
@@ -690,9 +647,13 @@ struct NativeSkinPanel: View {
         }
         if let code = controller.report?.diagnosisCode, code != "ready" { return diagnosisLabel(code) }
         if controller.prepared {
-            return t("原生主题色、唱盘文字和独立图案尚不可用。", "Native accent, platter text and independent artwork unavailable.")
+            return t("未找到可安全替换的图片。", "No safely replaceable images detected.")
         }
         return t("当前布局未验证。", "Current native layout is unverified.")
+    }
+
+    private var nativeImagesAvailable: Bool {
+        !controller.busy && !controller.blocked && (canBackground || canPlatter)
     }
 
     private var compatibilityPanel: some View {
@@ -702,26 +663,28 @@ struct NativeSkinPanel: View {
                     ProgressView().controlSize(.small)
                     Text(t("正在检测…", "Checking…")).font(.subheadline.weight(.semibold))
                 } else {
-                    Label(controller.skinCompleteAvailable && !controller.blocked ? t("可用", "Available") : t("不可用", "Unavailable"),
-                          systemImage: controller.skinCompleteAvailable && !controller.blocked ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    Label(nativeImagesAvailable ? t("原生图片替换可用", "Native image replacement available") : t("原生图片替换不可用", "Native image replacement unavailable"),
+                          systemImage: nativeImagesAvailable ? "checkmark.circle.fill" : "exclamationmark.circle")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(controller.skinCompleteAvailable && !controller.blocked ? Color.green : Color.orange)
+                        .foregroundStyle(nativeImagesAvailable ? Color.green : Color.orange)
                 }
                 Spacer()
                 if let version = controller.report?.version, !version.isEmpty { Text("Serato \(version)").font(.caption).foregroundStyle(.secondary) }
             }
-            if !controller.busy && (!controller.skinCompleteAvailable || controller.blocked) {
+            if !controller.busy && (!nativeImagesAvailable || controller.error != nil) {
                 Text(shortFailureReason).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if controller.prepared {
                 HStack(spacing: 14) {
-                    capability(t("背景", "Background"), canBackground)
-                    capability(t("共用转盘", "Shared platter"), canPlatter)
+                    capability(t("背景", "Background"), nativeImagesAvailable && canBackground)
+                    capability(t("实验性共用唱盘", "Experimental shared platter"), nativeImagesAvailable && canPlatter)
                 }
             }
-            if controller.restartPending {
-                Text(t("请重新打开 Serato 检查显示。", "Reopen Serato to verify the result."))
+            Text(t("主题色、唱盘文字和左右独立图案仅为设计预览，不会原生替换。", "Accent, platter readouts and separate platter art are preview only."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if controller.restartPending && controller.error == nil {
+                Text(t("请重新打开 Serato 亲自确认上次图片操作的显示结果；未确认前不视为换肤成功。", "Reopen Serato and visually confirm the last image operation. Display success is not yet verified."))
                     .font(.caption).foregroundStyle(.orange)
             }
             DisclosureGroup(t("详情", "Details"), isExpanded: $detailsExpanded) {
@@ -768,11 +731,15 @@ struct NativeSkinPanel: View {
     private var bottomBar: some View {
         HStack(spacing: 12) {
             if controller.stockVerified {
-                Label(t("原始皮肤", "Stock skin"), systemImage: "checkmark.shield")
+                Label(t("本机原始状态", "Local stock state"), systemImage: "checkmark.shield")
                     .font(.caption).foregroundStyle(.secondary)
             } else if controller.report?.backupComplete == true {
-                Label(t("图片已备份", "Images backed up"), systemImage: "checkmark.shield")
+                Label(t("已核验图片备份", "Verified image backups"), systemImage: "checkmark.shield")
                     .font(.caption).foregroundStyle(.green)
+            }
+            if controller.report?.backupComplete != true {
+                Text(t("替换前自动备份", "Automatic backup before replacement"))
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)
             Button {
@@ -784,7 +751,7 @@ struct NativeSkinPanel: View {
             Button {
                 confirm(.apply(background: eligibleBackground, upper: draft.performanceStrength, lower: draft.libraryStrength,
                                width: controller.report?.width, height: controller.report?.height, platter: eligiblePlatter))
-            } label: { Text(controller.skinCompleteAvailable ? t("应用皮肤", "Apply skin") : t("应用可用图片", "Apply available images")).fontWeight(.semibold).padding(.horizontal, 9) }
+            } label: { Text(t("替换可用图片", "Replace available images")).fontWeight(.semibold).padding(.horizontal, 9) }
                 .buttonStyle(.borderedProminent).tint(red).disabled(!canApply)
         }.padding(12).background(panel)
     }
