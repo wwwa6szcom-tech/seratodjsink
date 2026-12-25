@@ -836,8 +836,11 @@ public struct LiveReferenceTracker: Sendable {
         if players.count==1,let candidate=players.first,let next=transportChoice(candidate),
            let other=opposite(candidate) {
             let outputHandoff=candidate.output == .audible && distinctlyClosed(other)
-            let transportHandoff=candidate.transport == .playing &&
-                (distinctlyClosed(other) || (other.channelSignal == .quiet && other.output != .audible))
+            // A closed output route is not evidence that the new deck is
+            // audible. If the opposite transport still runs and its meter is
+            // not known quiet, require the candidate's verified output route.
+            let transportHandoff=candidate.transport == .playing && other.output != .audible &&
+                (other.emptyVerified || other.transport == .stopped || other.channelSignal == .quiet)
             if outputHandoff || transportHandoff { selected=next;return next }
         }
         // One failed frame is not a new deck, pause, or ejection. Keep the
