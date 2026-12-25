@@ -198,7 +198,7 @@ enum LiveWorker {
         _=result
     }
 
-    fileprivate static func query(_ deck: LiveDeck?, mode: LiveMode, avoidRepeats:Bool=true, residentToken:UInt64, currentSessionID:Int64?=nil, browseCategories:Bool=false, fast:Bool=false) throws -> LiveLibraryReport {
+    fileprivate static func query(_ deck: LiveDeck?, mode: LiveMode, avoidRepeats:Bool=true, residentToken:UInt64, currentSessionID:Int64?=nil, browseCategories:Bool=false, fast:Bool=false,recentRecommendationIDs:[String]=[]) throws -> LiveLibraryReport {
         var arguments=["--live-recommend"]
         if let deck {
             arguments += ["--title=\(deck.title)", "--artist=\(deck.artist)", "--mode=\(mode.rawValue)"]
@@ -212,6 +212,9 @@ enum LiveWorker {
             if browseCategories { arguments.append("--browse-categories") }
         }
         if fast { arguments.append("--no-history") }
+        if deck != nil,!recentRecommendationIDs.isEmpty {
+            arguments.append("--recent-recommendations="+recentRecommendationIDs.prefix(144).joined(separator:","))
+        }
         if !avoidRepeats { arguments.append("--include-played") }
         if let currentSessionID { arguments.append("--current-session-id=\(currentSessionID)") }
         if deck != nil || browseCategories {
@@ -277,6 +280,7 @@ final class LiveSessionModel: ObservableObject {
     @Published var showPlayedHistory=false
     private var lastReferenceReason:LiveReferenceTracker.Reason?
     private var liveDiagnosticTrace=LiveDiagnosticTrace()
+    private var recommendationMemory=LiveRecommendationMemory()
     // Identities are compared only in RAM; only counters leave this process.
     private var diagnosticIdentity:[Int:String]=[:]
     private var diagnosticRevision:[Int:Int]=[:]
@@ -794,7 +798,8 @@ final class LiveSessionModel: ObservableObject {
         // Expose the actual capture/control verification step rather than
         // masking unavailable window, calibration and sample diagnostics with
         // an indefinite generic waiting message.
-        return .init(decks:combined,status:allKnown ? "Deck 播放状态已确认，外接主输出未必可见 / Transport verified; mixer output may be unavailable" : evidence.status,capability:allKnown,session:database.session,
+        let allSignals=combined.allSatisfy{$0.isEmptyVerified || $0.channelSignal != .unknown}
+        return .init(decks:combined,status:allKnown ? "Deck 播放状态已确认，外接主输出未必可见 / Transport verified; mixer output may be unavailable" : evidence.status,capability:allKnown || allSignals,session:database.session,
                      databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
     }
 
@@ -829,6 +834,7 @@ final class LiveSessionModel: ObservableObject {
         playedTracks=[];sessionRecordedCount=nil;playedHistoryState=nil;lastHistoryTrack=nil
         previousDeck=nil;previousDeckGenre=nil;lastReferenceReason=nil
         lastConfirmedAutomaticDeck=nil;lastConfirmedAutomaticGenre=nil
+        recommendationMemory.reset()
     }
 
     func selectReferenceDeck(_ number:Int?) {
@@ -1069,6 +1075,8 @@ final class LiveSessionModel: ObservableObject {
         let browseCategories=deck==nil && (browsesWithoutDeck || showPlayedHistory)
         let residentToken=LiveRecommendationProcess.shared.lifecycleToken()
         let identityAtRequest=latestIdentity
+        let exposureKey=deck?.displayIdentity
+        let recentRecommendationIDs=exposureKey.map { recommendationMemory.recentIDs(excluding:$0) } ?? []
         let quickMarker=sessionToken ?? "unverified-session"
         let quick=deck != nil && selectedCategory == .ai && matches.isEmpty && quickSessionMarker != quickMarker
         if quick { quickSessionMarker=quickMarker }
@@ -1079,11 +1087,12 @@ final class LiveSessionModel: ObservableObject {
             // On the first playing deck, surface verified content matches
             // without waiting for past-session history joins. The full pass
             // below retains the usual history and anti-repeat policy.
-            if quick,let preview=try? LiveWorker.query(deck,mode:currentMode,avoidRepeats:currentAvoidRepeats,residentToken:residentToken,currentSessionID:currentSessionID,fast:true),preview.ok,!preview.matches.isEmpty {
+            if quick,let preview=try? LiveWorker.query(deck,mode:currentMode,avoidRepeats:currentAvoidRepeats,residentToken:residentToken,currentSessionID:currentSessionID,fast:true,recentRecommendationIDs:recentRecommendationIDs),preview.ok,!preview.matches.isEmpty {
                 Task { @MainActor in
                     guard let self,self.queryGeneration==token,self.latestIdentity==identityAtRequest,
                           self.referenceDeck != nil,!self.referenceStale,!self.preparationRunning else { return }
                     self.matches=preview.matches
+                    if let exposureKey { self.recommendationMemory.remember(reference:exposureKey,ids:preview.matches.map(\.id)) }
                     self.referenceGenre=preview.reference
                     self.libraryCount=preview.count
                     self.audioCount=preview.audioCount
@@ -1091,7 +1100,7 @@ final class LiveSessionModel: ObservableObject {
                     self.recommendationStatus="初步曲风匹配已完成 · 正在核验历史 / Initial style matches; checking history"
                 }
             }
-            let result=Result { try LiveWorker.query(deck,mode:currentMode,avoidRepeats:currentAvoidRepeats,residentToken:residentToken,currentSessionID:currentSessionID,browseCategories:browseCategories) }
+            let result=Result { try LiveWorker.query(deck,mode:currentMode,avoidRepeats:currentAvoidRepeats,residentToken:residentToken,currentSessionID:currentSessionID,browseCategories:browseCategories,recentRecommendationIDs:recentRecommendationIDs) }
             Task { @MainActor in
                 guard let self else { return }
                 self.queryInFlight=false
@@ -1112,6 +1121,7 @@ final class LiveSessionModel: ObservableObject {
                         // Status-only output cannot populate a live list.
                         if deck != nil, self.latestIdentity==identityAtRequest, self.referenceDeck != nil,!self.referenceStale {
                             self.matches=report.ok ? report.matches : []
+                            if report.ok,let exposureKey { self.recommendationMemory.remember(reference:exposureKey,ids:report.matches.map(\.id)) }
                             self.referenceGenre=report.ok ? report.reference : nil
                             if self.referenceDeck?.displayIdentity==self.lastConfirmedAutomaticDeck?.displayIdentity,
                                self.lastReferenceReason != .manual {

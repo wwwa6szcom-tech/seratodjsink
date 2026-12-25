@@ -111,6 +111,23 @@ public enum SearchVisualEvidence {
         return fields.count==1 ? fields[0] : nil
     }
 
+    /// Align the editable area to a separately measured focused rectangle.
+    /// Keep the OCR All badge and toolbar identity; do not replace it with
+    /// the keyboard-only candidate. On a real empty search the caret sits
+    /// just after the magnifier, sometimes left of the OCR-estimated input.
+    public static func alignFocusedInput(_ located:Field,_ outline:Field)->Field? {
+        let h=located.glyphHeight
+        guard h>=8,abs(located.all.midY-outline.all.midY)<=h,
+              abs(located.input.minX-outline.input.minX)<=h*1.7,
+              abs(located.input.midY-outline.input.midY)<=h,
+              abs(located.input.maxX-outline.input.maxX)<=h*2.2,
+              outline.input.minX>=located.badge.maxX+h*0.8,
+              outline.input.width>=h*3.5 else { return nil }
+        return .init(all:located.all,input:outline.input,badge:located.badge,
+                     placeholder:located.placeholder,glyphHeight:located.glyphHeight,
+                     icon:located.icon,editBoundary:located.editBoundary,anchored:located.anchored)
+    }
+
     /// The stock All badge changes from a bright rectangular outline over
     /// a dark interior to a solid themed fill. Require both horizontal and
     /// vertical border evidence for an unselected badge, not just pale text.
@@ -133,7 +150,7 @@ public enum SearchVisualEvidence {
         func vertical(_ cols:Range<Int>)->Bool {
             cols.contains { x in Double(innerY.filter { lit(x,$0) }.count)/Double(innerY.count)>0.70 }
         }
-        return horizontal(0..<dx) && horizontal((height-dy)..<height) &&
+        return horizontal(0..<dy) && horizontal((height-dy)..<height) &&
             vertical(0..<dx) && vertical((width-dx)..<width) ? .outlined : .unknown
     }
     /// Theme-independent badge evidence: derive a contrast mask relative to
@@ -229,7 +246,29 @@ public enum SearchVisualEvidence {
             // continuous interior rows prevent it from becoming a fill.
             let middleY=(t+max(2,hh/5))...max(t+max(2,hh/5),b-max(2,hh/5))
             let strongRows=middleY.filter { y in Double(xi.filter{matches(y*width+$0)}.count)/Double(xi.count)>=0.68 }.count
-            guard Double(strongRows)/Double(middleY.count)>=0.5 else { continue }
+            // Dense localized lettering can occupy most central rows even
+            // on a genuine solid badge (measured on a green custom theme).
+            // Independently check the actual fill in the four padding bands
+            // OUTSIDE the OCR ink, retaining full area/perimeter/exterior
+            // proof above. A thin empty outline cannot satisfy these bands.
+            func paintedBand(_ x0:Int,_ y0:Int,_ x1:Int,_ y1:Int)->Bool {
+                guard x1-x0+1>=2,y1-y0+1>=2 else { return false }
+                var count=0,total=0
+                for y in y0...y1 { for x in x0...x1 {
+                    total+=1
+                    if matches(y*width+x) { count+=1 }
+                }}
+                return Double(count)/Double(total)>=0.70
+            }
+            let il=l+2,ir=r-2,it=t+2,ib=b-2
+            let ax=Int(floor(label.minX)),ay=Int(floor(label.minY))
+            let ex=Int(ceil(label.maxX))-1,ey=Int(ceil(label.maxY))-1
+            let bands=[paintedBand(il,it,ax-2,ib),
+                       paintedBand(ex+2,it,ir,ib),
+                       paintedBand(il,it,ir,ay-2),
+                       paintedBand(il,ey+2,ir,ib)]
+            guard Double(strongRows)/Double(middleY.count)>=0.5 ||
+                  bands.filter({$0}).count>=3 else { continue }
             let rect=CGRect(x:CGFloat(l),y:CGFloat(t),width:CGFloat(w),height:CGFloat(hh))
             if !found.contains(where:{abs($0.midX-rect.midX)<=2 && abs($0.midY-rect.midY)<=2 && abs($0.width-rect.width)<=3 && abs($0.height-rect.height)<=3}) {
                 found.append(rect)

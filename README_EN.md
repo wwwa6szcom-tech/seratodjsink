@@ -1,4 +1,4 @@
-# DJ NB 0.3.12 · Feature Test · by: ACKARY
+# DJ NB 0.3.13 · Feature Test · by: ACKARY
 
 **0.3.11 hardware regression candidate:** improves reference selection and recommendation context after a real external-mixer session showed cue audition, looping, tempo changes, duplicate loads and genre segments. Actual external mixer output still needs hardware qualification. Independent native skin initialization is not implemented; existing guarded backups/restoration remain available.
 

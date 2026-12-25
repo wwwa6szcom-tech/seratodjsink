@@ -21,6 +21,27 @@ final class LivePlaybackEvidenceTests: XCTestCase {
         XCTAssertEqual(LivePlaybackEvidence.channelMeter(sample(active:true,segmented:false),width:w,height:h),.unknown)
     }
 
+    func testSubpixelMeterProbeFindsNarrowShiftedStereoGap() {
+        let w=32,h=112
+        let dark=LiveVisualRGB(14,19,17),dim=LiveVisualRGB(30,40,34),green=LiveVisualRGB(99,190,18)
+        // Synthetic displaced two-column signal, not a captured screenshot.
+        // The original 0.25%-spaced probes step over the narrow gap.
+        func sample(_ offset:Double,active:Bool)->[LiveVisualRGB] {
+            (0..<w*h).map { i in
+                let x=Double(i%w)+offset*32/0.018-1.5,y=i/w
+                guard ((4.0..<10.0).contains(x) || (21.0..<27.0).contains(x)),y%4<2 else { return dark }
+                return active && y>35 ? green : dim
+            }
+        }
+        func read(_ offset:Double,_ active:Bool)->LiveChannelSignal {
+            LivePlaybackEvidence.channelMeter(sample(offset,active:active),width:w,height:h)
+        }
+        XCTAssertEqual(LivePlaybackEvidence.meterConsensus([0,-0.0025,0.0025].map { read($0,true) }),.unknown)
+        XCTAssertEqual(LivePlaybackEvidence.meterConsensus(LivePlaybackEvidence.meterProbeOffsets.map { read($0,true) }),.present)
+        XCTAssertEqual(LivePlaybackEvidence.meterConsensus(LivePlaybackEvidence.meterProbeOffsets.map { read($0,false) }),.quiet)
+        XCTAssertEqual(LivePlaybackEvidence.meterConsensus([.quiet,.present]),.unknown)
+    }
+
     func testSignalHandoffWithoutStoppingTransport() {
         var tracker=LiveReferenceTracker()
         func obs(_ n:Int,_ signal:LiveChannelSignal,_ output:LiveVisualOutput = .unknown)->LiveReferenceTracker.Observation {

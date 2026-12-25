@@ -414,6 +414,17 @@ extension LivePlaybackEvidence {
     /// Two real parallel segmented meter columns, with a narrow dark gap
     /// and regular horizontal breaks. A cue pad or a waveform alone does not
     /// satisfy this shape. Signal requires multiple colored meter segments.
+    /// Probe subpixel-normalized offsets around the independently known
+    /// meter position. A narrow stereo gap can land between the old 0.25%
+    /// steps; on a measured 2880px extended layout the right meter was
+    /// 3.6px off-center. Validate each crop using the same segmented shape.
+    public static let meterProbeOffsets:[Double] = [0,-0.00125,0.00125,-0.0025,0.0025,-0.00375,0.00375]
+
+    public static func meterConsensus(_ values:[LiveChannelSignal])->LiveChannelSignal {
+        let present=values.contains(.present),quiet=values.contains(.quiet)
+        return present == quiet ? .unknown : present ? .present : .quiet
+    }
+
     public static func channelMeter(_ pixels:[LiveVisualRGB],width:Int,height:Int)->LiveChannelSignal {
         guard width>=20,height>=45,pixels.count==width*height else { return .unknown }
         func level(_ p:LiveVisualRGB)->Int { (p.r+p.g+p.b)/3 }

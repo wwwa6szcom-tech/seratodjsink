@@ -244,10 +244,24 @@ actor LiveVisionObserver {
         // Software-only playback uses the actual Play/Pause controls, not
         // a DVS platter-clock requirement. A direct visual reading is cheap
         // and independent of rotating/pointer-occluded clock text.
+        let softwareOnly=database.decks.contains(where:{$0.isLoadedVerified}) &&
+            database.decks.allSatisfy({$0.isEmptyVerified || ($0.isLoadedVerified && $0.offlineRecorded)})
+        // In the verified software-only session, measure the two actual
+        // segmented channel meters FIRST. Do not require platen OCR or
+        // Play/SYNC localization to corroborate independently proven signal.
+        // A single unique layout and independent consecutive readings are
+        // still necessary. Never claim a physical mixer route from meters.
+        let softwareMeters=softwareOnly ? channelSignals(database,wallTime:wallTime,softwareOnly:true) : nil
+        if let rows=softwareMeters,rows.allSatisfy({$0.isEmptyVerified || $0.channelSignal != .unknown}),
+           rows.contains(where:{$0.channelSignal == .present}) {
+            let details=rows.map { "D\($0.number) "+($0.channelSignal == .present ? "有信号" : "静音") }.joined(separator:" · ")
+            return .init(decks:rows,status:"双盘电平已确认 · "+details+" / Independent deck signals verified",
+                         capability:true,session:database.session,databaseSessionID:database.databaseSessionID,
+                         lastLoadedNumber:database.lastLoadedNumber)
+        }
         var offlineReport:LiveDeckReport?
-        if database.decks.contains(where:{$0.isLoadedVerified}) &&
-            database.decks.allSatisfy({$0.isEmptyVerified || ($0.isLoadedVerified && $0.offlineRecorded)}) {
-            if let observed=offlineControls(database,image:image,wallTime:wallTime) {
+        if softwareOnly {
+            if let observed=offlineControls(database,image:image,wallTime:wallTime,preMetered:softwareMeters) {
                 let confirmed=observed.decks.allSatisfy{$0.isEmptyVerified || $0.transport != .unknown}
                 if confirmed { return observed }
                 offlineReport=observed
@@ -262,7 +276,7 @@ actor LiveVisionObserver {
         observeTrackClocks(database,image:image,wallTime:wallTime)
         // A direct-control pass has already sampled the meters at this exact
         // timestamp. Re-reading them would reset the consecutive-frame count.
-        let metered=offlineReport?.decks ?? channelSignals(database,wallTime:wallTime,modeHint:clockMode)
+        let metered=offlineReport?.decks ?? softwareMeters ?? channelSignals(database,wallTime:wallTime,modeHint:clockMode)
         let moving=positionTransport(metered,wallTime:wallTime).map { row -> LiveDeck in
             guard let control=offlineReport?.decks.first(where:{$0.number==row.number}),
                   control.transport != .unknown else { return row }
@@ -388,7 +402,7 @@ actor LiveVisionObserver {
                      databaseSessionID:database.databaseSessionID,lastLoadedNumber:database.lastLoadedNumber)
     }
 
-    private func offlineControls(_ database:LiveDeckReport,image:CGImage,wallTime:Double)->LiveDeckReport? {
+    private func offlineControls(_ database:LiveDeckReport,image:CGImage,wallTime:Double,preMetered:[LiveDeck]?=nil)->LiveDeckReport? {
         func geometry(_ anchor:LayoutAnchor)->Bool {
             let parts=[(1,anchor.left),(2,anchor.right)]
             return parts.allSatisfy { number,sync in
@@ -410,7 +424,7 @@ actor LiveVisionObserver {
         guard let anchor else { return nil }
         if lastLayout != anchor.mode { offlineSamples=[:];lastLayout=anchor.mode }
         lastAnchor=anchor
-        let metered=channelSignals(database,wallTime:wallTime,modeHint:anchor.mode)
+        let metered=preMetered ?? channelSignals(database,wallTime:wallTime,modeHint:anchor.mode,softwareOnly:true)
         let observed=metered.map { row -> LiveDeck in
             if row.isEmptyVerified { offlineSamples[row.number]=nil;return row.withTransport(.stopped) }
             guard row.offlineRecorded,row.isLoadedVerified,let identity=row.identity else { offlineSamples[row.number]=nil;return row }
@@ -634,7 +648,7 @@ actor LiveVisionObserver {
         return result
     }
 
-    private func channelSignals(_ database:LiveDeckReport,wallTime:Double,modeHint:LiveVisualLayout?=nil)->[LiveDeck] {
+    private func channelSignals(_ database:LiveDeckReport,wallTime:Double,modeHint:LiveVisualLayout?=nil,softwareOnly:Bool=false)->[LiveDeck] {
         guard let raster else { meterState=[:];return database.decks }
         var candidates:[(LiveVisualLayout,LiveChannelSignal,LiveChannelSignal)]=[]
         // Full screen with hardware removes the software mix strip. In the
@@ -644,27 +658,27 @@ actor LiveVisionObserver {
         // true dual segmented meter shape, not wallpaper or waveform color.
         for mode in modeHint.map({[$0]}) ?? LiveVisualLayout.allCases {
             let center:Double = mode == .extended ? 0.484 : mode == .vertical ? 0.394 : 0.345
-            let fixed:[Double] = mode == .extended ? [0.855,0.809,0.832] : [0.702,0.744]
+            let fixed:[Double] = mode == .extended ? (softwareOnly ? [0.809,0.832,0.855] : [0.855,0.809,0.832]) : [0.702,0.744]
             let hh:Double = mode == .extended ? 0.061 : 0.082
             func reading(_ number:Int)->LiveChannelSignal {
                 if database.decks.contains(where:{$0.number==number && $0.isEmptyVerified}) { return .quiet }
                 let x=number==1 ? center : 1-center
                 let anchored=clockBounds[number].map{Double($0.midY)+0.014}
-                let rows=anchored.map{[$0]+fixed} ?? fixed
+                let rows=softwareOnly ? fixed : (anchored.map{[$0]+fixed} ?? fixed)
                 // Try centered probes before offsets. Distinct valid
                 // readings in one band are ambiguous, but don't let a
                 // later crop extending into another control cancel a
                 // positively localized earlier meter.
                 for y in rows {
                     var values:[LiveChannelSignal]=[]
-                    for dx in [0.0,-0.0025,0.0025] {
+                    for dx in LivePlaybackEvidence.meterProbeOffsets {
                         if let pixels=raster.grid(x:CGFloat(x+dx),y:CGFloat(y),halfWidth:0.009,halfHeight:CGFloat(hh),w:32,h:112) {
                             let result=LivePlaybackEvidence.channelMeter(pixels,width:32,height:112)
                             if result != .unknown { values.append(result) }
                         }
                     }
-                    if values.contains(.present),!values.contains(.quiet) { return .present }
-                    if values.contains(.quiet),!values.contains(.present) { return .quiet }
+                    let consensus=LivePlaybackEvidence.meterConsensus(values)
+                    if consensus != .unknown { return consensus }
                 }
                 return .unknown
             }

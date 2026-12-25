@@ -9,7 +9,7 @@ import re
 import unicodedata
 from collections import Counter, deque, defaultdict
 from functools import lru_cache
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .genre import style_evidence, edition_evidence, folder_tags
 from .core import (Match, UNKNOWN, GENRES, fit_bpm, positive_bpm, camelot,
@@ -426,13 +426,23 @@ def rank_live(current, tracks, mode="智能综合", history_counts=None, expande
 
 MAX_VERIFY_FILES=384
 
-def verified_live_matches(ranked, verify, limit=24, stat_budget=MAX_VERIFY_FILES, expanded=False):
+def verified_live_matches(ranked, verify, limit=24, stat_budget=MAX_VERIFY_FILES, expanded=False, recent_recommendations=()):
     """Verify unique recordings first, try alternative versions on failure.
 
     At most stat_budget real paths. A duplicate recording cannot crowd the
     shortlist. A small artist repeat penalty breaks near-ties, not musical
     suitability. Poor matches are not filler for an already useful list.
     """
+    # Session-only exposure is not play history. Lower recent recordings'
+    # priority without changing the displayed musical fit score or hiding
+    # strong choices in sparse libraries. Explicit alternate editions count
+    # as the same recording; unknown paths never become a hard exclusion.
+    exposed=_blocked_recordings(recent_recommendations)
+    def was_recent(identity):
+        title,artists=identity
+        return bool(exposed.get(title,set()).intersection(artists or {""}))
+    def priority(pair):
+        return pair[0].score - (12 if was_recent(pair[1]) else 0)
     groups=[]
     group_keys={}
     for match,identity in ranked:
@@ -451,7 +461,7 @@ def verified_live_matches(ranked, verify, limit=24, stat_budget=MAX_VERIFY_FILES
     # a second bounded pass only if useful choices are still insufficient.
     buckets={}
     for group in groups:
-        buckets.setdefault(group[0][0].score,deque()).append(group)
+        buckets.setdefault(priority(group[0]),deque()).append(group)
     queue=deque(sorted(buckets,reverse=True))
     # Files may be offline in a cluster (one high-scoring genre/volume).
     # After 24 consecutive failures in a score tier, move to the next
@@ -475,7 +485,7 @@ def verified_live_matches(ranked, verify, limit=24, stat_budget=MAX_VERIFY_FILES
                 fail_streak+=1
             if not success and not known_duplicate and alternatives:
                 # Remaining versions may have lower score; retry in their own tier.
-                next_score=alternatives[0][0].score
+                next_score=priority(alternatives[0])
                 if next_score not in buckets:buckets[next_score]=deque()
                 buckets[next_score].append(alternatives)
                 if next_score!=score and next_score not in queue:queue.append(next_score)
@@ -489,9 +499,11 @@ def verified_live_matches(ranked, verify, limit=24, stat_budget=MAX_VERIFY_FILES
         def adjusted(pair):
             m,identity=pair
             repeats=max((counts[a] for a in identity[1]),default=0)
-            return m.score-min(8,4*repeats)
+            return priority(pair)-min(8,4*repeats)
         index=max(range(len(accepted)),key=lambda i:(not accepted[i][0].reason.startswith("拓展推荐"),adjusted(accepted[i]),accepted[i][0].score,-i))
         match,identity=accepted.pop(index)
+        if was_recent(identity):
+            match=replace(match,reason=match.reason+" · 近期已推荐，保留为匹配备选")
         selected.append(match)
         counts.update(identity[1])
     return selected

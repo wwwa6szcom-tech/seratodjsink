@@ -69,6 +69,47 @@ final class SearchVisualEvidenceTests: XCTestCase {
         for y in 7..<16 { for x in 10..<20 where x%3==0 { text[y*w+x]=250 } }
         XCTAssertEqual(SearchVisualEvidence.scope(width:w,height:h,brightness:text),.unknown)
     }
+    func testDenseLocalizedBadgeInkDoesNotHideSolidGreenScope() {
+        let w=108,h=84
+        let label=CGRect(x:38,y:37,width:32,height:19)
+        func fixture(selected:Bool)->[UInt8] {
+            var rgba=[UInt8](repeating:10,count:w*h*4)
+            for i in 0..<w*h { rgba[i*4+3]=255 }
+            func paint(_ x:Int,_ y:Int,_ rgb:[UInt8]) {
+                for c in 0..<3 { rgba[(y*w+x)*4+c]=rgb[c] }
+            }
+            for y in 25...68 { for x in 30...77 {
+                if selected { paint(x,y,[85,156,129]) }
+                else if x<=31 || x>=76 || y<=26 || y>=67 { paint(x,y,[216,216,216]) }
+            }}
+            // Intentionally dense white localized lettering. A plain label
+            // or outlined rectangle never becomes a selected scope.
+            for y in 37..<56 { for x in 38..<70 { paint(x,y,[238,238,238]) } }
+            return rgba
+        }
+        XCTAssertEqual(SearchVisualEvidence.anchoredBadge(width:w,height:h,rgba:fixture(selected:true),
+                           label:label,glyphHeight:19),.selected)
+        XCTAssertNotEqual(SearchVisualEvidence.anchoredBadge(width:w,height:h,rgba:fixture(selected:false),
+                           label:label,glyphHeight:19),.selected)
+    }
+
+    func testVerifiedOutlineRealignsInputForLeadingCaret() throws {
+        let row:[SearchVisualEvidence.Token]=[
+            .init("历史",CGRect(x:2303,y:1022,width:40,height:19)),
+            .init("全部",CGRect(x:2384,y:1022,width:32,height:19))
+        ]
+        let located=try XCTUnwrap(SearchVisualEvidence.locateAnchored(row,width:2880,height:1714))
+        let focus=SearchVisualEvidence.Field(all:CGRect(x:2374,y:1010,width:54,height:48),
+            input:CGRect(x:2468,y:1010,width:365,height:44),
+            badge:CGRect(x:2374,y:1010,width:54,height:48),placeholder:nil,glyphHeight:23,
+            icon:CGRect(x:2426,y:1010,width:40,height:44),
+            editBoundary:CGRect(x:2366,y:1000,width:500,height:64),anchored:false)
+        let aligned=try XCTUnwrap(SearchVisualEvidence.alignFocusedInput(located,focus))
+        XCTAssertEqual(aligned.all,located.all)
+        XCTAssertTrue(aligned.input.contains(CGPoint(x:2473,y:1031)))
+        XCTAssertFalse(aligned.input.contains(CGPoint(x:2399,y:1031)))
+    }
+
     func testScreenCoordinatesVerifyRetinaScaleAndGeometry() {
         let frame=CGRect(x:0,y:25,width:1440,height:857)
         XCTAssertEqual(SearchVisualEvidence.screenPoint(CGPoint(x:2400,y:1032),

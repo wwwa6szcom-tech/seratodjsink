@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -131,7 +132,7 @@ def _available(t):
 def _valid_embedding(track):
     return bool(track.mtime and track.embedding_model and decode_embedding(track.audio_embedding))
 
-def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None, snapshot_provider=None, current_session_id=None, include_played=False, prepare_categories=False, browse_categories=False, crate=""):
+def response_for(store, title="", artist="", mode="combined", bpm=None, status_only=False, use_history=True, history_db=None, allow_ellipsized_ocr=False, reference_portable_id=None, snapshot_provider=None, current_session_id=None, include_played=False, prepare_categories=False, browse_categories=False, crate="", recent_recommendation_ids=()):
     imp=Importer(store)
     if snapshot_provider is not None:
         snap=snapshot_provider.load()
@@ -317,7 +318,14 @@ def response_for(store, title="", artist="", mode="combined", bpm=None, status_o
     ranked=rank_live(current,candidates,mode=MODES.get(mode,"智能综合"),history_counts=history,expanded=True,
                      transition_counts={p:meta["count"] for p,meta in habits.items()} if use_history else None,
                      recent=recent,crate=crate,avoid_recordings=blocked_tracks)
-    matches=verified_live_matches(ranked,verified_candidate,limit=MAX_RECOMMENDATIONS,expanded=True)
+    # IDs are local opaque path digests sent by the same app. Resolve only
+    # IDs in the authorized index and group explicit alternate editions.
+    recent_ids={value for value in tuple(recent_recommendation_ids)[:144]
+                if isinstance(value,str) and re.fullmatch(r"[0-9a-f]{24}",value)}
+    recent_tracks=[t for t in tracks.values()
+                   if hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24] in recent_ids] if recent_ids else []
+    matches=verified_live_matches(ranked,verified_candidate,limit=MAX_RECOMMENDATIONS,
+                                  expanded=True,recent_recommendations=recent_tracks)
     by_match={m.track.path:m for m,identity in ranked}
     def brief(t):
         return {"id":hashlib.sha256(t.path.encode("utf-8")).hexdigest()[:24],
@@ -388,6 +396,7 @@ def parse_args(argv=None):
     p.add_argument("--include-played",action="store_true",help="Include prior recorded tracks in this session")
     p.add_argument("--prepare-categories",action="store_true",help="Warm metadata summary only; requires status mode")
     p.add_argument("--browse-categories",action="store_true",help="Browse new and dormant without a reference track")
+    p.add_argument("--recent-recommendations",default="",help="Up to 144 opaque local recommendation IDs from previous references")
     return p.parse_args(argv)
 
 def main(argv=None):
@@ -410,7 +419,8 @@ def main(argv=None):
 def run(args,store=None,snapshot_provider=None):
     try:
         result=response_for(store or Store(),args.title,args.artist,args.mode,args.bpm,args.status,use_history=not args.no_history,allow_ellipsized_ocr=args.allow_ellipsized_ocr,reference_portable_id=args.reference_portable_id,snapshot_provider=snapshot_provider,
-                            current_session_id=args.current_session_id,include_played=args.include_played,prepare_categories=args.prepare_categories,browse_categories=args.browse_categories,crate=args.crate)
+                            current_session_id=args.current_session_id,include_played=args.include_played,prepare_categories=args.prepare_categories,browse_categories=args.browse_categories,crate=args.crate,
+                            recent_recommendation_ids=args.recent_recommendations.split(",")[:144])
     except Exception:
         # Only a generic error exits this process; paths or private track names
         # are never included in diagnostic output.

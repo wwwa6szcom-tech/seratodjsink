@@ -33,6 +33,24 @@ class LiveBridgeTests(unittest.TestCase):
         self.assertEqual(r['audio_count'],2)
         self.assertNotIn('path',r['matches'][0])
         self.assertIsNone(r['matches'][0]['artwork_file']) # no folder authorization
+    def test_switch_reference_prioritizes_unseen_candidates_via_worker_ids(self):
+        from shadyflow.live import parse_args, run
+        a=self.track("ref-a.mp3","Deck A","Artist A",embedding=[1,0])
+        b=self.track("ref-b.mp3","Deck B","Artist B",embedding=[1,0])
+        old=[self.track(f"old{i}.mp3",f"A old {i:03}",f"Old {i}",embedding=[1,0]) for i in range(80)]
+        new=[self.track(f"new{i}.mp3",f"Z new {i:03}",f"New {i}",embedding=[1,0]) for i in range(80)]
+        self.save(a,b,*old,*new)
+        first=response_for(self.store,"Deck A","Artist A",use_history=False)
+        self.assertEqual(len(first["matches"]),72)
+        exposed={row["id"] for row in first["matches"]}
+        args=parse_args(["--title=Deck B","--artist=Artist B","--no-history",
+                         "--recent-recommendations="+",".join(sorted(exposed))])
+        second=run(args,store=self.store)
+        self.assertEqual(second["state"],"ready")
+        self.assertLessEqual(len(exposed & {row["id"] for row in second["matches"][:12]}),1)
+        self.assertEqual(len(second["matches"]),72)
+        self.assertNotIn("Deck B",[row["title"] for row in second["matches"]])
+
     def test_reject_missing_artist_or_ambiguous(self):
         self.save(self.track('a.mp3','Song','Artist'), self.track('b.mp3','Song','Artist'))
         self.assertEqual(response_for(self.store,'Song','')['state'],'identity_unverified')

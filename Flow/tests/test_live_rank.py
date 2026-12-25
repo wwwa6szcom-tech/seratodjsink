@@ -18,6 +18,20 @@ def recommendations(ref,candidates,**kw):
     return verified_live_matches(rank_live(ref,candidates,**kw),lambda t:True)
 
 class LiveRankingTests(TestCase):
+    def test_recent_recommendations_yield_to_new_similarly_compatible_recordings(self):
+        reference=song("Reference","DJ")
+        recent=song("A familiar","Old artist")
+        alternate=song("A familiar (Club Edit)","Old artist",filename="alternate")
+        novel=song("Z novel","New artist",bpm=113)
+        ranked=rank_live(reference,[recent,alternate,novel],expanded=True)
+        result=verified_live_matches(ranked,lambda t:True,limit=3,expanded=True,recent_recommendations=[recent])
+        self.assertEqual(result[0].track.title,novel.title)
+        self.assertEqual(len(result),2)
+        self.assertIn("近期已推荐",result[1].reason)
+        self.assertEqual(result[1].score, next(m.score for m,_ in ranked if m.track.path==result[1].track.path))
+        only=verified_live_matches(rank_live(reference,[recent]),lambda t:True,recent_recommendations=[recent])
+        self.assertEqual(only[0].track.title,recent.title)
+
     def test_compatible_groove_wins_over_key_bpm_only(self):
         ref=song("Ref","Original",bpm=112)
         # Harmonic same-key exact tempo, but different groove.

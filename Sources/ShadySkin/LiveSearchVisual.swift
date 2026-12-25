@@ -324,10 +324,8 @@ enum LiveSearchVisual {
             return .fail("历史与全部标签位置不唯一或不匹配","History/All geometry ambiguous")
         }
         let badgeScope=scope(image,located)
-        let outlineMatches=outlineField.map {
-            abs(located.all.midY-$0.all.midY)<=located.glyphHeight &&
-            abs(located.input.minX-$0.input.minX)<=located.glyphHeight*1.7
-        } ?? false
+        let aligned=outlineField.flatMap { SearchVisualEvidence.alignFocusedInput(located,$0) }
+        let outlineMatches=aligned != nil
         if located.anchored {
             guard badgeScope != .unknown else { return .fail("全部标签已识别但实体徽标未核验","All badge rectangle/scope unverified") }
             let iconVerified=Pixels(image,rect:located.icon).map {
@@ -349,7 +347,7 @@ enum LiveSearchVisual {
                 guard borderVerified else { return .fail("搜索输入框边框未核验","search edit boundary unverified") }
             }
         }
-        let frame=Frame(image:image,windowID:snap.windowID,field:located,bounds:bounds,windowBounds:snap.windowBounds,
+        let frame=Frame(image:image,windowID:snap.windowID,field:aligned ?? located,bounds:bounds,windowBounds:snap.windowBounds,
                         scope:badgeScope,stamp:stamp,keyboardOutline:outlineMatches)
         if let issue=windowIssue(frame,pid:pid,session:session) { return issue }
         return .ok(frame)
