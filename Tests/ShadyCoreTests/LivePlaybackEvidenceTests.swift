@@ -375,6 +375,18 @@ final class LiveReferenceTrackerTests:XCTestCase {
         t.reset()
         XCTAssertNil(t.choose([deck(1,"A",.playing),deck(2,"B",.playing)]))
     }
+    func testQuietMeterCannotStealAnAudibleReference() {
+        var t=LiveReferenceTracker()
+        func obs(_ n:Int,_ output:LiveVisualOutput,_ signal:LiveChannelSignal)->LiveReferenceTracker.Observation {
+            .init(number:n,identity:"track\(n)",emptyVerified:false,transport:.playing,output:output,channelSignal:signal)
+        }
+        XCTAssertEqual(t.choose([obs(1,.audible,.present),obs(2,.silent,.present)])?.number,1)
+        XCTAssertEqual(t.choose([obs(1,.audible,.quiet),obs(2,.unknown,.present)])?.number,1)
+        XCTAssertEqual(t.choose([obs(1,.audible,.quiet),obs(2,.audible,.present)])?.number,1)
+        XCTAssertEqual(t.choose([obs(1,.silent,.present),obs(2,.audible,.unknown)])?.number,2)
+        t.reset()
+        XCTAssertNil(t.choose([obs(1,.audible,.quiet),obs(2,.audible,.present)]))
+    }
     func testObservedSoftwareOutputCanHandoffWhileBothTransportsRun() {
         var t=LiveReferenceTracker()
         func mixer(_ n:Int,_ id:String,_ output:LiveVisualOutput)->LiveReferenceTracker.Observation {

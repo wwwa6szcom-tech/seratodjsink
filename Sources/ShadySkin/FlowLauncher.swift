@@ -429,6 +429,13 @@ private struct LiveMainPage: View {
                         .buttonStyle(.bordered).font(.caption2).disabled(!model.s11Snapshot.connected)
                 }
             }
+            HStack(spacing:8) {
+                Spacer(minLength:4)
+                Button { model.copyLiveDiagnostics() } label: {
+                    Label(t("复制识别诊断","Copy live diagnostics"),systemImage:"doc.on.clipboard")
+                }.buttonStyle(.bordered).font(.caption)
+                    .help(t("仅复制匿名状态变化、Deck 切换次数和相对时间；不含歌曲名、路径或截图。","Copies anonymous observation changes, deck revisions and relative times; no track names, paths or screenshots."))
+            }
         }
         .alert(t("确认当前 DJM-S11 接线与推子方向","Confirm live DJM-S11 routing"),isPresented:$confirmS11) {
             Button(t("通道和交叉推子均标准","Standard channels and crossfader")) { model.confirmS11Routing(crossfader:true) }

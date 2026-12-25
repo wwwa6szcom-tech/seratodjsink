@@ -754,7 +754,9 @@ public struct LiveReferenceTracker: Sendable {
             return .init(number:o.number,identity:id,reason:reason)
         }
         func opposite(_ o:Observation)->Observation? { valid.first{$0.number != o.number} }
-        func distinctlyClosed(_ o:Observation)->Bool { o.emptyVerified || o.output == .silent || o.transport == .stopped }
+        func distinctlyClosed(_ o:Observation)->Bool {
+            o.output != .audible && (o.emptyVerified || o.output == .silent || o.transport == .stopped)
+        }
 
         // Explicit and verified route handoff first; marks cannot override
         // hardware channel silence. Preserve the reference when both route
@@ -766,6 +768,11 @@ public struct LiveReferenceTracker: Sendable {
         if let old=loaded.first(where:{same($0) && $0.output == .audible}),let c=pick(old,.audible) {
             selected=c;return c
         }
+
+        // An independently verified route cannot be displaced by a quiet
+        // pre-fader meter. If both routes are open and no earlier reference
+        // survives, wait rather than inventing a master-deck handoff.
+        if loaded.filter({$0.output == .audible}).count > 1 { return nil }
 
         if hardware {
             // Ignore a marked candidate that is now positively stopped or
@@ -784,7 +791,8 @@ public struct LiveReferenceTracker: Sendable {
                 selected=c;return c
             }
             if let event=marks.first(where: { o in
-                o.channelSignal == .present && opposite(o)?.channelSignal == .quiet
+                o.channelSignal == .present && opposite(o)?.channelSignal == .quiet &&
+                opposite(o)?.output != .audible
             }),let c=pick(event,.channelSignal) {
                 selected=c;return c
             }
@@ -809,7 +817,7 @@ public struct LiveReferenceTracker: Sendable {
             return true
         }
         if let signal=loaded.first(where:{$0.channelSignal == .present && eligible($0)}),
-           let other=opposite(signal),
+           let other=opposite(signal),other.output != .audible,
            other.channelSignal == .quiet || other.emptyVerified || other.output == .silent,
            let c=pick(signal,signal.output == .audible ? .audible : .channelSignal) {
             selected=c;return c
@@ -829,7 +837,7 @@ public struct LiveReferenceTracker: Sendable {
            let other=opposite(candidate) {
             let outputHandoff=candidate.output == .audible && distinctlyClosed(other)
             let transportHandoff=candidate.transport == .playing &&
-                (other.emptyVerified || other.transport == .stopped || other.channelSignal == .quiet)
+                (distinctlyClosed(other) || (other.channelSignal == .quiet && other.output != .audible))
             if outputHandoff || transportHandoff { selected=next;return next }
         }
         // One failed frame is not a new deck, pause, or ejection. Keep the
